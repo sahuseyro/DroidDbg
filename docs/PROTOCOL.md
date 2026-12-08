@@ -195,7 +195,11 @@ stubs and address tables calls into other libraries go by; the rest are
 `FUN_` and their address. Well-known functions of the C library are called
 as they are declared, and nothing follows a call to a function that never
 returns: one known for it, such as `abort`, or one whose code has no way
-back. An address that holds a text is written as that text, a global
+back. A system call whose number the code gives is a call to `sys_` and
+the kernel's name for it, with the arguments and the answer the kernel's
+calling convention gives it; one whose number comes from elsewhere stays
+the processor's operation, `CallSupervisor` or `syscall`. An address that
+holds a text is written as that text, a global
 variable by its symbol or as `DAT_` and its address.
 It needs no attach, and fails with `internal` where the code cannot be
 made sense of.

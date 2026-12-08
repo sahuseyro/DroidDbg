@@ -11,6 +11,7 @@ rust-version.workspace = true
 cpp_demangle.workspace = true
 droiddbg-proto.workspace = true
 libc.workspace = true
+lzma-rs.workspace = true
 memchr.workspace = true
 object.workspace = true
 rustc-demangle.workspace = true

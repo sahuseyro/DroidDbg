@@ -2,3 +2,5 @@
 third_party/** linguist-vendored
 # Compiled processor descriptions.
 *.sla binary
+# A library the tests read.
+*.elf binary

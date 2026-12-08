@@ -69,6 +69,22 @@ pub trait Target {
 /// they use: what lets a call be shown with the arguments it really has.
 const DECLARATIONS: &str = concat!(include_str!("declarations.h"), "\0");
 
+/// Where the stand-ins for system calls are: an address no code lives at.
+const SYSCALLS: u64 = 0xffff_ffff_0000_0000;
+/// How far apart two of them are; as in `decomp.cc`.
+const SYSCALL_STEP: u64 = 4;
+const SYSCALL_COUNT: u64 = 0x1000;
+
+/// The number of the system call `addr` stands for. A system call is read
+/// as a call to a function, and [`Target::name`] and [`Target::returns`]
+/// are asked about that function at an address this tells apart. The name
+/// to give is the kernel's, such as `openat`; it is shown as `sys_openat`.
+pub fn syscall_number(addr: u64) -> Option<u32> {
+    let offset = addr.checked_sub(SYSCALLS)?;
+    (offset % SYSCALL_STEP == 0 && offset / SYSCALL_STEP < SYSCALL_COUNT)
+        .then_some((offset / SYSCALL_STEP) as u32)
+}
+
 type ReadFn = unsafe extern "C" fn(*mut c_void, u64, *mut u8, c_int) -> c_int;
 type NameFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_char, c_int) -> c_int;
 type ReturnsFn = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
@@ -81,6 +97,7 @@ extern "C" {
         constant: *const u64,
         ranges: c_int,
         declared: *const c_char,
+        syscalls: u64,
         read: ReadFn,
         name: NameFn,
         returns: ReturnsFn,
@@ -173,6 +190,7 @@ pub fn decompile(
             constant.as_ptr(),
             (constant.len() / 2) as c_int,
             DECLARATIONS.as_ptr().cast(),
+            SYSCALLS,
             read_target,
             name_target,
             returns_target,
@@ -269,6 +287,14 @@ mod tests {
         }
 
         fn name(&mut self, addr: u64) -> Option<String> {
+            // What opens a file, by the number each processor gives it.
+            if let Some(56 | 257) = syscall_number(addr) {
+                return Some("openat".into());
+            }
+            // And one the decompiler is told nothing about.
+            if let Some(999) = syscall_number(addr) {
+                return Some("made_up".into());
+            }
             self.names
                 .iter()
                 .find(|(at, _)| *at == addr)
@@ -410,6 +436,80 @@ mod tests {
             assert!(aborting.contains("does not return"), "{arch:?}: {aborting}");
             assert!(aborting.contains("FUN_401000("), "{arch:?}: {aborting}");
             assert!(!aborting.contains("= FUN_401000("), "{arch:?}: {aborting}");
+        }
+    }
+
+    /// A function that asks the kernel for something and returns one more
+    /// than the answer. The number of the system call is written into it,
+    /// or with `None` taken from its caller.
+    fn asking_the_kernel(arch: Arch, number: Option<u32>) -> String {
+        #[rustfmt::skip]
+        let code: &'static [u8] = match (arch, number) {
+            // mov eax, 257; syscall; add eax, 1; ret
+            (Arch::X86_64, Some(257)) => &[0xb8, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x05, 0x83, 0xc0, 0x01, 0xc3],
+            // mov eax, 999; syscall; add eax, 1; ret
+            (Arch::X86_64, Some(999)) => &[0xb8, 0xe7, 0x03, 0x00, 0x00, 0x0f, 0x05, 0x83, 0xc0, 0x01, 0xc3],
+            // mov eax, edi; syscall; add eax, 1; ret
+            (Arch::X86_64, None) => &[0x89, 0xf8, 0x0f, 0x05, 0x83, 0xc0, 0x01, 0xc3],
+            // mov x8, #56; svc #0; add w0, w0, #1; ret
+            (Arch::Aarch64, Some(56)) => &[
+                0x08, 0x07, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x04, 0x00, 0x11, 0xc0, 0x03, 0x5f, 0xd6,
+            ],
+            // mov x8, #999; svc #0; add w0, w0, #1; ret
+            (Arch::Aarch64, Some(999)) => &[
+                0xe8, 0x7c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x04, 0x00, 0x11, 0xc0, 0x03, 0x5f, 0xd6,
+            ],
+            // mov x8, x0; svc #0; add w0, w0, #1; ret
+            (Arch::Aarch64, None) => &[
+                0xe8, 0x03, 0x00, 0xaa, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x04, 0x00, 0x11, 0xc0, 0x03, 0x5f, 0xd6,
+            ],
+            other => panic!("no code for {other:?}"),
+        };
+        let mut image = Image {
+            base: BASE,
+            code,
+            names: &[],
+            aborts: None,
+        };
+        decompile(&bundled(), arch, BASE, &mut image).unwrap()
+    }
+
+    #[test]
+    fn a_system_call_is_a_call_by_name() {
+        for (arch, opens) in [(Arch::Aarch64, 56), (Arch::X86_64, 257)] {
+            // One the decompiler knows the arguments of.
+            let c = asking_the_kernel(arch, Some(opens));
+            println!("{c}");
+            assert!(
+                c.contains("= sys_openat(param_1,param_2,param_3,"),
+                "{arch:?}: {c}"
+            );
+            assert!(c.contains("char *param_2"), "{arch:?}: {c}");
+            assert!(c.contains("+ 1"), "{arch:?}: {c}");
+            assert!(
+                !c.contains("CallSupervisor") && !c.contains("syscall"),
+                "{arch:?}: {c}"
+            );
+
+            // One it does not: the number is no argument of it.
+            let c = asking_the_kernel(arch, Some(999));
+            println!("{c}");
+            assert!(c.contains("= sys_made_up()"), "{arch:?}: {c}");
+            assert!(c.contains("+ 1"), "{arch:?}: {c}");
+        }
+    }
+
+    #[test]
+    fn a_system_call_without_a_number_stays_what_the_processor_does() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            let c = asking_the_kernel(arch, None);
+            println!("{c}");
+            let plain = match arch {
+                Arch::X86_64 => "syscall()",
+                Arch::Aarch64 => "CallSupervisor(0)",
+            };
+            assert!(c.contains(plain), "{arch:?}: {c}");
+            assert!(!c.contains("0xffffffff"), "{arch:?}: {c}");
         }
     }
 

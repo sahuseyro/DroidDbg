@@ -269,6 +269,15 @@ const NEVER_RETURN: &[&str] = &[
     "std::process::abort",
 ];
 
+/// What the kernel calls the system call of this number on this processor,
+/// or a name made of the number for one it has none for.
+fn syscall_name(number: u32) -> String {
+    match syscalls::Sysno::new(number as usize) {
+        Some(known) => known.name().to_string(),
+        None => format!("syscall_{number}"),
+    }
+}
+
 /// The longest function whose code is read to see whether it returns.
 const MAX_SCANNED: u64 = 0x1_0000;
 
@@ -280,6 +289,9 @@ impl Target for Live<'_, '_> {
     }
 
     fn name(&mut self, addr: u64) -> Option<String> {
+        if let Some(number) = droiddbg_decomp::syscall_number(addr) {
+            return Some(syscall_name(number));
+        }
         if let Some(name) = self.symbol_at(addr) {
             return Some(name);
         }
@@ -288,6 +300,9 @@ impl Target for Live<'_, '_> {
     }
 
     fn returns(&mut self, addr: u64) -> bool {
+        if let Some(number) = droiddbg_decomp::syscall_number(addr) {
+            return !matches!(syscall_name(number).as_str(), "exit" | "exit_group");
+        }
         // What is called through a stub is the function it leads to.
         let addr = match self.symbol_at(addr) {
             Some(_) => addr,

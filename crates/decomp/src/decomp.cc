@@ -56,6 +56,23 @@ class ProcessArchitecture : public SleighArchitecture {
   ProcessArchitecture(const string &target, ostream *errs)
       : SleighArchitecture("process", target, errs) {}
 
+  // How the kernel of an AArch64 machine is called: up to six arguments in
+  // x0 to x5, the answer in x0, and every other register left as it was.
+  void addKernelCalls(void) {
+    if (hasModel("syscall")) return;
+    std::ostringstream xml;
+    const char *word = "<pentry minsize=\"1\" maxsize=\"8\" extension=\"zero\"><register name=\"x";
+    xml << "<prototype name=\"syscall\" extrapop=\"0\" stackshift=\"0\"><input>";
+    for (int i = 0; i < 6; ++i) xml << word << i << "\"/></pentry>";
+    xml << "</input><output>" << word << "0\"/></pentry></output><unaffected>";
+    for (int i = 1; i <= 30; ++i) xml << "<register name=\"x" << i << "\"/>";
+    xml << "<register name=\"sp\"/></unaffected></prototype>";
+    std::istringstream text(xml.str());
+    XmlDecode decoder(this);
+    decoder.ingestStream(text);
+    decodeProto(decoder);
+  }
+
  protected:
   void buildLoader(DocumentStorage &) override {
     collectSpecFiles(*errorstream);
@@ -144,8 +161,32 @@ void declare(Architecture &arch, const std::string &line) {
   }
 }
 
+// How far apart the stand-ins for two system calls are.
+const uint64_t SYSCALL_STEP = 4;
+// One past the highest number a system call is taken to have.
+const uint64_t SYSCALL_COUNT = 0x1000;
+
+// Whether `vn` is worked out from an address among the stand-ins for system
+// calls: a call to one whose number could not be told.
+bool from_syscalls(const Varnode *vn, uint64_t syscalls, int depth) {
+  if (vn->isConstant()) {
+    return vn->getOffset() >= syscalls && vn->getOffset() - syscalls < SYSCALL_COUNT * SYSCALL_STEP;
+  }
+  if (depth == 0 || !vn->isWritten()) return false;
+  const PcodeOp *op = vn->getDef();
+  for (int4 i = 0; i < op->numInput(); ++i) {
+    if (from_syscalls(op->getIn(i), syscalls, depth - 1)) return true;
+  }
+  return false;
+}
+
+// Decompiles the function at `entry`. With `syscalls` not 0, a system call
+// is read as a call to the function at that address plus SYSCALL_STEP times
+// its number; `*unnumbered` is then set when the number of one could not be
+// told, which leaves such a call unreadable.
 std::string decompile(const char *specdir, const char *language, uint64_t entry,
                       const uint64_t *constant, int ranges, const char *declared,
+                      uint64_t syscalls, bool *unnumbered,
                       ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns, void *ctx) {
   std::call_once(started, [&] {
     std::vector<std::string> paths{specdir};
@@ -158,6 +199,26 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   arch.init(store);
   arch.image->read = read;
   arch.image->ctx = ctx;
+
+  const bool arm = std::string(language).compare(0, 7, "AARCH64") == 0;
+  if (syscalls != 0) {
+    // The kernel is asked by number, in a register: a call to whatever
+    // stands at the place that number gives says the same, and is one the
+    // decompiler can name and follow the arguments of.
+    if (arm) arch.addKernelCalls();
+    std::ostringstream code;
+    code << "local dest:8 = 0x" << std::hex << syscalls << " + zext(" << (arm ? "w8" : "EAX")
+         << ") * " << std::dec << SYSCALL_STEP << "; ";
+    // Where a call leaves the address to come back to, this one must too.
+    if (!arm) code << "RSP = RSP - 8; ";
+    code << "call [dest];";
+    std::vector<std::string> inputs;
+    if (arm) inputs.push_back("imm");
+    arch.userops.manualCallOtherFixup(arm ? "CallSupervisor" : "syscall", "", inputs, code.str(), &arch);
+  }
+  auto is_syscall = [&](uint64_t addr) {
+    return syscalls != 0 && addr >= syscalls && addr - syscalls < SYSCALL_COUNT * SYSCALL_STEP;
+  };
 
   // What is loaded from memory that cannot change is a constant: this is
   // how a call through a table of addresses gets the name of what it calls.
@@ -190,9 +251,34 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     std::ostringstream fallback;
     fallback << "FUN_" << std::hex << addr.getOffset();
     std::string text = named(addr.getOffset(), fallback.str().c_str());
-    Funcdata *made = global->addFunction(addr, text)->getFunction();
+    const bool kernel = is_syscall(addr.getOffset());
     auto found = known.functions.find(text);
-    if (found != known.functions.end()) declare(arch, found->second);
+    if (kernel) {
+      // What the kernel does goes by a name of its own: the C function
+      // that asks for it is most often called the same. Where no
+      // declaration is its own, the C function's holds for it too.
+      text = "sys_" + text;
+      auto own = known.functions.find(text);
+      if (own != known.functions.end()) found = own;
+    }
+    Funcdata *made = global->addFunction(addr, text)->getFunction();
+    if (found != known.functions.end()) {
+      std::string line = found->second;
+      if (kernel) {
+        size_t end = line.find('(');
+        line.replace(end - found->first.size(), found->first.size(), text);
+        // It has no way to take more or fewer arguments from call to call:
+        // where the C function does, it passes on one more.
+        size_t more = line.find("...");
+        if (more != std::string::npos) line.replace(more, 3, "long arg");
+        // And it takes them in registers of its own choosing.
+        if (arch.hasModel("syscall")) line.insert(7, "syscall ");
+      }
+      declare(arch, line);
+    } else if (kernel && arch.hasModel("syscall")) {
+      made->getFuncProto().setModel(arch.getModel("syscall"));
+      made->getFuncProto().setModelLock(true);
+    }
     if (returns && !returns(ctx, addr.getOffset())) made->getFuncProto().setNoReturn(true);
     return made;
   };
@@ -228,6 +314,15 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     action->perform(*fd);
   }
 
+  if (syscalls != 0) {
+    for (int4 i = 0; i < fd->numCalls(); ++i) {
+      FuncCallSpecs *call = fd->getCallSpecs(i);
+      if (!call->getEntryAddress().isInvalid()) continue;
+      const Varnode *through = call->getOp()->getIn(0);
+      if (!through->isConstant() && from_syscalls(through, syscalls, 6)) *unnumbered = true;
+    }
+  }
+
   std::ostringstream out;
   arch.print->setOutputStream(&out);
   arch.print->docFunction(fd);
@@ -241,16 +336,32 @@ extern "C" {
 // Decompiles the function at `entry`. `constant` holds `ranges` pairs of
 // first and last address of memory that does not change. `declared` holds C
 // declarations of types and well-known functions, one to a line; the one
-// given first is used from then on. Returns 0 and the C text in `*out`, or
-// 1 and what went wrong in `*out`. Either is freed with ddbg_free. Not safe
-// to call from two threads at once.
+// given first is used from then on. A system call is read as a call to the
+// function at `syscalls` plus four times its number, which `name` is then
+// asked about as about any other; with 0, or where the number of one cannot
+// be told, system calls are left as the processor's own operation. Returns 0
+// and the C text in `*out`, or 1 and what went wrong in `*out`. Either is
+// freed with ddbg_free. Not safe to call from two threads at once.
 int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
                    const uint64_t *constant, int ranges, const char *declared,
-                   ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns,
-                   void *ctx, char **out) {
+                   uint64_t syscalls, ddbg_read_fn read, ddbg_name_fn name,
+                   ddbg_returns_fn returns, void *ctx, char **out) {
   try {
-    *out = copy(
-        decompile(specdir, language, entry, constant, ranges, declared, read, name, returns, ctx));
+    bool unnumbered = false;
+    std::string text;
+    try {
+      text = decompile(specdir, language, entry, constant, ranges, declared, syscalls, &unnumbered,
+                       read, name, returns, ctx);
+    } catch (const LowlevelError &) {
+      // Read the plain way, a function says what is wrong with it.
+      if (syscalls == 0) throw;
+      unnumbered = true;
+    }
+    if (unnumbered) {
+      text = decompile(specdir, language, entry, constant, ranges, declared, 0, &unnumbered, read,
+                       name, returns, ctx);
+    }
+    *out = copy(text);
     return 0;
   } catch (const LowlevelError &e) {
     *out = copy(e.explain);

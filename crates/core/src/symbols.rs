@@ -22,6 +22,8 @@ use crate::{procfs, Result};
 
 /// Files larger than this are not searched for symbols.
 const MAX_FILE: u64 = 512 * 1024 * 1024;
+/// A compressed symbol table larger than this is not unpacked.
+const MAX_SET_ASIDE: usize = 64 * 1024 * 1024;
 /// A symbol without a size is taken to cover at most this much.
 const UNSIZED_REACH: u64 = 0x1000;
 /// A function whose length the unwind table does not give is taken to
@@ -108,6 +110,139 @@ fn function_ranges(file: &object::File) -> Vec<(u64, u64)> {
     functions
 }
 
+/// The functions and variables `file` gives a name and an address.
+fn defined(file: &object::File) -> Vec<Symbol> {
+    file.symbols()
+        .chain(file.dynamic_symbols())
+        .filter(|s| {
+            s.is_definition()
+                && s.address() != 0
+                && matches!(s.kind(), SymbolKind::Text | SymbolKind::Data)
+        })
+        .filter_map(|s| {
+            let name = s.name().ok()?;
+            // `$x` and `$d` only mark where code and data alternate.
+            (!name.is_empty() && !name.starts_with('$')).then(|| Symbol {
+                addr: s.address(),
+                size: s.size(),
+                name: name.into(),
+            })
+        })
+        .collect()
+}
+
+/// The names a stripped file keeps for a debugger in `.gnu_debugdata`: a
+/// second, compressed file inside it that holds little but a symbol table.
+/// Android's system libraries name the functions they do not export there.
+fn set_aside(file: &object::File) -> Vec<Symbol> {
+    let packed = file
+        .section_by_name(".gnu_debugdata")
+        .and_then(|section| section.data().ok())
+        .filter(|packed| packed.len() <= MAX_SET_ASIDE);
+    let Some(mut packed) = packed else {
+        return Vec::new();
+    };
+    let mut inner = Vec::new();
+    if lzma_rs::xz_decompress(&mut packed, &mut inner).is_err() {
+        return Vec::new();
+    }
+    object::File::parse(inner.as_slice())
+        .map(|inner| defined(&inner))
+        .unwrap_or_default()
+}
+
+/// A whole number as the packed relocation table writes it: seven bits to a
+/// byte, lowest first, the last byte's seventh bit giving the sign.
+fn sleb128(data: &mut &[u8]) -> Option<i64> {
+    let mut value = 0i64;
+    let mut shift = 0;
+    loop {
+        let (&byte, rest) = data.split_first()?;
+        *data = rest;
+        if shift < 64 {
+            value |= i64::from(byte & 0x7f) << shift;
+        }
+        shift += 7;
+        if byte & 0x80 == 0 {
+            if shift < 64 && byte & 0x40 != 0 {
+                value |= -1 << shift;
+            }
+            return Some(value);
+        }
+    }
+}
+
+/// The slots filled by symbol that Android's packed relocation table lists,
+/// with the number of the symbol each is filled from. The table gives the
+/// relocations in groups, with what a group has in common said once.
+fn packed_relocations(file: &object::File) -> Vec<(u64, object::SymbolIndex)> {
+    const BY_INFO: i64 = 1;
+    const BY_OFFSET_DELTA: i64 = 2;
+    const BY_ADDEND: i64 = 4;
+    const HAS_ADDEND: i64 = 8;
+    let mut found = Vec::new();
+    if !file.is_64() {
+        return found;
+    }
+    for section in file.sections() {
+        let Some(mut data) = section
+            .data()
+            .ok()
+            .and_then(|data| data.strip_prefix(b"APS2"))
+        else {
+            continue;
+        };
+        let data = &mut data;
+        let mut read = || -> Option<()> {
+            let mut left = sleb128(data)?;
+            let mut offset = sleb128(data)? as u64;
+            while left > 0 {
+                let size = sleb128(data)?;
+                let flags = sleb128(data)?;
+                if size <= 0 || size > left {
+                    return None;
+                }
+                let has = |flag| flags & flag != 0;
+                let offset_delta = match has(BY_OFFSET_DELTA) {
+                    true => Some(sleb128(data)?),
+                    false => None,
+                };
+                let info = match has(BY_INFO) {
+                    true => Some(sleb128(data)?),
+                    false => None,
+                };
+                if has(BY_ADDEND) && has(HAS_ADDEND) {
+                    sleb128(data)?;
+                }
+                for _ in 0..size {
+                    let delta = match offset_delta {
+                        Some(delta) => delta,
+                        None => sleb128(data)?,
+                    };
+                    offset = offset.wrapping_add(delta as u64);
+                    let info = match info {
+                        Some(info) => info,
+                        None => sleb128(data)?,
+                    };
+                    if has(HAS_ADDEND) && !has(BY_ADDEND) {
+                        sleb128(data)?;
+                    }
+                    // The upper half is the symbol; none is number 0.
+                    let symbol = (info as u64 >> 32) as usize;
+                    if symbol != 0 {
+                        found.push((offset, object::SymbolIndex(symbol)));
+                    }
+                }
+                left -= size;
+            }
+            Some(())
+        };
+        // A table cut short still gave what came before the cut.
+        let _ = read();
+    }
+    found
+}
+
 impl Module {
     fn parse(data: &[u8]) -> Option<Module> {
         let file = object::File::parse(data).ok()?;
@@ -122,24 +257,8 @@ impl Module {
                 }
             })
             .collect();
-        let mut symbols: Vec<Symbol> = file
-            .symbols()
-            .chain(file.dynamic_symbols())
-            .filter(|s| {
-                s.is_definition()
-                    && s.address() != 0
-                    && matches!(s.kind(), SymbolKind::Text | SymbolKind::Data)
-            })
-            .filter_map(|s| {
-                let name = s.name().ok()?;
-                // `$x` and `$d` only mark where code and data alternate.
-                (!name.is_empty() && !name.starts_with('$')).then(|| Symbol {
-                    addr: s.address(),
-                    size: s.size(),
-                    name: name.into(),
-                })
-            })
-            .collect();
+        let mut symbols = defined(&file);
+        symbols.extend(set_aside(&file));
         // Of several names for one address keep the public one: `getpid`
         // rather than `__getpid`.
         let underscores = |s: &Symbol| s.name.bytes().take_while(|&b| b == b'_').count();
@@ -152,10 +271,12 @@ impl Module {
             .dynamic_relocations()
             .into_iter()
             .flatten()
-            .filter_map(|(slot, relocation)| {
-                let RelocationTarget::Symbol(index) = relocation.target() else {
-                    return None;
-                };
+            .filter_map(|(slot, relocation)| match relocation.target() {
+                RelocationTarget::Symbol(index) => Some((slot, index)),
+                _ => None,
+            })
+            .chain(packed_relocations(&file))
+            .filter_map(|(slot, index)| {
                 let name = file.dynamic_symbol_table()?.symbol_by_index(index).ok()?;
                 let name = name.name().ok().filter(|name| !name.is_empty())?;
                 Some((slot, name.into()))
@@ -574,6 +695,45 @@ mod tests {
         assert_eq!(exact.name, "getpid");
         assert_eq!(exact.addr, libc::getpid as *const () as u64);
         assert!(process.find("no_such_symbol_anywhere", 5).0.is_empty());
+    }
+
+    /// A stripped library made of
+    ///
+    ///   static int kept_aside(int x) { return x * 3 + 1; }
+    ///   int shown(int x) { return kept_aside(x) + kept_aside(x + 1); }
+    ///
+    /// whose symbol table went into `.gnu_debugdata`, compressed in several
+    /// blocks as Android's build does it.
+    const SET_ASIDE: &[u8] = include_bytes!("../tests/data/minidebug.elf");
+
+    #[test]
+    fn names_set_aside_for_a_debugger_are_read() {
+        let module = Module::parse(SET_ASIDE).unwrap();
+        let name = |addr| module.lookup(addr).map(|(symbol, _)| &*symbol.name);
+        // The one the file exports, and the one only the packed table has.
+        assert_eq!(name(0x1005), Some("shown"));
+        assert_eq!(name(0x1000), Some("kept_aside"));
+    }
+
+    /// A library for AArch64 that takes `environ` and `stdout` from the C
+    /// library, linked with `--pack-dyn-relocs=android` as Android's own
+    /// libraries are: the two are listed in the packed table only.
+    const PACKED: &[u8] = include_bytes!("../tests/data/packed.elf");
+
+    #[test]
+    fn imports_in_a_packed_table_are_listed() {
+        let module = Module::parse(PACKED).unwrap();
+        let slot = |name: &str| {
+            module
+                .imports
+                .iter()
+                .find(|(_, import)| &**import == name)
+                .map(|(slot, _)| *slot)
+        };
+        assert_eq!(slot("environ"), Some(0x29c8));
+        assert_eq!(slot("stdout"), Some(0x29d0));
+        // And those of the plain table beside it as before.
+        assert_eq!(slot("strlen"), Some(0x2a10));
     }
 
     #[test]

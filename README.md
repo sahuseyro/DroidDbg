@@ -101,7 +101,12 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
   shown. Works on code stripped of its symbols, whose functions are found
   through the unwind tables. Library calls take their names from the import
   table and their arguments from the C library's declarations, and code is
-  not read on past a call that never returns
+  not read on past a call that never returns. A system call is shown as the
+  call it is, `sys_openat(dirfd, pathname, flags, mode)`, with its arguments
+  and its answer
+- Symbols from everywhere a file keeps them: its symbol tables, the
+  compressed table Android's system libraries set aside for debuggers
+  (`.gnu_debugdata`), and imports listed in Android's packed relocations
 - Clean detach when a client disconnects
 
 In the app:
