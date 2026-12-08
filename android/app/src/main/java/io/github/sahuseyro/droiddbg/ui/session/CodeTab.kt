@@ -471,12 +471,12 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 modifier = Modifier.weight(1f),
             )
             Button(
-                "Run here",
+                "Run to",
                 onClick = { vm.runTo(line.addr) },
                 style = ButtonStyle.Soft,
                 enabled = stopped && !vm.busy,
                 height = 36.dp,
-                modifier = Modifier.weight(1.2f),
+                modifier = Modifier.weight(1.1f),
             )
             Button(
                 "Follow",
@@ -484,7 +484,7 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 style = ButtonStyle.Soft,
                 enabled = insn.target != null && insn.branches,
                 height = 36.dp,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1.1f),
             )
             Button(
                 "Hex",

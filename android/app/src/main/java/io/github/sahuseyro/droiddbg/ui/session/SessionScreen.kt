@@ -176,7 +176,7 @@ private fun Dock(vm: SessionViewModel) {
             .clip(shape)
             .background(Dbg.Raised)
             .border(1.dp, Dbg.LineStrong, shape)
-            .padding(start = 16.dp, end = 8.dp),
+            .padding(start = if (vm.target == TargetState.Stopped) 8.dp else 16.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -184,12 +184,12 @@ private fun Dock(vm: SessionViewModel) {
         if (vm.target == TargetState.Stopped) {
             // A stopped target needs every control, so they take the whole
             // dock; why it stopped is on the pill in the header.
+            // The step buttons share what Detach and Run leave, so that on a
+            // narrow screen they give way and Run keeps its label.
             IconButton(Icons.Filled.LinkOff, "Detach", onClick = vm::detach, enabled = idle, size = 44.dp)
-            Spacer(Modifier.weight(1f))
-            StepButton(StepIcons.Into, "Into", "Step into: one instruction", vm::step, idle)
-            StepButton(StepIcons.Over, "Over", "Step over: a call runs until it returns", vm::stepOver, idle)
-            StepButton(StepIcons.Out, "Out", "Step out: run until this function returns", vm::stepOut, idle)
-            Spacer(Modifier.weight(1f))
+            StepButton(StepIcons.Into, "Into", "Step into: one instruction", vm::step, idle, Modifier.weight(1f))
+            StepButton(StepIcons.Over, "Over", "Step over: a call runs until it returns", vm::stepOver, idle, Modifier.weight(1f))
+            StepButton(StepIcons.Out, "Out", "Step out: run until this function returns", vm::stepOut, idle, Modifier.weight(1f))
             Button("Run", onClick = vm::resume, style = ButtonStyle.Accent, icon = Icons.Filled.PlayArrow, enabled = idle)
             return@Row
         }
@@ -221,10 +221,16 @@ private fun Dock(vm: SessionViewModel) {
 
 /** One of the three ways to step: its icon over its name. */
 @Composable
-private fun StepButton(icon: ImageVector, label: String, description: String, onClick: () -> Unit, enabled: Boolean) {
+private fun StepButton(
+    icon: ImageVector,
+    label: String,
+    description: String,
+    onClick: () -> Unit,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
     Column(
-        Modifier
-            .width(54.dp)
+        modifier
             .height(48.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Dbg.Line)
@@ -235,7 +241,7 @@ private fun StepButton(icon: ImageVector, label: String, description: String, on
         verticalArrangement = Arrangement.Center,
     ) {
         Icon(icon, contentDescription = null, tint = Dbg.Text, modifier = Modifier.size(20.dp))
-        Text(label, style = Dbg.Caption.copy(fontSize = 10.sp, lineHeight = 12.sp), color = Dbg.TextDim)
+        Text(label, style = Dbg.Caption.copy(fontSize = 10.sp, lineHeight = 12.sp), color = Dbg.TextDim, maxLines = 1, softWrap = false)
     }
 }
 

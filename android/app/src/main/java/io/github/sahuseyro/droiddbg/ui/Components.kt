@@ -37,6 +37,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -176,6 +178,7 @@ fun Button(
     enabled: Boolean = true,
     height: Dp = 48.dp,
 ) {
+    val compact = height < 44.dp
     val (background, content) = when {
         !enabled -> Dbg.Raised to Dbg.TextGhost
         style == ButtonStyle.Accent -> Dbg.Copper to Dbg.Ink
@@ -188,7 +191,8 @@ fun Button(
             .pressable(enabled = enabled, onClick = onClick)
             .clip(ButtonShape)
             .background(background)
-            .padding(horizontal = 18.dp),
+            // Short buttons sit several to a row, where width is scarce.
+            .padding(horizontal = if (compact) 8.dp else 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -196,7 +200,14 @@ fun Button(
             Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
         }
-        Text(label, style = Dbg.Body, fontWeight = FontWeight.SemiBold, color = content, maxLines = 1)
+        Text(
+            label,
+            style = if (compact) Dbg.Small else Dbg.Body,
+            fontWeight = FontWeight.SemiBold,
+            color = content,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -290,6 +301,16 @@ fun <T> SlidingTabs(
             .padding(4.dp),
     ) {
         val tabWidth = maxWidth / options.size
+        // On a small screen, or with enlarged text, the longest label would
+        // be cut off: shrink them all together until it fits.
+        val base = Dbg.Small.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        val measurer = rememberTextMeasurer()
+        val room = with(LocalDensity.current) { (tabWidth - 6.dp).toPx() }
+        val labels = options.map(label)
+        val textStyle = remember(labels, room, measurer) {
+            val widest = labels.maxOfOrNull { measurer.measure(it, base, softWrap = false).size.width } ?: 0
+            if (widest <= room) base else base.copy(fontSize = (14f * room / widest).coerceAtLeast(9f).sp)
+        }
         val index = options.indexOf(selected).coerceAtLeast(0)
         val offset by animateDpAsState(tabWidth * index, spring(dampingRatio = 0.85f, stiffness = 500f), label = "tab")
         Box(
@@ -314,10 +335,11 @@ fun <T> SlidingTabs(
                 ) {
                     Text(
                         label(option),
-                        style = Dbg.Small.copy(fontSize = 14.sp),
+                        style = textStyle,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         color = color,
                         maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }

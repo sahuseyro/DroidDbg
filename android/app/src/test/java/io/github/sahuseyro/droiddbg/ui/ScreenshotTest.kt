@@ -41,6 +41,9 @@ import org.junit.runner.RunWith
 import android.os.Looper
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -294,6 +297,28 @@ class ScreenshotTest {
 
     @Test
     fun codeAtBreakpoint() {
+        val vm = codeWithSelection()
+        shoot("session-code") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /**
+     * A small phone with enlarged text: the tightest the layout has to fit.
+     * Kept out of the documentation; it exists to be looked at when rows of
+     * buttons change.
+     */
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-320dpi")
+    fun codeOnANarrowScreen() {
+        val vm = codeWithSelection()
+        shoot("check-narrow-code") {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1.15f)) {
+                SessionScreen(vm, onBack = {})
+            }
+        }
+    }
+
+    private fun codeWithSelection(): SessionViewModel {
         val vm = session()
         vm.tab = SessionTab.Code
         vm.attach()
@@ -314,7 +339,7 @@ class ScreenshotTest {
         // Select an instruction a little further on, to show what can be done with one.
         val after = vm.code.dropWhile { it.addr != here }.take(9)
         vm.codeSelected = (after.drop(1).firstOrNull { it.insn.kind != InstructionKind.Other } ?: after[3]).addr
-        shoot("session-code") { SessionScreen(vm, onBack = {}) }
+        return vm
     }
 
     @Test
