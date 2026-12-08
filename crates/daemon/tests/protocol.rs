@@ -208,6 +208,161 @@ fn debug_session_over_the_wire() {
 }
 
 #[test]
+fn code_view_and_breakpoints_over_the_wire() {
+    let mut client = Client::connect(&start_daemon("code")).unwrap();
+    let target = Target::spawn();
+    let pid = target.pid();
+    client.call(Command::Attach { pid }, &[]).unwrap();
+    let pc = match client
+        .call(Command::Regs { pid, tid: pid }, &[])
+        .unwrap()
+        .msg
+    {
+        Reply::Regs { regs } => regs.pc,
+        other => panic!("{other:?}"),
+    };
+
+    // A listing around the pc: instructions follow one another without
+    // gaps, one of them starts at the pc, and the payload is their bytes.
+    let listing = client
+        .call(
+            Command::Disasm {
+                pid,
+                addr: pc,
+                before: 6,
+                count: 12,
+            },
+            &[],
+        )
+        .unwrap();
+    let Reply::Instructions { instructions } = listing.msg else {
+        panic!("not a listing");
+    };
+    assert!(instructions.len() >= 12);
+    let at_pc = instructions.iter().position(|i| i.addr == pc).unwrap();
+    assert!(at_pc >= 1, "nothing was decoded before the pc");
+    assert_eq!(instructions.len() - at_pc, 12);
+    for pair in instructions.windows(2) {
+        assert_eq!(pair[0].addr + pair[0].len as u64, pair[1].addr);
+    }
+    let total: usize = instructions.iter().map(|i| i.len as usize).sum();
+    assert_eq!(listing.payload.len(), total);
+    assert!(instructions.iter().all(|i| !i.text.is_empty()));
+
+    // Symbols: a libc function is found by name, and its address is named
+    // again in a listing and by a direct question.
+    let found = client
+        .call(
+            Command::FindSymbols {
+                pid,
+                query: "_exit".into(),
+                max: 5,
+            },
+            &[],
+        )
+        .unwrap();
+    let Reply::Symbols { symbols, .. } = found.msg else {
+        panic!("not symbols");
+    };
+    let exit = symbols[0].addr;
+    assert_eq!(symbols[0].name, "_exit");
+    let named = client
+        .call(
+            Command::Symbolize {
+                pid,
+                addrs: vec![exit, exit + 1, 0x10],
+            },
+            &[],
+        )
+        .unwrap();
+    let Reply::Names { names } = named.msg else {
+        panic!("not names");
+    };
+    assert_eq!(names[0].as_ref().unwrap().name, "_exit");
+    assert_eq!(names[1].as_ref().unwrap().offset, 1);
+    assert_eq!(names[2], None);
+
+    let disasm_exit = Command::Disasm {
+        pid,
+        addr: exit,
+        before: 0,
+        count: 4,
+    };
+    let before = client.call(disasm_exit.clone(), &[]).unwrap();
+    let Reply::Instructions { instructions } = &before.msg else {
+        panic!("not a listing");
+    };
+    let symbol = instructions[0].symbol.as_ref().unwrap();
+    assert_eq!((symbol.name.as_str(), symbol.offset), ("_exit", 0));
+
+    // A breakpoint there never fires in this target, but while the target
+    // runs its trap must not show up in memory reads or in listings.
+    let read_exit = Command::ReadMem {
+        pid,
+        addr: exit,
+        len: 8,
+    };
+    let code = client.call(read_exit.clone(), &[]).unwrap().payload;
+    assert_eq!(
+        client
+            .call(Command::SetBreakpoint { pid, addr: exit }, &[])
+            .unwrap()
+            .msg,
+        Reply::Breakpoints { addrs: vec![exit] }
+    );
+    client.call(Command::Continue { pid }, &[]).unwrap();
+    assert_eq!(client.call(read_exit, &[]).unwrap().payload, code);
+    assert_eq!(client.call(disasm_exit, &[]).unwrap(), before);
+    assert_eq!(
+        client.call(Command::Breakpoints { pid }, &[]).unwrap().msg,
+        Reply::Breakpoints { addrs: vec![exit] }
+    );
+
+    // A breakpoint the loop does reach stops it and says so.
+    client
+        .call(Command::SetBreakpoint { pid, addr: pc }, &[])
+        .unwrap();
+    match client.wait_event().unwrap() {
+        Event::Stopped { stop, .. } => {
+            assert_eq!((stop.reason, stop.pc), (StopReason::Breakpoint, pc));
+        }
+        other => panic!("{other:?}"),
+    }
+    client
+        .call(Command::RemoveBreakpoint { pid, addr: pc }, &[])
+        .unwrap();
+
+    // Stepping over and out both end in a stop, by reply or by event.
+    match client
+        .call(Command::StepOver { pid, tid: pid }, &[])
+        .unwrap()
+        .msg
+    {
+        Reply::Stopped { stop } => assert_eq!(stop.reason, StopReason::Trap),
+        Reply::Done {} => assert!(matches!(
+            client.wait_event().unwrap(),
+            Event::Stopped { .. }
+        )),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        client
+            .call(Command::StepOut { pid, tid: pid }, &[])
+            .unwrap()
+            .msg,
+        Reply::Done {}
+    );
+    assert!(matches!(
+        client.wait_event().unwrap(),
+        Event::Stopped { .. }
+    ));
+    assert_eq!(
+        remote_code(client.call(Command::RunTo { pid, addr: 0x10 }, &[])),
+        ErrorCode::MemoryFault
+    );
+}
+
+#[test]
 fn disconnect_releases_the_target() {
     let addr = start_daemon("release");
     let mut target = Target::spawn();

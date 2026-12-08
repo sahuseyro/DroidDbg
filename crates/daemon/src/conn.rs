@@ -5,15 +5,21 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use droiddbg_core::debug::Session;
+use droiddbg_core::disasm::{self, Arch};
 use droiddbg_core::scan::{scan, ScanOptions};
+use droiddbg_core::symbols::Symbols;
 use droiddbg_core::{mem, procfs, regs};
 use droiddbg_proto::{
-    read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, ProtoError, Reply,
-    Request, Response, ServerMessage, PROTOCOL_VERSION,
+    read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction, ProtoError,
+    Reply, Request, Response, ServerMessage, PROTOCOL_VERSION,
 };
 
 /// Largest single memory read; clients page through bigger ranges.
 const MAX_READ: u32 = 16 * 1024 * 1024;
+/// Most instructions one request disassembles, on either side of its address.
+const MAX_INSTRUCTIONS: u32 = 1024;
+/// Most addresses one request names, and most symbols one search returns.
+const MAX_NAMES: usize = 4096;
 
 struct Fail(ErrorCode, String);
 
@@ -34,6 +40,7 @@ fn send(writer: &Writer, msg: &ServerMessage, payload: &[u8]) -> Result<(), Prot
 struct Conn {
     writer: Writer,
     sessions: HashMap<i32, Session>,
+    symbols: Symbols,
 }
 
 /// Serves one client until `reader` reaches end of stream.
@@ -41,6 +48,7 @@ pub fn run(mut reader: impl Read, writer: Box<dyn Write + Send>) {
     let mut conn = Conn {
         writer: Arc::new(Mutex::new(writer)),
         sessions: HashMap::new(),
+        symbols: Symbols::default(),
     };
 
     loop {
@@ -95,6 +103,100 @@ impl Conn {
             .ok_or_else(|| Fail(ErrorCode::NotAttached, format!("not attached to {pid}")))
     }
 
+    /// Reads target memory as the program has it: where a breakpoint's
+    /// trap is in place, the code it stands in for is returned instead.
+    fn read_code(&self, pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, Fail> {
+        let mut data = mem::read_memory(pid, addr, len)?;
+        let patches = match self.sessions.get(&pid) {
+            Some(session) => session.patches().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for (at, original) in patches {
+            for (i, byte) in original.into_iter().enumerate() {
+                let slot = (at + i as u64)
+                    .checked_sub(addr)
+                    .and_then(|offset| data.get_mut(offset as usize));
+                if let Some(slot) = slot {
+                    *slot = byte;
+                }
+            }
+        }
+        Ok(data)
+    }
+
+    fn disassemble(
+        &mut self,
+        pid: i32,
+        addr: u64,
+        before: u32,
+        count: u32,
+    ) -> Result<(Reply, Vec<u8>), Fail> {
+        if count == 0 || count > MAX_INSTRUCTIONS || before > MAX_INSTRUCTIONS {
+            return Err(Fail(
+                ErrorCode::BadRequest,
+                format!("instruction counts must be 1..={MAX_INSTRUCTIONS}"),
+            ));
+        }
+        let arch = Arch::NATIVE;
+        let longest = arch.max_len() as u64;
+        let fault = || Fail(ErrorCode::MemoryFault, format!("no code at {addr:#x}"));
+
+        // Look back no further than the start of the mapping: what lies
+        // below it is something else, or nothing.
+        let floor = self
+            .symbols
+            .process(pid)?
+            .region_at(addr)
+            .ok_or_else(fault)?
+            .start;
+        // Variable-width code is searched for a start that lines up, which
+        // costs more the further back it looks; six bytes an instruction
+        // is plenty.
+        let back = before as u64 * longest.min(6);
+        let low = addr.saturating_sub(back).max(floor);
+        let len = (addr - low) + count as u64 * longest;
+        let bytes = self.read_code(pid, low, len as usize)?;
+        let split = (addr - low) as usize;
+        if bytes.len() <= split {
+            return Err(fault());
+        }
+
+        let start = disasm::start_before(arch, &bytes[..split], addr, before as usize);
+        let mut decoded = disasm::decode_run(
+            arch,
+            &bytes[(start - low) as usize..split],
+            start,
+            usize::MAX,
+        );
+        decoded.extend(disasm::decode_run(
+            arch,
+            &bytes[split..],
+            addr,
+            count as usize,
+        ));
+
+        let mut process = self.symbols.process(pid)?;
+        let mut payload = Vec::new();
+        let instructions = decoded
+            .into_iter()
+            .map(|(at, insn)| {
+                let offset = (at - low) as usize;
+                let end = (offset + insn.len as usize).min(bytes.len());
+                payload.extend_from_slice(&bytes[offset..end]);
+                Instruction {
+                    addr: at,
+                    len: (end - offset) as u8,
+                    text: insn.text,
+                    kind: insn.kind,
+                    target: insn.target,
+                    symbol: process.name(at),
+                    target_symbol: insn.target.and_then(|t| process.name(t)),
+                }
+            })
+            .collect();
+        Ok((Reply::Instructions { instructions }, payload))
+    }
+
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
@@ -132,7 +234,7 @@ impl Conn {
                         format!("read length must be 1..={MAX_READ}"),
                     ));
                 }
-                let data = mem::read_memory(pid, addr, len as usize)?;
+                let data = self.read_code(pid, addr, len as usize)?;
                 Ok((Reply::Data { addr }, data))
             }
             Command::WriteMem { pid, addr } => {
@@ -198,6 +300,50 @@ impl Conn {
             Command::Step { pid, tid } => plain(Reply::Stopped {
                 stop: self.session(pid)?.step(tid)?,
             }),
+            Command::StepOver { pid, tid } => match self.session(pid)?.step_over(tid)? {
+                Some(stop) => plain(Reply::Stopped { stop }),
+                None => plain(Reply::Done {}),
+            },
+            Command::StepOut { pid, tid } => {
+                self.session(pid)?.step_out(tid)?;
+                plain(Reply::Done {})
+            }
+            Command::RunTo { pid, addr } => {
+                self.session(pid)?.run_to(addr)?;
+                plain(Reply::Done {})
+            }
+            Command::SetBreakpoint { pid, addr } => plain(Reply::Breakpoints {
+                addrs: self.session(pid)?.set_breakpoint(addr)?,
+            }),
+            Command::RemoveBreakpoint { pid, addr } => plain(Reply::Breakpoints {
+                addrs: self.session(pid)?.remove_breakpoint(addr)?,
+            }),
+            Command::Breakpoints { pid } => plain(Reply::Breakpoints {
+                addrs: self.session(pid)?.breakpoints()?,
+            }),
+            Command::Disasm {
+                pid,
+                addr,
+                before,
+                count,
+            } => self.disassemble(pid, addr, before, count),
+            Command::Symbolize { pid, addrs } => {
+                if addrs.len() > MAX_NAMES {
+                    return Err(Fail(
+                        ErrorCode::BadRequest,
+                        format!("at most {MAX_NAMES} addresses per request"),
+                    ));
+                }
+                let mut process = self.symbols.process(pid)?;
+                plain(Reply::Names {
+                    names: addrs.into_iter().map(|a| process.name(a)).collect(),
+                })
+            }
+            Command::FindSymbols { pid, query, max } => {
+                let max = (max as usize).min(MAX_NAMES);
+                let (symbols, truncated) = self.symbols.process(pid)?.find(&query, max);
+                plain(Reply::Symbols { symbols, truncated })
+            }
         }
     }
 }
@@ -208,7 +354,13 @@ fn target_pid(cmd: &Command) -> Option<i32> {
         | Command::Regs { pid, .. }
         | Command::Interrupt { pid }
         | Command::Continue { pid }
-        | Command::Step { pid, .. } => Some(pid),
+        | Command::Step { pid, .. }
+        | Command::StepOver { pid, .. }
+        | Command::StepOut { pid, .. }
+        | Command::RunTo { pid, .. }
+        | Command::SetBreakpoint { pid, .. }
+        | Command::RemoveBreakpoint { pid, .. }
+        | Command::Breakpoints { pid } => Some(pid),
         _ => None,
     }
 }

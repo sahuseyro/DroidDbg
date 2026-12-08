@@ -5,8 +5,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use droiddbg_core::debug::Session;
+use droiddbg_core::disasm::{self, Arch};
+use droiddbg_core::mem::read_memory;
+use droiddbg_core::symbols::Symbols;
 use droiddbg_core::Error;
-use droiddbg_proto::{Event, ExitStatus, StopReason};
+use droiddbg_proto::{Event, ExitStatus, InstructionKind, StopInfo, StopReason};
 
 /// A child that burns CPU in user space, so single-steps always finish.
 struct Target(Child);
@@ -157,4 +160,170 @@ fn send_signal(pid: i32, signal: i32) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// Collects the events of a session so a test can wait for the next stop.
+fn events() -> (Box<dyn Fn(Event) + Send>, mpsc::Receiver<Event>) {
+    let (tx, rx) = mpsc::channel();
+    (
+        Box::new(move |event| {
+            let _ = tx.send(event);
+        }),
+        rx,
+    )
+}
+
+fn next_stop(rx: &mpsc::Receiver<Event>) -> StopInfo {
+    match rx.recv_timeout(Duration::from_secs(10)).expect("a stop") {
+        Event::Stopped { stop, .. } => stop,
+        other => panic!("expected a stop, got {other:?}"),
+    }
+}
+
+fn instruction(pid: i32, pc: u64) -> disasm::Decoded {
+    let bytes = read_memory(pid, pc, Arch::NATIVE.max_len()).unwrap();
+    disasm::decode(Arch::NATIVE, &bytes, pc)
+}
+
+/// Single-steps until the thread stands on an instruction of `kind`.
+fn step_to(session: &Session, pid: i32, kind: InstructionKind) -> (u64, disasm::Decoded) {
+    let mut pc = session.regs(pid).unwrap().pc;
+    for _ in 0..200_000 {
+        let insn = instruction(pid, pc);
+        if insn.kind == kind {
+            return (pc, insn);
+        }
+        pc = session.step(pid).unwrap().pc;
+    }
+    panic!("no {kind:?} instruction in 200000 steps");
+}
+
+#[test]
+fn breakpoint_stops_the_target_and_hides_its_trap() {
+    let target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    // The shell spins in a loop, so wherever it is now it will be again.
+    let here = session.regs(pid).unwrap().pc;
+    let code = read_memory(pid, here, 4).unwrap();
+    for _ in 0..3 {
+        session.step(pid).unwrap();
+    }
+    assert_eq!(session.set_breakpoint(here).unwrap(), [here]);
+    // While the target is stopped the code is untouched.
+    assert_eq!(read_memory(pid, here, 4).unwrap(), code);
+
+    for _ in 0..3 {
+        session.cont().unwrap();
+        let stop = next_stop(&rx);
+        assert_eq!(
+            (stop.reason, stop.pc, stop.tid),
+            (StopReason::Breakpoint, here, pid)
+        );
+        assert_eq!(session.regs(pid).unwrap().pc, here);
+        assert_eq!(read_memory(pid, here, 4).unwrap(), code);
+    }
+
+    // Stepping off a breakpoint executes the real instruction.
+    assert_eq!(session.step(pid).unwrap().reason, StopReason::Trap);
+
+    assert!(session.remove_breakpoint(here).unwrap().is_empty());
+    assert!(session.remove_breakpoint(here).is_err());
+
+    // A breakpoint the loop never reaches: while the target runs, its trap
+    // is in memory and the code it replaced is on record.
+    let mut symbols = Symbols::default();
+    let exit = symbols.process(pid).unwrap().find("_exit", 1).0[0].addr;
+    let exit_code = read_memory(pid, exit, 4).unwrap();
+    session.set_breakpoint(exit).unwrap();
+    session.cont().unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_ne!(read_memory(pid, exit, 4).unwrap(), exit_code);
+    let patches = session.patches().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].0, exit);
+    assert!(exit_code.starts_with(&patches[0].1));
+    assert!(session.remove_breakpoint(exit).unwrap().is_empty());
+    assert_eq!(read_memory(pid, exit, 4).unwrap(), exit_code);
+    assert_eq!(read_memory(pid, here, 4).unwrap(), code);
+
+    // A breakpoint set on a running target takes effect at once.
+    session.set_breakpoint(here).unwrap();
+    assert_eq!(next_stop(&rx).pc, here);
+    assert!(matches!(
+        session.set_breakpoint(0x10),
+        Err(Error::MemoryFault { .. })
+    ));
+
+    // Detaching leaves the code as it was.
+    session.cont().unwrap();
+    session.detach().unwrap();
+    assert_eq!(read_memory(pid, here, 4).unwrap(), code);
+}
+
+#[test]
+fn run_to_stops_once_at_the_address() {
+    let target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    let here = session.regs(pid).unwrap().pc;
+    session.step(pid).unwrap();
+    session.run_to(here).unwrap();
+    let stop = next_stop(&rx);
+    assert_eq!((stop.reason, stop.pc), (StopReason::Trap, here));
+    assert!(session.breakpoints().unwrap().is_empty());
+
+    // The temporary breakpoint is gone: the target now runs freely.
+    session.cont().unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn step_over_runs_a_call_to_its_return() {
+    let target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    // An ordinary instruction is simply stepped.
+    let (_, _) = step_to(&session, pid, InstructionKind::Other);
+    assert!(session.step_over(pid).unwrap().is_some());
+
+    let (call, insn) = step_to(&session, pid, InstructionKind::Call);
+    let sp = session.regs(pid).unwrap().sp;
+    let stop = match session.step_over(pid).unwrap() {
+        Some(stop) => stop,
+        None => next_stop(&rx),
+    };
+    assert_eq!(stop.reason, StopReason::Trap);
+    assert_eq!(stop.pc, call + insn.len as u64);
+    assert_eq!(session.regs(pid).unwrap().sp, sp);
+    assert!(session.threads().unwrap().iter().all(|t| t.stopped));
+}
+
+#[test]
+fn step_out_stops_in_the_caller() {
+    let target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    // Step into a call, then ask to be taken back out of it.
+    let (call, insn) = step_to(&session, pid, InstructionKind::Call);
+    let sp = session.regs(pid).unwrap().sp;
+    session.step(pid).unwrap();
+    session.step_out(pid).unwrap();
+    let stop = next_stop(&rx);
+    assert_eq!(stop.reason, StopReason::Trap);
+    assert_eq!(stop.pc, call + insn.len as u64);
+    assert_eq!(session.regs(pid).unwrap().sp, sp);
+
+    // Interrupting a step-out that cannot finish leaves the target stopped.
+    session.step_out(pid).unwrap();
+    session.interrupt().unwrap();
+    assert!(session.threads().unwrap()[0].stopped);
 }

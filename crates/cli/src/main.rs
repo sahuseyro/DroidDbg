@@ -62,6 +62,23 @@ enum Action {
         #[arg(long, default_value_t = 1000)]
         max: u32,
     },
+    /// Disassemble code
+    Disasm {
+        pid: i32,
+        #[arg(value_parser = parse_u64)]
+        addr: u64,
+        /// Number of instructions
+        #[arg(default_value_t = 24)]
+        count: u32,
+    },
+    /// Find symbols by name
+    Symbols {
+        pid: i32,
+        /// Part of the name; `Class::method` finds C++ members
+        query: String,
+        #[arg(long, default_value_t = 100)]
+        max: u32,
+    },
     /// Attach, print threads and registers, then detach
     Regs {
         pid: i32,
@@ -206,6 +223,42 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
                 }
                 let more = if truncated { " (stopped at --max)" } else { "" };
                 eprintln!("{} match(es){more}", addrs.len());
+            }
+        }
+        Action::Disasm { pid, addr, count } => {
+            let cmd = Command::Disasm {
+                pid,
+                addr,
+                before: 0,
+                count,
+            };
+            let frame = client.call(cmd, &[])?;
+            if let Reply::Instructions { instructions } = frame.msg {
+                let mut bytes = frame.payload.as_slice();
+                for insn in instructions {
+                    if let Some(symbol) = insn.symbol.as_ref().filter(|s| s.offset == 0) {
+                        println!("{}!{}:", symbol.module, symbol.name);
+                    }
+                    let (own, rest) = bytes.split_at((insn.len as usize).min(bytes.len()));
+                    bytes = rest;
+                    let hex: String = own.iter().map(|b| format!("{b:02x}")).collect();
+                    let target = match &insn.target_symbol {
+                        Some(s) if s.offset == 0 => format!("  ; {}", s.name),
+                        Some(s) => format!("  ; {}+{:#x}", s.name, s.offset),
+                        None => String::new(),
+                    };
+                    println!("{:016x}  {hex:<22} {}{target}", insn.addr, insn.text);
+                }
+            }
+        }
+        Action::Symbols { pid, query, max } => {
+            let cmd = Command::FindSymbols { pid, query, max };
+            if let Reply::Symbols { symbols, truncated } = client.call(cmd, &[])?.msg {
+                for s in &symbols {
+                    println!("{:016x} {:>8x}  {}!{}", s.addr, s.size, s.module, s.name);
+                }
+                let more = if truncated { " (stopped at --max)" } else { "" };
+                eprintln!("{} symbol(s){more}", symbols.len());
             }
         }
         Action::Regs { pid, tid } => {

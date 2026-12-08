@@ -42,6 +42,10 @@ pub const ARCH: &str = LAYOUT.arch;
 /// Number of 64-bit words in the register set.
 pub const WORDS: usize = LAYOUT.names.len();
 
+/// Which of those words are the program counter and the stack pointer.
+pub const PC: usize = LAYOUT.pc;
+pub const SP: usize = LAYOUT.sp;
+
 /// Builds the protocol register set from the raw kernel words.
 pub fn from_raw(raw: &[u64]) -> Registers {
     let values = LAYOUT

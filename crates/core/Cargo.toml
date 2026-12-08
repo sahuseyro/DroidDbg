@@ -8,7 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cpp_demangle.workspace = true
 droiddbg-proto.workspace = true
 libc.workspace = true
 memchr.workspace = true
+object.workspace = true
+rustc-demangle.workspace = true
 thiserror.workspace = true
+yaxpeax-arch.workspace = true
+yaxpeax-arm.workspace = true
+yaxpeax-x86.workspace = true

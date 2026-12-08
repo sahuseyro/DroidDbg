@@ -1,0 +1,388 @@
+//! Symbol names for addresses in a target, read from the ELF files it has
+//! mapped.
+//!
+//! Libraries are read through `/proc/pid/root`, so the target's own view of
+//! the file system is used. A library an app loads straight out of its APK
+//! is found too: the ELF image then starts somewhere inside the file, at
+//! the offset of one of the file's mappings.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef};
+use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
+
+use crate::{procfs, Result};
+
+/// Files larger than this are not searched for symbols.
+const MAX_FILE: u64 = 512 * 1024 * 1024;
+/// A symbol without a size is taken to cover at most this much.
+const UNSIZED_REACH: u64 = 0x1000;
+
+struct Segment {
+    offset: u64,
+    vaddr: u64,
+    file_size: u64,
+}
+
+struct Symbol {
+    addr: u64,
+    size: u64,
+    /// As stored in the file; demangled only when shown.
+    name: Box<str>,
+}
+
+/// The parts of one ELF image the debugger uses.
+struct Module {
+    segments: Vec<Segment>,
+    /// Sorted by address, one per address.
+    symbols: Vec<Symbol>,
+}
+
+impl Module {
+    fn parse(data: &[u8]) -> Option<Module> {
+        let file = object::File::parse(data).ok()?;
+        let segments = file
+            .segments()
+            .map(|s| {
+                let (offset, file_size) = s.file_range();
+                Segment {
+                    offset,
+                    vaddr: s.address(),
+                    file_size,
+                }
+            })
+            .collect();
+        let mut symbols: Vec<Symbol> = file
+            .symbols()
+            .chain(file.dynamic_symbols())
+            .filter(|s| {
+                s.is_definition()
+                    && s.address() != 0
+                    && matches!(s.kind(), SymbolKind::Text | SymbolKind::Data)
+            })
+            .filter_map(|s| {
+                let name = s.name().ok()?;
+                // `$x` and `$d` only mark where code and data alternate.
+                (!name.is_empty() && !name.starts_with('$')).then(|| Symbol {
+                    addr: s.address(),
+                    size: s.size(),
+                    name: name.into(),
+                })
+            })
+            .collect();
+        // Of several names for one address keep the public one: `getpid`
+        // rather than `__getpid`.
+        let underscores = |s: &Symbol| s.name.bytes().take_while(|&b| b == b'_').count();
+        symbols.sort_by(|a, b| {
+            (a.addr, underscores(a), a.name.len()).cmp(&(b.addr, underscores(b), b.name.len()))
+        });
+        symbols.dedup_by_key(|s| s.addr);
+        Some(Module { segments, symbols })
+    }
+
+    /// Virtual address, as the file numbers them, of a file offset.
+    fn vaddr_at(&self, offset: u64) -> Option<u64> {
+        self.segments
+            .iter()
+            .find(|s| offset >= s.offset && offset - s.offset < s.file_size)
+            .map(|s| offset - s.offset + s.vaddr)
+    }
+
+    fn offset_of(&self, vaddr: u64) -> Option<u64> {
+        self.segments
+            .iter()
+            .find(|s| vaddr >= s.vaddr && vaddr - s.vaddr < s.file_size)
+            .map(|s| vaddr - s.vaddr + s.offset)
+    }
+
+    fn lookup(&self, vaddr: u64) -> Option<(&Symbol, u64)> {
+        let index = self.symbols.partition_point(|s| s.addr <= vaddr);
+        let symbol = &self.symbols[index.checked_sub(1)?];
+        let offset = vaddr - symbol.addr;
+        let reach = if symbol.size == 0 {
+            UNSIZED_REACH
+        } else {
+            symbol.size
+        };
+        (offset < reach).then_some((symbol, offset))
+    }
+}
+
+/// C++ and Rust names as a person would write them, without parameters.
+pub fn demangle(name: &str) -> String {
+    if let Ok(rust) = rustc_demangle::try_demangle(name) {
+        return format!("{rust:#}");
+    }
+    if name.starts_with("_Z") {
+        if let Ok(symbol) = cpp_demangle::Symbol::new(name) {
+            let options = cpp_demangle::DemangleOptions::new().no_params();
+            if let Ok(text) = symbol.demangle_with_options(&options) {
+                return text;
+            }
+        }
+    }
+    name.to_string()
+}
+
+fn open(pid: i32, path: &str) -> Option<File> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    File::open(format!("/proc/{pid}/root{path}"))
+        .or_else(|_| File::open(path))
+        .ok()
+}
+
+fn is_elf_at(file: &File, offset: u64) -> bool {
+    let mut magic = [0u8; 4];
+    file.read_exact_at(&mut magic, offset).is_ok() && &magic == b"\x7fELF"
+}
+
+/// Reads the ELF image that starts at `base` in `file`.
+fn read_image(file: &mut File, base: u64) -> Option<Vec<u8>> {
+    let size = file.metadata().ok()?.len();
+    if base == 0 {
+        if size > MAX_FILE {
+            return None;
+        }
+        let mut data = Vec::with_capacity(size as usize);
+        file.read_to_end(&mut data).ok()?;
+        return Some(data);
+    }
+    // Inside an archive the image ends where its section headers do.
+    let mut header = [0u8; 64];
+    file.read_exact_at(&mut header, base).ok()?;
+    let section_offset = u64::from_le_bytes(header[0x28..0x30].try_into().ok()?);
+    let entry_size = u16::from_le_bytes([header[0x3a], header[0x3b]]) as u64;
+    let entries = u16::from_le_bytes([header[0x3c], header[0x3d]]) as u64;
+    let len = (section_offset + entry_size * entries).min(size.checked_sub(base)?);
+    if len > MAX_FILE {
+        return None;
+    }
+    let mut data = vec![0u8; len as usize];
+    file.read_exact_at(&mut data, base).ok()?;
+    Some(data)
+}
+
+fn short_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Parsed modules, kept for as long as a client is connected so each file
+/// is read once.
+#[derive(Default)]
+pub struct Symbols {
+    /// By path and the offset the image starts at; `None` for files that
+    /// hold no usable image.
+    modules: HashMap<(String, u64), Option<Arc<Module>>>,
+}
+
+impl Symbols {
+    /// Takes a snapshot of the target's mappings to resolve against.
+    pub fn process(&mut self, pid: i32) -> Result<Process<'_>> {
+        Ok(Process {
+            pid,
+            regions: procfs::maps(pid)?,
+            symbols: self,
+        })
+    }
+}
+
+/// One target's address space, with names.
+pub struct Process<'a> {
+    pid: i32,
+    regions: Vec<MapRegion>,
+    symbols: &'a mut Symbols,
+}
+
+impl Process<'_> {
+    pub fn region_at(&self, addr: u64) -> Option<&MapRegion> {
+        let index = self.regions.partition_point(|r| r.end <= addr);
+        self.regions.get(index).filter(|r| r.start <= addr)
+    }
+
+    /// Where in `region`'s file the ELF image it belongs to starts.
+    fn image_base(&self, region: &MapRegion, file: &File) -> Option<u64> {
+        if is_elf_at(file, 0) {
+            return Some(0);
+        }
+        let mut offsets: Vec<u64> = self
+            .regions
+            .iter()
+            .filter(|r| r.path == region.path && r.offset <= region.offset)
+            .map(|r| r.offset)
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets.into_iter().rev().find(|&o| is_elf_at(file, o))
+    }
+
+    fn module(&mut self, region: &MapRegion) -> Option<(u64, Arc<Module>)> {
+        // The common case, a plain library, needs no look at the file.
+        let plain = (region.path.clone(), 0);
+        if let Some(cached) = self.symbols.modules.get(&plain) {
+            return cached.as_ref().map(|m| (0, Arc::clone(m)));
+        }
+        let found = open(self.pid, &region.path).and_then(|file| {
+            let base = self.image_base(region, &file)?;
+            Some((file, base))
+        });
+        let Some((mut file, base)) = found else {
+            // Not a file, or one with no image in it: do not look again.
+            self.symbols.modules.insert(plain, None);
+            return None;
+        };
+        let key = (region.path.clone(), base);
+        if let Some(cached) = self.symbols.modules.get(&key) {
+            return cached.as_ref().map(|m| (base, Arc::clone(m)));
+        }
+        let module = read_image(&mut file, base)
+            .and_then(|data| Module::parse(&data))
+            .map(Arc::new);
+        self.symbols.modules.insert(key, module.clone());
+        module.map(|m| (base, m))
+    }
+
+    /// The symbol `addr` lies in.
+    pub fn name(&mut self, addr: u64) -> Option<SymbolRef> {
+        let region = self.region_at(addr)?.clone();
+        let (base, module) = self.module(&region)?;
+        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+        let (symbol, offset) = module.lookup(module.vaddr_at(offset)?)?;
+        Some(SymbolRef {
+            module: short_name(&region.path).to_string(),
+            name: demangle(&symbol.name),
+            offset,
+        })
+    }
+
+    /// Symbols whose name contains `query`, best matches first. A query
+    /// with `::` in it matches when every part is in the name, which is how
+    /// a mangled C++ name holds them.
+    pub fn find(&mut self, query: &str, max: usize) -> (Vec<SymbolInfo>, bool) {
+        let parts: Vec<&str> = query.split("::").filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return (Vec::new(), false);
+        }
+        let regions = self.regions.clone();
+        let mut seen: Vec<(String, u64)> = Vec::new();
+        let mut found: Vec<(u8, SymbolInfo)> = Vec::new();
+        for region in regions.iter().filter(|r| r.path.starts_with('/')) {
+            let Some((base, module)) = self.module(region) else {
+                continue;
+            };
+            let key = (region.path.clone(), base);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            for symbol in &module.symbols {
+                if !parts.iter().all(|p| contains_ignore_case(&symbol.name, p)) {
+                    continue;
+                }
+                // Where the symbol is in memory: the mapping of this file
+                // that covers its place in the image.
+                let Some(file_offset) = module.offset_of(symbol.addr).map(|o| o + base) else {
+                    continue;
+                };
+                let Some(mapped) = regions.iter().find(|r| {
+                    r.path == region.path
+                        && file_offset >= r.offset
+                        && file_offset - r.offset < r.len()
+                }) else {
+                    continue;
+                };
+                let name = demangle(&symbol.name);
+                let rank = if name.eq_ignore_ascii_case(query) {
+                    0
+                } else if name.len() >= query.len()
+                    && name.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes())
+                {
+                    1
+                } else {
+                    2
+                };
+                found.push((
+                    rank,
+                    SymbolInfo {
+                        module: short_name(&region.path).to_string(),
+                        name,
+                        addr: mapped.start + (file_offset - mapped.offset),
+                        size: symbol.size,
+                    },
+                ));
+            }
+        }
+        found.sort_by(|a, b| {
+            (a.0, a.1.name.len(), &a.1.name, a.1.addr).cmp(&(
+                b.0,
+                b.1.name.len(),
+                &b.1.name,
+                b.1.addr,
+            ))
+        });
+        let truncated = found.len() > max;
+        found.truncate(max);
+        (found.into_iter().map(|(_, s)| s).collect(), truncated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_a_libc_function_in_this_process() {
+        let me = std::process::id() as i32;
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+
+        let getpid = libc::getpid as *const () as u64;
+        let name = process.name(getpid).expect("getpid has a symbol");
+        assert_eq!((name.name.as_str(), name.offset), ("getpid", 0));
+        assert!(name.module.starts_with("libc"), "{}", name.module);
+        assert_eq!(process.name(getpid + 2).unwrap().offset, 2);
+
+        // The stack belongs to no file.
+        let local = 0u8;
+        assert_eq!(process.name(&local as *const u8 as u64), None);
+    }
+
+    #[test]
+    fn finds_symbols_by_name_at_their_address() {
+        let me = std::process::id() as i32;
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+
+        let (found, _) = process.find("getpid", 50);
+        let exact = &found[0];
+        assert_eq!(exact.name, "getpid");
+        assert_eq!(exact.addr, libc::getpid as *const () as u64);
+        assert!(process.find("no_such_symbol_anywhere", 5).0.is_empty());
+    }
+
+    #[test]
+    fn demangles_rust_and_cpp() {
+        assert_eq!(
+            demangle("_ZN3art9ArtMethod6InvokeEPNS_6ThreadEPjjPNS_6JValueEPKc"),
+            "art::ArtMethod::Invoke"
+        );
+        assert_eq!(
+            demangle("_ZN4core3fmt5write17h0123456789abcdefE"),
+            "core::fmt::write"
+        );
+        assert_eq!(demangle("malloc"), "malloc");
+    }
+}

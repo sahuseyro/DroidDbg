@@ -8,6 +8,11 @@
 //! The engine runs in all-stop mode: when one thread stops for a reason the
 //! user should see, every other thread is stopped before the event is
 //! reported, and `cont` resumes them all.
+//!
+//! Breakpoints are trap instructions written over the code, and they are in
+//! memory only while the target runs. Whenever it is stopped the original
+//! bytes are back, so memory reads show real code and a single-step never
+//! has to step around a trap.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -15,9 +20,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use droiddbg_proto::{Event, ExitStatus, Registers, StopInfo, StopReason, ThreadInfo};
+use droiddbg_proto::{
+    Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason, ThreadInfo,
+};
 use libc::{c_int, c_long, pid_t};
 
+use crate::disasm::{self, Arch, Decoded};
+use crate::mem::ProcMem;
 use crate::{procfs, regs, Error, Result};
 
 // Kernel ABI constants, defined here because the libc crate does not export
@@ -27,6 +36,7 @@ const PTRACE_SINGLESTEP: c_int = 9;
 const PTRACE_DETACH: c_int = 17;
 const PTRACE_GETEVENTMSG: c_int = 0x4201;
 const PTRACE_GETREGSET: c_int = 0x4204;
+const PTRACE_SETREGSET: c_int = 0x4205;
 const PTRACE_SEIZE: c_int = 0x4206;
 const PTRACE_INTERRUPT: c_int = 0x4207;
 const PTRACE_O_TRACECLONE: usize = 1 << 3;
@@ -45,6 +55,11 @@ const POLL_STOPPED: Duration = Duration::from_millis(250);
 /// A single-step that has not finished by then is sitting in a blocking
 /// system call and gets interrupted.
 const STEP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a step-out single-steps before it looks for new commands.
+const TRACE_SLICE: Duration = Duration::from_millis(5);
+/// A single-step is normally over within microseconds, so its result is
+/// polled this many times before the engine starts sleeping between polls.
+const STEP_SPINS: u32 = 2000;
 
 /// Signals that stop the target and are reported to the user. Everything
 /// else is passed straight through: Android runtimes use SIGSEGV and the
@@ -76,6 +91,13 @@ enum Cmd {
     Interrupt(Reply<()>),
     Continue(Reply<()>),
     Step(i32, Reply<StopInfo>),
+    StepOver(i32, Reply<Option<StopInfo>>),
+    StepOut(i32, Reply<()>),
+    RunTo(u64, Reply<()>),
+    SetBreakpoint(u64, Reply<Vec<u64>>),
+    RemoveBreakpoint(u64, Reply<Vec<u64>>),
+    Breakpoints(Reply<Vec<u64>>),
+    Patches(Reply<Vec<(u64, Vec<u8>)>>),
     Detach(Reply<()>),
 }
 
@@ -98,6 +120,8 @@ impl Session {
                 let mut engine = Engine {
                     pid,
                     threads: BTreeMap::new(),
+                    breakpoints: BTreeMap::new(),
+                    trace: None,
                     sink,
                 };
                 let attached = engine.attach_all();
@@ -156,6 +180,45 @@ impl Session {
         self.call(|r| Cmd::Step(tid, r))
     }
 
+    /// Like [`step`](Self::step), but a call instruction runs until the
+    /// function returns. A step that is already over returns its stop; one
+    /// that is still inside the call returns `None` and reports through
+    /// the event sink.
+    pub fn step_over(&self, tid: i32) -> Result<Option<StopInfo>> {
+        self.call(|r| Cmd::StepOver(tid, r))
+    }
+
+    /// Runs `tid` until the function it is in has returned, then reports a
+    /// stop through the event sink. Calls on the way are stepped over.
+    pub fn step_out(&self, tid: i32) -> Result<()> {
+        self.call(|r| Cmd::StepOut(tid, r))
+    }
+
+    /// Resumes all threads until one of them reaches `addr`.
+    pub fn run_to(&self, addr: u64) -> Result<()> {
+        self.call(|r| Cmd::RunTo(addr, r))
+    }
+
+    /// Sets a breakpoint and returns all that are set. Works on a running
+    /// target as well.
+    pub fn set_breakpoint(&self, addr: u64) -> Result<Vec<u64>> {
+        self.call(|r| Cmd::SetBreakpoint(addr, r))
+    }
+
+    pub fn remove_breakpoint(&self, addr: u64) -> Result<Vec<u64>> {
+        self.call(|r| Cmd::RemoveBreakpoint(addr, r))
+    }
+
+    pub fn breakpoints(&self) -> Result<Vec<u64>> {
+        self.call(Cmd::Breakpoints)
+    }
+
+    /// The code bytes that trap instructions are standing in for right
+    /// now, by address. Empty whenever the target is stopped.
+    pub fn patches(&self) -> Result<Vec<(u64, Vec<u8>)>> {
+        self.call(Cmd::Patches)
+    }
+
     /// Detaches and lets the process run on.
     pub fn detach(mut self) -> Result<()> {
         let result = self.call(Cmd::Detach);
@@ -200,9 +263,46 @@ enum Flow {
     Finished,
 }
 
+struct Breakpoint {
+    /// Set by the user; stays until removed.
+    user: bool,
+    /// Set by a step or a run-to; gone at the next reported stop.
+    temporary: Option<Condition>,
+    /// The code the trap replaced, while the trap is in memory.
+    saved: Option<Vec<u8>>,
+}
+
+/// Which arrivals at a temporary breakpoint end the step.
+#[derive(Clone, Copy)]
+struct Condition {
+    tid: Option<i32>,
+    /// The stack pointer must be back at or above this. A recursive call
+    /// reaches the same address with a deeper stack and is let through.
+    min_sp: u64,
+}
+
+/// What reaching a breakpoint means.
+enum Hit {
+    User,
+    /// The end of a step-over or run-to.
+    StepDone,
+    /// Not for this thread or this stack depth: carry on.
+    Pass,
+}
+
+/// A step-out in progress: the thread is single-stepped, and calls are
+/// run to their return, until a return instruction has executed.
+struct Trace {
+    tid: i32,
+    /// Running to the return of a call; `pump` reports when it is back.
+    in_call: bool,
+}
+
 struct Engine {
     pid: i32,
     threads: BTreeMap<i32, Tracee>,
+    breakpoints: BTreeMap<u64, Breakpoint>,
+    trace: Option<Trace>,
     sink: EventSink,
 }
 
@@ -248,7 +348,12 @@ impl Engine {
     fn run(&mut self, rx: Receiver<Cmd>) {
         loop {
             let running = self.threads.values().any(|t| !t.stopped);
-            let timeout = if running { POLL_RUNNING } else { POLL_STOPPED };
+            let tracing = matches!(self.trace, Some(Trace { in_call: false, .. }));
+            let timeout = match (tracing, running) {
+                (true, _) => Duration::ZERO,
+                (false, true) => POLL_RUNNING,
+                (false, false) => POLL_STOPPED,
+            };
             match rx.recv_timeout(timeout) {
                 Ok(cmd) => {
                     if self.handle(cmd) == Flow::Finished {
@@ -261,9 +366,18 @@ impl Engine {
                     return;
                 }
             }
-            if self.pump() == Flow::Finished {
+            if self.pump() == Flow::Finished || self.advance_trace() == Flow::Finished {
                 return;
             }
+        }
+    }
+
+    /// `Finished` once a command has seen the last thread go.
+    fn flow(&self) -> Flow {
+        if self.threads.is_empty() {
+            Flow::Finished
+        } else {
+            Flow::Run
         }
     }
 
@@ -285,24 +399,75 @@ impl Engine {
                 let _ = reply.send(self.regs(tid));
             }
             Cmd::Interrupt(reply) => {
-                let result = self.stop_all();
-                let finished = self.threads.is_empty();
+                self.end_stepping();
+                let result = self.halt();
                 let _ = reply.send(result);
-                if finished {
-                    return Flow::Finished;
-                }
+                return self.flow();
             }
             Cmd::Continue(reply) => {
+                self.end_stepping();
                 self.resume_all();
                 let _ = reply.send(Ok(()));
+                return self.flow();
             }
             Cmd::Step(tid, reply) => {
+                self.end_stepping();
                 let result = self.step(tid);
-                let finished = self.threads.is_empty();
                 let _ = reply.send(result);
-                if finished {
-                    return Flow::Finished;
+                return self.flow();
+            }
+            Cmd::StepOver(tid, reply) => {
+                self.end_stepping();
+                let result = self.step_over(tid);
+                let _ = reply.send(result);
+                return self.flow();
+            }
+            Cmd::StepOut(tid, reply) => {
+                self.end_stepping();
+                let result = self.stopped_tracee(tid).map(|_| ());
+                if result.is_ok() {
+                    self.trace = Some(Trace {
+                        tid,
+                        in_call: false,
+                    });
                 }
+                let _ = reply.send(result);
+            }
+            Cmd::RunTo(addr, reply) => {
+                self.end_stepping();
+                let condition = Condition {
+                    tid: None,
+                    min_sp: 0,
+                };
+                let result = self.set_temporary(addr, condition);
+                if result.is_ok() {
+                    self.resume_all();
+                }
+                let _ = reply.send(result);
+                return self.flow();
+            }
+            Cmd::SetBreakpoint(addr, reply) => {
+                let result = self.set_breakpoint(addr).map(|()| self.user_breakpoints());
+                let _ = reply.send(result);
+                return self.flow();
+            }
+            Cmd::RemoveBreakpoint(addr, reply) => {
+                let result = self
+                    .remove_breakpoint(addr)
+                    .map(|()| self.user_breakpoints());
+                let _ = reply.send(result);
+                return self.flow();
+            }
+            Cmd::Breakpoints(reply) => {
+                let _ = reply.send(Ok(self.user_breakpoints()));
+            }
+            Cmd::Patches(reply) => {
+                let patches = self
+                    .breakpoints
+                    .iter()
+                    .filter_map(|(&addr, b)| Some((addr, b.saved.clone()?)))
+                    .collect();
+                let _ = reply.send(Ok(patches));
             }
             Cmd::Detach(reply) => {
                 self.detach_all();
@@ -344,7 +509,7 @@ impl Engine {
                     signal,
                 } if !REPORTED_SIGNALS.contains(&signal) => self.resume(tid),
                 Outcome::Stop { reason, signal } => {
-                    let _ = self.stop_all();
+                    let _ = self.halt();
                     if self.threads.is_empty() {
                         (self.sink)(Event::Exited {
                             pid: self.pid,
@@ -352,6 +517,30 @@ impl Engine {
                         });
                         return Flow::Finished;
                     }
+                    let mut reason = reason;
+                    if reason == StopReason::Breakpoint {
+                        match self.hit(tid) {
+                            Hit::User => {}
+                            Hit::StepDone => {
+                                self.clear_temporary();
+                                if let Some(trace) = &mut self.trace {
+                                    // Back from a call inside a step-out,
+                                    // which goes on stepping from here.
+                                    trace.in_call = false;
+                                    return Flow::Run;
+                                }
+                                reason = StopReason::Trap;
+                            }
+                            Hit::Pass => {
+                                self.resume_all();
+                                if self.threads.is_empty() {
+                                    return Flow::Finished;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    self.end_stepping();
                     let stop = StopInfo {
                         tid,
                         reason,
@@ -386,11 +575,13 @@ impl Engine {
         }
         let signal = libc::WSTOPSIG(status);
         let event = (status >> 16) & 0xffff;
-        let tracee = self.threads.entry(tid).or_insert(Tracee {
-            stopped: true,
-            pending_signal: 0,
-        });
-        tracee.stopped = true;
+        self.threads
+            .entry(tid)
+            .or_insert(Tracee {
+                stopped: true,
+                pending_signal: 0,
+            })
+            .stopped = true;
 
         match event {
             PTRACE_EVENT_CLONE => {
@@ -409,11 +600,17 @@ impl Engine {
                 signal: 0,
             },
             0 if signal == libc::SIGTRAP => Outcome::Stop {
-                reason: StopReason::Trap,
+                reason: if self.landed_on_breakpoint(tid) {
+                    StopReason::Breakpoint
+                } else {
+                    StopReason::Trap
+                },
                 signal: 0,
             },
             0 => {
-                tracee.pending_signal = signal;
+                if let Some(tracee) = self.threads.get_mut(&tid) {
+                    tracee.pending_signal = signal;
+                }
                 Outcome::Stop {
                     reason: StopReason::Signal,
                     signal,
@@ -428,6 +625,7 @@ impl Engine {
 
     /// Blocks until `tid` reports, or until `deadline` passes.
     fn wait_for(&mut self, tid: i32, deadline: Option<Instant>) -> Option<Outcome> {
+        let mut polls = 0u32;
         loop {
             let mut status = 0;
             let flags = WALL | WNOTHREAD | if deadline.is_some() { libc::WNOHANG } else { 0 };
@@ -444,6 +642,11 @@ impl Engine {
                 // ECHILD: the thread is no longer ours to wait for.
                 self.threads.remove(&tid);
                 return Some(Outcome::Gone(ExitStatus::Unknown));
+            }
+            polls += 1;
+            if polls < STEP_SPINS {
+                std::hint::spin_loop();
+                continue;
             }
             match deadline {
                 Some(d) if Instant::now() >= d => return None,
@@ -485,15 +688,339 @@ impl Engine {
         }
     }
 
-    fn resume_all(&mut self) {
-        let stopped: Vec<i32> = self
-            .threads
+    fn stopped_threads(&self) -> Vec<i32> {
+        self.threads
             .iter()
             .filter(|(_, t)| t.stopped)
             .map(|(&tid, _)| tid)
-            .collect();
-        for tid in stopped {
+            .collect()
+    }
+
+    /// Resumes every stopped thread, with the breakpoints in place.
+    fn resume_all(&mut self) {
+        if !self.breakpoints.is_empty() {
+            // A thread waiting on a breakpoint's address has to execute the
+            // real instruction first, or it would trap without moving.
+            for tid in self.stopped_threads() {
+                let on_breakpoint = self
+                    .raw_regs(tid)
+                    .is_ok_and(|raw| self.breakpoints.contains_key(&raw[regs::PC]));
+                if on_breakpoint {
+                    let _ = self.step(tid);
+                }
+            }
+            let addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
+            for addr in addrs {
+                self.arm(addr);
+            }
+        }
+        for tid in self.stopped_threads() {
             self.resume(tid);
+        }
+    }
+
+    /// Stops every thread and takes the breakpoints out of memory.
+    fn halt(&mut self) -> Result<()> {
+        let result = self.stop_all();
+        self.disarm_all();
+        result
+    }
+
+    /// Writes the trap for the breakpoint at `addr`, keeping what it
+    /// replaces. A breakpoint whose page has gone away stays unarmed.
+    fn arm(&mut self, addr: u64) {
+        let trap = Arch::NATIVE.trap();
+        let Some(breakpoint) = self.breakpoints.get_mut(&addr) else {
+            return;
+        };
+        if breakpoint.saved.is_some() {
+            return;
+        }
+        let Ok(mem) = ProcMem::open(self.pid, true) else {
+            return;
+        };
+        let mut original = vec![0u8; trap.len()];
+        if mem.read(addr, &mut original).ok() == Some(trap.len())
+            && mem.write(addr, trap).ok() == Some(trap.len())
+        {
+            breakpoint.saved = Some(original);
+        }
+    }
+
+    fn disarm(&mut self, addr: u64) {
+        let Some(original) = self.breakpoints.get_mut(&addr).and_then(|b| b.saved.take()) else {
+            return;
+        };
+        if let Ok(mem) = ProcMem::open(self.pid, true) {
+            let _ = mem.write(addr, &original);
+        }
+    }
+
+    fn disarm_all(&mut self) {
+        let addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
+        for addr in addrs {
+            self.disarm(addr);
+        }
+    }
+
+    fn user_breakpoints(&self) -> Vec<u64> {
+        self.breakpoints
+            .iter()
+            .filter(|(_, b)| b.user)
+            .map(|(&addr, _)| addr)
+            .collect()
+    }
+
+    /// Fails unless an instruction can be read at `addr`.
+    fn check_code(&self, addr: u64) -> Result<()> {
+        let mut probe = vec![0u8; Arch::NATIVE.trap().len()];
+        match ProcMem::open(self.pid, false)?.read(addr, &mut probe) {
+            Ok(n) if n == probe.len() => Ok(()),
+            _ => Err(Error::MemoryFault { addr }),
+        }
+    }
+
+    /// Runs `change` on the breakpoint table with every thread stopped,
+    /// then lets the threads that were running run again.
+    fn with_target_paused(&mut self, change: impl FnOnce(&mut Self)) -> Result<()> {
+        let running: Vec<i32> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| !t.stopped)
+            .map(|(&tid, _)| tid)
+            .collect();
+        if !running.is_empty() {
+            self.stop_all()?;
+        }
+        change(self);
+        for tid in running {
+            self.resume(tid);
+        }
+        Ok(())
+    }
+
+    fn set_breakpoint(&mut self, addr: u64) -> Result<()> {
+        self.check_code(addr)?;
+        let running = self.threads.values().any(|t| !t.stopped);
+        self.with_target_paused(|engine| {
+            engine
+                .breakpoints
+                .entry(addr)
+                .or_insert(Breakpoint {
+                    user: false,
+                    temporary: None,
+                    saved: None,
+                })
+                .user = true;
+            if running {
+                engine.arm(addr);
+            }
+        })
+    }
+
+    fn remove_breakpoint(&mut self, addr: u64) -> Result<()> {
+        if !self.breakpoints.get(&addr).is_some_and(|b| b.user) {
+            return Err(Error::BadRequest(format!("no breakpoint at {addr:#x}")));
+        }
+        self.with_target_paused(|engine| {
+            let keep = engine.breakpoints.get_mut(&addr).is_some_and(|b| {
+                b.user = false;
+                b.temporary.is_some()
+            });
+            if !keep {
+                engine.disarm(addr);
+                engine.breakpoints.remove(&addr);
+            }
+        })
+    }
+
+    /// Sets the breakpoint a step or run-to stops at. Only called while
+    /// the target is stopped.
+    fn set_temporary(&mut self, addr: u64, condition: Condition) -> Result<()> {
+        self.check_code(addr)?;
+        self.breakpoints
+            .entry(addr)
+            .or_insert(Breakpoint {
+                user: false,
+                temporary: None,
+                saved: None,
+            })
+            .temporary = Some(condition);
+        Ok(())
+    }
+
+    fn clear_temporary(&mut self) {
+        let addrs: Vec<u64> = self
+            .breakpoints
+            .iter()
+            .filter(|(_, b)| b.temporary.is_some())
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in addrs {
+            let user = self.breakpoints.get_mut(&addr).is_some_and(|b| {
+                b.temporary = None;
+                b.user
+            });
+            if !user {
+                self.disarm(addr);
+                self.breakpoints.remove(&addr);
+            }
+        }
+    }
+
+    /// Forgets a step-over, run-to or step-out that is under way.
+    fn end_stepping(&mut self) {
+        self.trace = None;
+        if self.breakpoints.values().any(|b| b.temporary.is_some()) {
+            // Taking a trap out of memory needs the threads stopped.
+            let _ = self.with_target_paused(Self::clear_temporary);
+        }
+    }
+
+    /// Whether the trap `tid` just reported was one of our breakpoints. If
+    /// so, the pc is put back on the breakpoint's address.
+    fn landed_on_breakpoint(&mut self, tid: i32) -> bool {
+        let Ok(mut raw) = self.raw_regs(tid) else {
+            return false;
+        };
+        let addr = raw[regs::PC].wrapping_sub(Arch::NATIVE.pc_after_trap());
+        if !self
+            .breakpoints
+            .get(&addr)
+            .is_some_and(|b| b.saved.is_some())
+        {
+            return false;
+        }
+        if raw[regs::PC] != addr {
+            raw[regs::PC] = addr;
+            let _ = self.write_regs(tid, &mut raw);
+        }
+        true
+    }
+
+    /// What the breakpoint `tid` is standing on means for it.
+    fn hit(&mut self, tid: i32) -> Hit {
+        let Ok(raw) = self.raw_regs(tid) else {
+            return Hit::Pass;
+        };
+        match self.breakpoints.get(&raw[regs::PC]) {
+            None => Hit::Pass,
+            Some(b) if b.user => Hit::User,
+            Some(b) => match b.temporary {
+                Some(c) if c.tid.map_or(true, |t| t == tid) && raw[regs::SP] >= c.min_sp => {
+                    Hit::StepDone
+                }
+                _ => Hit::Pass,
+            },
+        }
+    }
+
+    /// The instruction at `addr`, if its bytes can be read.
+    fn instruction_at(&self, addr: u64) -> Option<Decoded> {
+        let mut bytes = vec![0u8; Arch::NATIVE.max_len()];
+        let n = ProcMem::open(self.pid, false)
+            .ok()?
+            .read(addr, &mut bytes)
+            .ok()?;
+        Some(disasm::decode(Arch::NATIVE, &bytes[..n], addr))
+    }
+
+    /// Steps `tid` once, or, if it stands on a call, starts running it to
+    /// the instruction after the call and returns `None`.
+    fn step_over(&mut self, tid: i32) -> Result<Option<StopInfo>> {
+        let raw = self.raw_regs(tid)?;
+        let pc = raw[regs::PC];
+        match self.instruction_at(pc) {
+            Some(insn) if insn.kind == InstructionKind::Call => {
+                let condition = Condition {
+                    tid: Some(tid),
+                    min_sp: raw[regs::SP],
+                };
+                self.set_temporary(pc + insn.len as u64, condition)?;
+                self.resume_all();
+                Ok(None)
+            }
+            _ => self.step(tid).map(Some),
+        }
+    }
+
+    /// Carries a step-out forward for a short while.
+    fn advance_trace(&mut self) -> Flow {
+        let tid = match self.trace {
+            Some(Trace {
+                tid,
+                in_call: false,
+            }) => tid,
+            _ => return Flow::Run,
+        };
+        let until = Instant::now() + TRACE_SLICE;
+        loop {
+            let stop = match self.trace_step(tid) {
+                Ok(None)
+                    if Instant::now() < until
+                        && matches!(self.trace, Some(Trace { in_call: false, .. })) =>
+                {
+                    continue
+                }
+                Ok(None) => return self.flow(),
+                Ok(Some(stop)) => stop,
+                Err(_) => {
+                    // The thread is gone. If others are left, say where
+                    // things stand so the client is not left waiting.
+                    self.end_stepping();
+                    let Some(&other) = self.threads.keys().next() else {
+                        return Flow::Finished;
+                    };
+                    StopInfo {
+                        tid: other,
+                        reason: StopReason::Interrupt,
+                        signal: 0,
+                        pc: self.pc(other),
+                    }
+                }
+            };
+            self.end_stepping();
+            (self.sink)(Event::Stopped {
+                pid: self.pid,
+                stop,
+            });
+            return Flow::Run;
+        }
+    }
+
+    /// One move of a step-out. Returns the stop that ends it, or `None`
+    /// while it goes on.
+    fn trace_step(&mut self, tid: i32) -> Result<Option<StopInfo>> {
+        let raw = self.raw_regs(tid)?;
+        let pc = raw[regs::PC];
+        let Some(insn) = self.instruction_at(pc) else {
+            // Nothing readable here to step through.
+            return Ok(Some(StopInfo {
+                tid,
+                reason: StopReason::Trap,
+                signal: 0,
+                pc,
+            }));
+        };
+        match insn.kind {
+            InstructionKind::Return => self.step(tid).map(Some),
+            InstructionKind::Call => {
+                let condition = Condition {
+                    tid: Some(tid),
+                    min_sp: raw[regs::SP],
+                };
+                self.set_temporary(pc + insn.len as u64, condition)?;
+                if let Some(trace) = &mut self.trace {
+                    trace.in_call = true;
+                }
+                self.resume_all();
+                Ok(None)
+            }
+            _ => {
+                let stop = self.step(tid)?;
+                // Anything but a finished step is worth showing.
+                Ok((stop.reason != StopReason::Trap).then_some(stop))
+            }
         }
     }
 
@@ -505,7 +1032,8 @@ impl Engine {
         }
     }
 
-    fn regs(&mut self, tid: i32) -> Result<Registers> {
+    /// The register words of a stopped thread, as the kernel lays them out.
+    fn raw_regs(&mut self, tid: i32) -> Result<[u64; regs::WORDS]> {
         self.stopped_tracee(tid)?;
         let mut raw = [0u64; regs::WORDS];
         let mut iov = libc::iovec {
@@ -519,7 +1047,27 @@ impl Engine {
             &mut iov as *mut _ as usize,
         )
         .map_err(|e| Error::from_io("read registers", tid, e))?;
-        Ok(regs::from_raw(&raw[..iov.iov_len / 8]))
+        Ok(raw)
+    }
+
+    fn write_regs(&mut self, tid: i32, raw: &mut [u64; regs::WORDS]) -> Result<()> {
+        self.stopped_tracee(tid)?;
+        let mut iov = libc::iovec {
+            iov_base: raw.as_mut_ptr().cast(),
+            iov_len: std::mem::size_of_val(raw),
+        };
+        ptrace(
+            PTRACE_SETREGSET,
+            tid,
+            NT_PRSTATUS,
+            &mut iov as *mut _ as usize,
+        )
+        .map_err(|e| Error::from_io("write registers", tid, e))?;
+        Ok(())
+    }
+
+    fn regs(&mut self, tid: i32) -> Result<Registers> {
+        Ok(regs::from_raw(&self.raw_regs(tid)?))
     }
 
     fn pc(&mut self, tid: i32) -> u64 {
@@ -595,8 +1143,9 @@ impl Engine {
     }
 
     fn detach_all(&mut self) {
-        // Threads must be in a ptrace stop to be detached.
-        let _ = self.stop_all();
+        // Threads must be in a ptrace stop to be detached, and the target
+        // must not be left with our traps in its code.
+        let _ = self.halt();
         for (&tid, tracee) in &self.threads {
             let _ = ptrace(PTRACE_DETACH, tid, 0, tracee.pending_signal as usize);
         }

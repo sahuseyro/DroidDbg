@@ -4,10 +4,12 @@
 //! on a desktop and cross-compiled for Android.
 
 pub mod debug;
+pub mod disasm;
 pub mod mem;
 pub mod procfs;
 pub mod regs;
 pub mod scan;
+pub mod symbols;
 
 use std::io;
 

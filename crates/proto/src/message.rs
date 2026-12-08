@@ -63,10 +63,66 @@ pub enum Command {
         pid: i32,
         tid: i32,
     },
+    /// Like `Step`, but a call runs until it returns. Replies `Stopped`
+    /// when the step is already over, otherwise `Done`, and the stop
+    /// arrives as an [`Event`].
+    StepOver {
+        pid: i32,
+        tid: i32,
+    },
+    /// Runs `tid` until the function it is in has returned. Replies at
+    /// once; the stop arrives as an [`Event`].
+    StepOut {
+        pid: i32,
+        tid: i32,
+    },
+    /// Resumes all threads until one of them reaches `addr`.
+    RunTo {
+        pid: i32,
+        addr: u64,
+    },
+    /// Replies with the breakpoints now set.
+    SetBreakpoint {
+        pid: i32,
+        addr: u64,
+    },
+    RemoveBreakpoint {
+        pid: i32,
+        addr: u64,
+    },
+    Breakpoints {
+        pid: i32,
+    },
+    /// Disassembles `count` instructions starting at `addr`, preceded by up
+    /// to `before` instructions that end exactly there. The reply payload
+    /// holds the instructions' bytes, one after another.
+    Disasm {
+        pid: i32,
+        addr: u64,
+        #[serde(default)]
+        before: u32,
+        count: u32,
+    },
+    /// Names the symbol each address belongs to.
+    Symbolize {
+        pid: i32,
+        addrs: Vec<u64>,
+    },
+    /// Symbols whose name contains `query`, best matches first.
+    FindSymbols {
+        pid: i32,
+        query: String,
+        #[serde(default = "default_max_symbols")]
+        max: u32,
+    },
 }
 
 fn default_max_matches() -> u32 {
     1000
+}
+
+fn default_max_symbols() -> u32 {
+    100
 }
 
 /// Daemon → client.
@@ -127,6 +183,21 @@ pub enum Reply {
     },
     Stopped {
         stop: StopInfo,
+    },
+    Breakpoints {
+        addrs: Vec<u64>,
+    },
+    /// The instructions' bytes are in the frame payload.
+    Instructions {
+        instructions: Vec<Instruction>,
+    },
+    /// One entry per requested address, `None` where nothing is known.
+    Names {
+        names: Vec<Option<SymbolRef>>,
+    },
+    Symbols {
+        symbols: Vec<SymbolInfo>,
+        truncated: bool,
     },
     Done {},
 }
@@ -238,10 +309,63 @@ pub struct StopInfo {
 pub enum StopReason {
     /// Stopped on request.
     Interrupt,
-    /// Single-step finished or a trap instruction was hit.
+    /// A step finished, or the target ran into a trap instruction of its own.
     Trap,
+    /// A breakpoint was reached; `pc` is its address.
+    Breakpoint,
     /// A signal is about to be delivered; it is passed on at the next resume.
     Signal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instruction {
+    pub addr: u64,
+    /// Length in bytes.
+    pub len: u8,
+    /// Mnemonic and operands, with branch targets as absolute addresses.
+    pub text: String,
+    pub kind: InstructionKind,
+    /// Where a direct branch or call goes, or the address a pc-relative
+    /// operand refers to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<u64>,
+    /// The symbol this instruction belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol: Option<SymbolRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionKind {
+    Other,
+    Call,
+    /// Unconditional jump.
+    Jump,
+    /// Conditional jump.
+    Branch,
+    Return,
+    /// Bytes that do not decode to an instruction.
+    Invalid,
+}
+
+/// An address expressed as a symbol plus an offset into it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SymbolRef {
+    /// File name of the module, without its directory.
+    pub module: String,
+    /// Demangled symbol name.
+    pub name: String,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SymbolInfo {
+    pub module: String,
+    pub name: String,
+    pub addr: u64,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
