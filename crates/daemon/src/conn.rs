@@ -16,6 +16,8 @@ use droiddbg_proto::{
     PROTOCOL_VERSION,
 };
 
+use crate::pseudo;
+
 /// How much memory is read to see whether an address holds a text.
 const TEXT_PEEK: usize = 400;
 
@@ -123,21 +125,38 @@ impl Conn {
     /// trap is in place, the code it stands in for is returned instead.
     fn read_code(&self, pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, Fail> {
         let mut data = mem::read_memory(pid, addr, len)?;
-        let patches = match self.sessions.get(&pid) {
+        pseudo::unhide(&mut data, addr, &self.hidden_code(pid));
+        Ok(data)
+    }
+
+    /// The code that breakpoint traps in `pid` stand in for, by address.
+    fn hidden_code(&self, pid: i32) -> Vec<(u64, Vec<u8>)> {
+        match self.sessions.get(&pid) {
             Some(session) => session.patches().unwrap_or_default(),
             None => Vec::new(),
-        };
-        for (at, original) in patches {
-            for (i, byte) in original.into_iter().enumerate() {
-                let slot = (at + i as u64)
-                    .checked_sub(addr)
-                    .and_then(|offset| data.get_mut(offset as usize));
-                if let Some(slot) = slot {
-                    *slot = byte;
-                }
-            }
         }
-        Ok(data)
+    }
+
+    fn decompile(&mut self, pid: i32, addr: u64) -> Result<(Reply, Vec<u8>), Fail> {
+        let hidden = self.hidden_code(pid);
+        let memory = mem::ProcMem::open(pid, false)?;
+        let mut process = self.symbols.process(pid)?;
+        if process.region_at(addr).is_none() {
+            return Err(Fail(
+                ErrorCode::MemoryFault,
+                format!("no code at {addr:#x}"),
+            ));
+        }
+        let found = pseudo::decompile(&memory, &hidden, &mut process, addr)
+            .map_err(|why| Fail(ErrorCode::Internal, format!("cannot decompile: {why}")))?;
+        Ok((
+            Reply::Pseudocode {
+                entry: found.entry,
+                symbol: found.symbol,
+                text: found.text,
+            },
+            Vec::new(),
+        ))
     }
 
     fn disassemble(
@@ -577,6 +596,7 @@ impl Conn {
                 self.session(pid)?.trace_syscalls(enabled, only)?;
                 plain(Reply::Done {})
             }
+            Command::Decompile { pid, addr } => self.decompile(pid, addr),
         }
     }
 }

@@ -314,6 +314,20 @@ class ScreenshotTest {
         shoot("session-code-strings") { SessionScreen(vm, onBack = {}) }
     }
 
+    /** The function that uses a string, read back as C: of a shell that has no symbols of its own. */
+    @Test
+    fun functionAsC() {
+        val vm = listedStrings()
+        vm.findReferences(vm.strings!!.first { it.text.contains("Bad substitution") }.addr)
+        waitUntil(30_000) { vm.references != null && !vm.referencesLoading }
+        vm.decompile(vm.references!!.refs.first().addr)
+        waitUntil(30_000) { !vm.decompiling }
+        val shown = checkNotNull(vm.pseudocode) { "notice: ${vm.notice}" }
+        check("\"Bad substitution\"" in shown.text) { shown.text }
+        check(shown.lines.size > 5 && shown.lines.last() == "}") { shown.text }
+        shoot("session-code-pseudocode") { SessionScreen(vm, onBack = {}) }
+    }
+
     /** A short jump, with the place it lands on in view, to look at its path. */
     @Test
     fun jumpPath() {

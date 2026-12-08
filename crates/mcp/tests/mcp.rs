@@ -187,6 +187,13 @@ fn strings_references_patches_values_and_system_calls() {
     assert!(refs.contains("to 0x") && refs.contains("!_exit"), "{refs}");
     assert!(!refs.starts_with("0 references"), "{refs}");
 
+    // A function of the C library, read back as C.
+    let c = mcp.ok("decompile", json!({"pid": pid, "address": "_exit"}));
+    assert!(c.starts_with("// _exit in libc"), "{c}");
+    assert!(c.contains("_exit(") && c.contains('{'), "{c}");
+    let (text, failed) = mcp.tool("decompile", json!({"pid": pid, "address": "0x8"}));
+    assert!(failed && text.contains("no code"), "{text}");
+
     // An unused corner of the stack to write to.
     let map = mcp.ok("memory_map", json!({"pid": pid, "filter": "[stack]"}));
     let start = map.lines().nth(1).unwrap().split('-').next().unwrap();

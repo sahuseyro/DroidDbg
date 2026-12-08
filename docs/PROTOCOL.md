@@ -175,6 +175,26 @@ running the code. `symbol` names the instruction's own address and
 symbol covering the address. Memory is shown as the program has it:
 breakpoints never appear in `disasm` or `read_mem` output.
 
+`decompile` reads the function `addr` lies in back as C:
+
+```json
+{"type": "decompile", "pid": 4242, "addr": 94461014}
+{"type": "pseudocode", "entry": 94460928,
+ "symbol": {"module": "libapp.so", "name": "check_license", "offset": 0},
+ "text": "int check_license(char *param_1)\n\n{\n  ...\n}"}
+```
+
+The function starts where a symbol or the file's unwind table
+(`.eh_frame_hdr`) says it does, whichever is nearer below `addr`; where
+neither covers `addr`, it is taken for the first instruction. `symbol` is
+left out when no symbol starts at `entry`. The text is the Ghidra
+decompiler's reading of the machine code: variable names and types are its
+guesses. Functions it calls are named where a symbol starts at their
+address, also through the stubs and address tables calls into other
+libraries go by, and an address that holds a text is written as that text.
+It needs no attach, and fails with `internal` where the code cannot be
+made sense of.
+
 Symbols come from the `.symtab` and `.dynsym` of the mapped ELF files,
 including libraries mapped straight out of an APK. C++ and Rust names are
 demangled. `find_symbols` matches `query` anywhere in the name, ignoring

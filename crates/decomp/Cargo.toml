@@ -1,0 +1,15 @@
+[package]
+name = "droiddbg-decomp"
+description = "Turns machine code into C with the Ghidra decompiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# The decompiler reads its compressed processor descriptions with zlib.
+libz-sys = { version = "1.1", default-features = false, features = ["static"] }
+
+[build-dependencies]
+cc = { version = "1.1", features = ["parallel"] }

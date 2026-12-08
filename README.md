@@ -21,8 +21,8 @@ from the phone itself.
 | ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
 | **Narrowing a number down** | **Strings** | **What refers to a string** | **Labels and comments** |
 | ![Narrowing a number down](docs/screenshots/session-search-number.png) | ![Strings](docs/screenshots/session-strings.png) | ![References](docs/screenshots/session-references.png) | ![Labels and comments](docs/screenshots/session-notes.png) |
-| **Patches** | **System calls** | **Code that names what it uses** | |
-| ![Patches](docs/screenshots/session-patches.png) | ![System calls](docs/screenshots/session-syscalls.png) | ![Code that names what it uses](docs/screenshots/session-code-strings.png) | |
+| **Patches** | **System calls** | **Code that names what it uses** | **A function read back as C** |
+| ![Patches](docs/screenshots/session-patches.png) | ![System calls](docs/screenshots/session-syscalls.png) | ![Code that names what it uses](docs/screenshots/session-code-strings.png) | ![A function read back as C](docs/screenshots/session-code-pseudocode.png) |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -61,6 +61,7 @@ and the daemon exits the moment the app does.
 | --- | --- |
 | `crates/proto` | Wire protocol: message types, framing, a blocking client |
 | `crates/core` | `/proc` readers, memory access, pattern search, disassembly, ELF symbols, the ptrace engine |
+| `crates/decomp` | Machine code to C, by the Ghidra decompiler in `third_party/ghidra` |
 | `crates/daemon` | `droiddbgd`, the root daemon |
 | `crates/cli` | `droiddbg`, a command-line client |
 | `crates/mcp` | `droiddbg-mcp`, which lets an AI assistant drive the debugger ([docs/MCP.md](docs/MCP.md)) |
@@ -95,6 +96,10 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - A list of every patch made to memory, with the original bytes to put back
 - System call log: each call a thread makes, the file it names and what
   the kernel answered, for all calls or the ones you name
+- Pseudocode: a function read back as C by the Ghidra decompiler, which is
+  built into the daemon, with the functions it calls named and its strings
+  shown. Works on code stripped of its symbols, whose functions are found
+  through the unwind tables
 - Clean detach when a client disconnects
 
 In the app:
@@ -116,6 +121,10 @@ In the app:
   `call → malloc` instead of offsets from the instruction pointer, a rule
   where one run of code ends, and the path of the selected jump drawn down
   the margin
+- **As C** on any line or on the function in view: the whole function as
+  coloured, numbered C, its local variables folded out of the way, ready to
+  copy. It is the decompiler's reading of the machine code, so names and
+  types are its guesses
 - Go to any address or search every loaded library for a function by name
 - Threads and registers, with pointers resolved to their module and the
   registers a step changed highlighted; tap a register to change it
@@ -145,7 +154,8 @@ release as well.
 
 ## Building
 
-You need a stable Rust toolchain (1.75 or newer).
+You need a stable Rust toolchain (1.75 or newer) and a C++ compiler, which
+builds the decompiler.
 
 ```sh
 cargo test --workspace          # runs on any Linux machine
@@ -220,7 +230,7 @@ tools and shows how to point it at a phone.
 - [x] Search refinement (changed / unchanged / increased / decreased)
 - [x] System call tracing
 - [x] Listing that names strings, pointers and jump paths
-- [ ] Pseudocode view from a decompiler
+- [x] Pseudocode view from the Ghidra decompiler
 - [ ] Start an app suspended, before its first instruction
 - [ ] Configurable signal handling
 - [ ] Java/ART layer
@@ -246,3 +256,8 @@ same terms with its source code.
 
 The app bundles the Geist and Geist Mono typefaces by Vercel, licensed under
 the [SIL Open Font License 1.1](third_party/Geist/OFL.txt).
+
+The daemon includes the decompiler of
+[Ghidra](https://github.com/NationalSecurityAgency/ghidra), licensed under the
+[Apache License 2.0](third_party/ghidra/LICENSE); what was taken from it is
+described in [third_party/ghidra](third_party/ghidra/README.md).

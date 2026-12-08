@@ -72,6 +72,7 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `write_memory` | Writes bytes, read-only code included |
 | `search_memory` | Finds bytes, text or a number |
 | `disassemble` | Instructions at an address or function |
+| `decompile` | A whole function read back as C, with its calls named and strings shown |
 | `find_symbols` | Functions whose name contains some text |
 | `attach`, `detach` | Starts and ends a debug session; attaching stops the process |
 | `status` | Whether the process is stopped, where and why |
@@ -94,8 +95,8 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 A session looks like this:
 
 1. `list_processes` to find the pid.
-2. `find_symbols`, `disassemble`, `read_memory` to look around. None of
-   these stop the process.
+2. `find_symbols`, `decompile`, `disassemble`, `read_memory` to look
+   around. None of these stop the process.
 3. `attach`, then `set_breakpoint` on a function and `resume` with a wait.
 4. When it stops: `backtrace`, `registers`, `stack`, `step`.
 5. `detach`. The process continues as if nothing had happened.

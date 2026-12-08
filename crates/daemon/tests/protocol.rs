@@ -209,6 +209,55 @@ fn listing_names_strings_and_pointers() {
     }
 }
 
+/// Something for the decompiler: a loop, a text and a call into libc.
+#[inline(never)]
+extern "C" fn count_in_greeting(letter: u8) -> usize {
+    let greeting = b"25 letters of greeting\0";
+    // SAFETY: the text ends in a zero.
+    let len = unsafe { libc::atoi(greeting.as_ptr().cast()) } as usize;
+    let mut found = 0;
+    for &byte in &greeting[..len.min(greeting.len())] {
+        if byte == letter {
+            found += 1;
+        }
+    }
+    found
+}
+
+#[test]
+fn a_function_comes_back_as_c() {
+    let mut client = Client::connect(&start_daemon("decompile")).unwrap();
+    let pid = std::process::id() as i32;
+    assert_eq!(count_in_greeting(std::hint::black_box(b'e')), 4);
+
+    // From an address inside it, the whole function.
+    let inside = count_in_greeting as *const () as u64 + 4;
+    let reply = client
+        .call(Command::Decompile { pid, addr: inside }, &[])
+        .unwrap();
+    let Reply::Pseudocode {
+        entry,
+        symbol,
+        text,
+    } = reply.msg
+    else {
+        panic!("{:?}", reply.msg);
+    };
+    assert_eq!(entry, inside - 4);
+    let symbol = symbol.expect("the test binary has symbols");
+    assert!(symbol.name.contains("count_in_greeting"), "{symbol:?}");
+    assert_eq!(symbol.offset, 0);
+    assert!(text.contains("count_in_greeting("), "{text}");
+    // The call is named although it goes through a table of addresses, and
+    // the address it is given is shown as the text there.
+    assert!(text.contains("= atoi("), "{text}");
+    assert!(text.contains("\"25 letters of greeting\""), "{text}");
+    assert!(text.contains("return"), "{text}");
+
+    let nowhere = client.call(Command::Decompile { pid, addr: 8 }, &[]);
+    assert_eq!(remote_code(nowhere), ErrorCode::MemoryFault);
+}
+
 #[test]
 fn strings_references_patches_and_value_search() {
     use droiddbg_proto::{RefKind, ScanFilter, ValueKind};

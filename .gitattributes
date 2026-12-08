@@ -1,0 +1,4 @@
+# Code that is not DroidDbg's own does not count as its language.
+third_party/** linguist-vendored
+# Compiled processor descriptions.
+*.sla binary

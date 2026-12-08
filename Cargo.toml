@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/core", "crates/daemon", "crates/cli", "crates/mcp"]
+members = ["crates/proto", "crates/core", "crates/decomp", "crates/daemon", "crates/cli", "crates/mcp"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/sahuseyro/DroidDbg"
@@ -12,6 +12,7 @@ rust-version = "1.75"
 [workspace.dependencies]
 droiddbg-proto = { path = "crates/proto" }
 droiddbg-core = { path = "crates/core" }
+droiddbg-decomp = { path = "crates/decomp" }
 cpp_demangle = { version = "0.6", default-features = false, features = ["std"] }
 libc = "0.2"
 memchr = "2"

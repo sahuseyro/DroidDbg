@@ -215,6 +215,13 @@ pub enum Command {
         #[serde(default)]
         only: Vec<String>,
     },
+    /// Turns the function `addr` lies in back into C. Where no symbol says
+    /// where that function starts, `addr` is taken for its first
+    /// instruction.
+    Decompile {
+        pid: i32,
+        addr: u64,
+    },
 }
 
 fn default_min_string() -> u32 {
@@ -338,6 +345,16 @@ pub enum Reply {
     /// its current bytes, in the order of `patches`.
     Patches {
         patches: Vec<Patch>,
+    },
+    /// A function as C, worked out from its machine code: a reading of
+    /// what the code does, not the source it was built from.
+    Pseudocode {
+        /// Where the function starts.
+        entry: u64,
+        /// Its symbol, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<SymbolRef>,
+        text: String,
     },
     /// Where a value search stands. The frame payload holds the current
     /// value at each of `addrs`, `width` bytes apiece.

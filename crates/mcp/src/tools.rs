@@ -198,6 +198,11 @@ const TOOLS: &[Tool] = &[
         params: &[PID, ("address", "string", ADDRESS, true), ("max", "integer", "Most references to return, default 100", false)],
     },
     Tool {
+        name: "decompile",
+        about: "Read a function back as C: the whole function the address lies in, with the functions it calls named and the texts it uses shown. Far quicker to understand than disassemble; use that when the exact instructions or their addresses matter. The C is worked out from the machine code, so variable names and types are guesses, and where no symbol marks the function's start the address is taken for its first instruction. Needs no attach.",
+        params: &[PID, ("address", "string", ADDRESS, true)],
+    },
+    Tool {
         name: "patches",
         about: "List the memory changes made with write_memory that are still in place, with the original bytes and the bytes there now.",
         params: &[PID],
@@ -531,6 +536,7 @@ impl Server {
             "set_watchpoint" | "remove_watchpoint" => self.watchpoint(name, args),
             "strings" => self.strings(args),
             "find_references" => self.find_references(args),
+            "decompile" => self.decompile(args),
             "patches" => self.patches(args),
             "revert_patch" => self.revert_patch(args),
             "value_search" => self.value_search(args),
@@ -1362,6 +1368,24 @@ impl Server {
                 ""
             }
         ))
+    }
+
+    fn decompile(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let addr = self.address(pid, args.get("address"))?;
+        let Reply::Pseudocode {
+            entry,
+            symbol,
+            text,
+        } = self.ask(Command::Decompile { pid, addr })?
+        else {
+            return Err("unexpected reply".into());
+        };
+        let place = match symbol {
+            Some(symbol) => format!("{} in {}", symbol.name, symbol.module),
+            None => "a function with no symbol, taken to start".to_string(),
+        };
+        Ok(format!("// {place} at {}\n{text}\n", hex(entry)))
     }
 
     fn find_references(&mut self, args: &Value) -> Outcome {

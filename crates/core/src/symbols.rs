@@ -13,7 +13,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef};
-use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
 
 use crate::{procfs, Result};
 
@@ -21,6 +21,9 @@ use crate::{procfs, Result};
 const MAX_FILE: u64 = 512 * 1024 * 1024;
 /// A symbol without a size is taken to cover at most this much.
 const UNSIZED_REACH: u64 = 0x1000;
+/// A function whose length the unwind table does not give is taken to
+/// cover at most this much.
+const UNMEASURED_REACH: u64 = 0x1_0000;
 
 struct Segment {
     offset: u64,
@@ -40,6 +43,63 @@ struct Module {
     segments: Vec<Segment>,
     /// Sorted by address, one per address.
     symbols: Vec<Symbol>,
+    /// Where each function starts and ends, sorted, as the file's unwind
+    /// table has them. A file stripped of its symbols still says this much.
+    /// The end equals the start where the table does not give it.
+    functions: Vec<(u64, u64)>,
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Reads `.eh_frame_hdr`, the sorted table through which an unwinder finds
+/// the record of the function an address is in.
+fn function_ranges(file: &object::File) -> Vec<(u64, u64)> {
+    let read = |name| {
+        let section = file.section_by_name(name)?;
+        Some((section.address(), section.data().ok()?))
+    };
+    let Some((table_addr, table)) = read(".eh_frame_hdr") else {
+        return Vec::new();
+    };
+    // Version 1, a count as a 32-bit number and entries as pairs of signed
+    // 32-bit offsets from the table itself: what every linker writes.
+    if table.len() < 4 || table[0] != 1 || table[2] != 0x03 || table[3] != 0x3b {
+        return Vec::new();
+    }
+    // The pointer to the records before the count is 4 or 8 bytes wide.
+    let entries = match table[1] & 0x0f {
+        0x03 | 0x0b => 12,
+        0x04 | 0x0c => 16,
+        _ => return Vec::new(),
+    };
+    let Some(count) = u32_at(table, entries - 4) else {
+        return Vec::new();
+    };
+    let from_table = |offset: u32| table_addr.wrapping_add(offset as i32 as i64 as u64);
+    let records = read(".eh_frame");
+    // A record is its length, a link to its header, then where the
+    // function starts, relative to that very field, and how long it is.
+    let length = |record: u64, start: u64| {
+        let (addr, data) = records?;
+        let field = record.checked_sub(addr)?.checked_add(8)?;
+        let begin = u32_at(data, field as usize)?;
+        let says = (addr + field).wrapping_add(begin as i32 as i64 as u64);
+        // Written some other way if it does not come out at the start.
+        (says == start).then_some(())?;
+        u32_at(data, field as usize + 4).map(u64::from)
+    };
+    let mut functions: Vec<(u64, u64)> = (0..count as usize)
+        .map_while(|i| {
+            let start = from_table(u32_at(table, entries + i * 8)?);
+            let record = from_table(u32_at(table, entries + i * 8 + 4)?);
+            Some((start, start + length(record, start).unwrap_or(0)))
+        })
+        .collect();
+    functions.sort_unstable();
+    functions
 }
 
 impl Module {
@@ -81,7 +141,24 @@ impl Module {
             (a.addr, underscores(a), a.name.len()).cmp(&(b.addr, underscores(b), b.name.len()))
         });
         symbols.dedup_by_key(|s| s.addr);
-        Some(Module { segments, symbols })
+        let functions = function_ranges(&file);
+        Some(Module {
+            segments,
+            symbols,
+            functions,
+        })
+    }
+
+    /// Where the function `vaddr` lies in starts, by the unwind table.
+    fn function_start(&self, vaddr: u64) -> Option<u64> {
+        let index = self.functions.partition_point(|f| f.0 <= vaddr);
+        let (start, end) = self.functions[index.checked_sub(1)?];
+        let reach = if end > start {
+            end - start
+        } else {
+            UNMEASURED_REACH
+        };
+        (vaddr - start < reach).then_some(start)
     }
 
     /// Virtual address, as the file numbers them, of a file offset.
@@ -208,6 +285,11 @@ pub struct Process<'a> {
 }
 
 impl Process<'_> {
+    /// The target's mappings, lowest first.
+    pub fn regions(&self) -> &[MapRegion] {
+        &self.regions
+    }
+
     pub fn region_at(&self, addr: u64) -> Option<&MapRegion> {
         let index = self.regions.partition_point(|r| r.end <= addr);
         self.regions.get(index).filter(|r| r.start <= addr)
@@ -266,6 +348,16 @@ impl Process<'_> {
             name: demangle(&symbol.name),
             offset,
         })
+    }
+
+    /// Where the function `addr` lies in starts, as the unwind table of
+    /// its file has it: an answer for code that has no symbols left.
+    pub fn function_start(&mut self, addr: u64) -> Option<u64> {
+        let region = self.region_at(addr)?.clone();
+        let (base, module) = self.module(&region)?;
+        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+        let vaddr = module.vaddr_at(offset)?;
+        Some(addr - (vaddr - module.function_start(vaddr)?))
     }
 
     /// Symbols whose name contains `query`, best matches first. A query
@@ -358,6 +450,28 @@ mod tests {
         // The stack belongs to no file.
         let local = 0u8;
         assert_eq!(process.name(&local as *const u8 as u64), None);
+    }
+
+    #[inline(never)]
+    fn sum_of_squares(upto: u64) -> u64 {
+        (1..=std::hint::black_box(upto)).map(|n| n * n).sum()
+    }
+
+    #[test]
+    fn unwind_tables_say_where_a_function_starts() {
+        let me = std::process::id() as i32;
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+        assert_eq!(sum_of_squares(3), 14);
+
+        let start = sum_of_squares as *const () as u64;
+        assert_eq!(process.function_start(start), Some(start));
+        assert_eq!(process.function_start(start + 5), Some(start));
+        // The same for a library, and nothing for memory that is no file's.
+        let getpid = libc::getpid as *const () as u64;
+        assert_eq!(process.function_start(getpid + 2), Some(getpid));
+        let local = 0u8;
+        assert_eq!(process.function_start(&local as *const u8 as u64), None);
     }
 
     #[test]

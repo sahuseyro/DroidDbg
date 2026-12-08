@@ -91,6 +91,11 @@ data class ValueSearch(
 /** What refers to [target]. */
 data class References(val target: ULong, val refs: List<Reference>, val truncated: Boolean)
 
+/** The function at [entry] as C, one entry of [lines] to a line. */
+class Pseudocode(val entry: ULong, val symbol: SymbolRef?, val text: String) {
+    val lines: List<String> = text.lines()
+}
+
 /** A change made to memory that is still in place. */
 class PatchEntry(val addr: ULong, val original: ByteArray, val current: ByteArray)
 
@@ -229,6 +234,12 @@ class SessionViewModel(
     var references by mutableStateOf<References?>(null)
         private set
     var referencesLoading by mutableStateOf(false)
+        private set
+
+    /** A function read back as C, shown over the listing while it is set. */
+    var pseudocode by mutableStateOf<Pseudocode?>(null)
+        private set
+    var decompiling by mutableStateOf(false)
         private set
 
     // Labels and comments, by where in its file an address is.
@@ -630,6 +641,7 @@ class SessionViewModel(
     fun openCode(addr: ULong) {
         tab = SessionTab.Code
         symbolHits = null
+        pseudocode = null
         codeSelected = addr
         showCode(addr)
     }
@@ -728,6 +740,7 @@ class SessionViewModel(
         }
         if (symbolSearching) return
         symbolSearching = true
+        pseudocode = null
         viewModelScope.launch {
             guarded {
                 val found = client.request<Reply.Symbols>(Command.FindSymbols(pid, text, MAX_SYMBOLS)).symbols
@@ -1069,6 +1082,7 @@ class SessionViewModel(
         if (referencesLoading) return
         referencesLoading = true
         references = null
+        pseudocode = null
         symbolHits = null
         tab = SessionTab.Code
         viewModelScope.launch {
@@ -1083,6 +1097,29 @@ class SessionViewModel(
 
     fun closeReferences() {
         references = null
+    }
+
+    // ---- Pseudocode ----
+
+    /** Reads the function [addr] lies in back as C and shows it over the listing. */
+    fun decompile(addr: ULong) {
+        if (decompiling) return
+        decompiling = true
+        pseudocode = null
+        references = null
+        symbolHits = null
+        tab = SessionTab.Code
+        viewModelScope.launch {
+            guarded {
+                val found = client.request<Reply.Pseudocode>(Command.Decompile(pid, addr))
+                pseudocode = Pseudocode(found.entry, found.symbol, found.text)
+            }
+            decompiling = false
+        }
+    }
+
+    fun closePseudocode() {
+        pseudocode = null
     }
 
     /** Opens a reference: code in the listing, a pointer in the hex view. */

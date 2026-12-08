@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 droiddbg-core.workspace = true
+droiddbg-decomp.workspace = true
 droiddbg-proto.workspace = true
 libc.workspace = true
 serde_json.workspace = true

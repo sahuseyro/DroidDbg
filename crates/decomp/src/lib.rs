@@ -1,0 +1,362 @@
+//! Machine code to C, by the decompiler of [Ghidra](https://ghidra-sre.org).
+//!
+//! The decompiler is compiled from `third_party/ghidra` and reads the code it
+//! works on through a [`Target`], so it can follow a live process as well as
+//! a buffer.
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs;
+use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use libz_sys as _;
+
+/// The instruction sets the bundled processor descriptions cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    /// The one this program itself is built for, if it is covered.
+    pub fn native() -> Option<Arch> {
+        if cfg!(target_arch = "x86_64") {
+            Some(Arch::X86_64)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(Arch::Aarch64)
+        } else {
+            None
+        }
+    }
+
+    fn language(self) -> &'static CStr {
+        let id: &[u8] = match self {
+            Arch::X86_64 => b"x86:LE:64:default:gcc\0",
+            Arch::Aarch64 => b"AARCH64:LE:64:v8A:default\0",
+        };
+        CStr::from_bytes_with_nul(id).expect("ends in its only NUL")
+    }
+}
+
+/// Where the code being decompiled lives.
+pub trait Target {
+    /// Fills `buf` from the memory at `addr` and returns how many bytes of
+    /// it could be read.
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> usize;
+
+    /// The name of the function that starts at exactly `addr`.
+    fn name(&mut self, addr: u64) -> Option<String>;
+
+    /// Memory that does not change, as first and last address of each
+    /// stretch. What code loads from there is taken for a constant, which
+    /// is what lets a call through a table of addresses be named.
+    fn constant(&mut self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+}
+
+type ReadFn = unsafe extern "C" fn(*mut c_void, u64, *mut u8, c_int) -> c_int;
+type NameFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_char, c_int) -> c_int;
+
+extern "C" {
+    fn ddbg_decompile(
+        specdir: *const c_char,
+        language: *const c_char,
+        entry: u64,
+        constant: *const u64,
+        ranges: c_int,
+        read: ReadFn,
+        name: NameFn,
+        ctx: *mut c_void,
+        out: *mut *mut c_char,
+    ) -> c_int;
+    fn ddbg_free(text: *mut c_char);
+}
+
+unsafe extern "C" fn read_target(ctx: *mut c_void, addr: u64, buf: *mut u8, size: c_int) -> c_int {
+    let Ok(size) = usize::try_from(size) else {
+        return 0;
+    };
+    // SAFETY: `ctx` is the target `decompile` passed and `buf` holds `size`
+    // bytes, both for the length of this call.
+    let (target, buf) = unsafe {
+        (
+            &mut *(ctx as *mut &mut dyn Target),
+            std::slice::from_raw_parts_mut(buf, size),
+        )
+    };
+    // A panic must not unwind into the C++ that called this.
+    catch_unwind(AssertUnwindSafe(|| target.read(addr, buf)))
+        .map_or(0, |got| got.min(size) as c_int)
+}
+
+unsafe extern "C" fn name_target(
+    ctx: *mut c_void,
+    addr: u64,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    let Ok(cap) = usize::try_from(cap) else {
+        return 0;
+    };
+    // SAFETY: as in `read_target`.
+    let (target, buf) = unsafe {
+        (
+            &mut *(ctx as *mut &mut dyn Target),
+            std::slice::from_raw_parts_mut(buf.cast::<u8>(), cap),
+        )
+    };
+    let Ok(Some(name)) = catch_unwind(AssertUnwindSafe(|| target.name(addr))) else {
+        return 0;
+    };
+    let len = name.len().min(cap);
+    buf[..len].copy_from_slice(&name.as_bytes()[..len]);
+    len as c_int
+}
+
+/// The decompiler keeps state of its own between calls.
+static ENGINE: Mutex<()> = Mutex::new(());
+
+/// Decompiles the function that starts at `entry` and returns it as C.
+///
+/// `spec` is a directory holding the processor descriptions, as [`spec_dir`]
+/// returns; the one given first is used for the life of the program.
+pub fn decompile(
+    spec: &Path,
+    arch: Arch,
+    entry: u64,
+    target: &mut dyn Target,
+) -> Result<String, String> {
+    let spec = CString::new(spec.as_os_str().as_encoded_bytes())
+        .map_err(|_| "the path of the processor descriptions holds a NUL".to_string())?;
+    let _one_at_a_time = ENGINE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut target = target;
+    let constant: Vec<u64> = target
+        .constant()
+        .into_iter()
+        .filter(|(first, last)| first <= last)
+        .flat_map(|(first, last)| [first, last])
+        .collect();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the strings and `target` outlive the call, the callbacks match
+    // what the C side declares, and `out` receives a string to free.
+    let failed = unsafe {
+        ddbg_decompile(
+            spec.as_ptr(),
+            arch.language().as_ptr(),
+            entry,
+            constant.as_ptr(),
+            (constant.len() / 2) as c_int,
+            read_target,
+            name_target,
+            &mut target as *mut &mut dyn Target as *mut c_void,
+            &mut out,
+        )
+    };
+    if out.is_null() {
+        return Err("out of memory".into());
+    }
+    // SAFETY: `out` is a NUL-terminated string from `ddbg_decompile`.
+    let text = unsafe { CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: freed once, by the side that allocated it.
+    unsafe { ddbg_free(out) };
+    if failed == 0 {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+macro_rules! spec_files {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../../../third_party/ghidra/spec/", $name)))),*]
+    };
+}
+
+/// The descriptions of the processor this program runs on.
+#[cfg(target_arch = "x86_64")]
+const SPEC: &[(&str, &[u8])] = spec_files![
+    "x86.ldefs",
+    "x86-64.pspec",
+    "x86-64-gcc.cspec",
+    "x86-64.sla"
+];
+#[cfg(target_arch = "aarch64")]
+const SPEC: &[(&str, &[u8])] = spec_files![
+    "AARCH64.ldefs",
+    "AARCH64.pspec",
+    "AARCH64.cspec",
+    "AARCH64.sla"
+];
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SPEC: &[(&str, &[u8])] = &[];
+
+/// Writes the bundled descriptions of this machine's processor to a
+/// directory under `parent` and returns it. Files already there are kept.
+pub fn spec_dir(parent: &Path) -> io::Result<PathBuf> {
+    let dir = parent.join(concat!("droiddbg-spec-", env!("CARGO_PKG_VERSION")));
+    fs::create_dir_all(&dir)?;
+    for (name, bytes) in SPEC {
+        let path = dir.join(name);
+        let present = fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64);
+        if !present {
+            // Written aside and renamed, so a reader never sees half a file.
+            let partial = dir.join(format!("{name}.{}", std::process::id()));
+            fs::write(&partial, bytes)?;
+            fs::rename(&partial, &path)?;
+        }
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundled() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/ghidra/spec")
+    }
+
+    /// Code at a fixed address, as if loaded there.
+    struct Image {
+        base: u64,
+        code: &'static [u8],
+        names: &'static [(u64, &'static str)],
+    }
+
+    impl Target for Image {
+        fn read(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+            let Some(start) = addr.checked_sub(self.base).map(|offset| offset as usize) else {
+                return 0;
+            };
+            let Some(code) = self.code.get(start..) else {
+                return 0;
+            };
+            let len = code.len().min(buf.len());
+            buf[..len].copy_from_slice(&code[..len]);
+            len
+        }
+
+        fn name(&mut self, addr: u64) -> Option<String> {
+            self.names
+                .iter()
+                .find(|(at, _)| *at == addr)
+                .map(|(_, name)| name.to_string())
+        }
+    }
+
+    // What clang -O1 makes, for each processor, of
+    //
+    //   int count_spaces(const char *text) {
+    //     int n = 0;
+    //     for (; *text; ++text) if (*text == ' ') n++;
+    //     return n;
+    //   }
+    //
+    //   int longest(const char **words, int count) {
+    //     int best = 0;
+    //     for (int i = 0; i < count; ++i) {
+    //       int n = count_spaces(words[i]);
+    //       if (n > best) best = n;
+    //     }
+    //     return best;
+    //   }
+    //
+    // with `longest` at 0x30 on x86-64 and at 0x28 on AArch64.
+    #[rustfmt::skip]
+    const SAMPLE_X86: &[u8] = &[
+        0x31, 0xc0, 0xeb, 0x11, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xc0, 0x48, 0xff, 0xc7, 0x0f, 0xb6, 0x0f, 0x83, 0xf9, 0x20, 0x74, 0xf3, 0x85, 0xc9, 0x75,
+        0xf1, 0xc3, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x55, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x85, 0xf6, 0x7e, 0x2d, 0x48, 0x89, 0xfb, 0x41, 0x89,
+        0xf6, 0x45, 0x31, 0xff, 0x31, 0xed, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x4a, 0x8b, 0x3c, 0xfb, 0xe8, 0xa7, 0xff, 0xff, 0xff, 0x39, 0xe8, 0x0f, 0x4f, 0xe8, 0x49, 0xff,
+        0xc7, 0x4d, 0x39, 0xfe, 0x75, 0xea, 0xeb, 0x02, 0x31, 0xed, 0x89, 0xe8, 0x48, 0x83, 0xc4, 0x08,
+        0x5b, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3,
+    ];
+    #[rustfmt::skip]
+    const SAMPLE_A64: &[u8] = &[
+        0xe8, 0x03, 0x1f, 0x2a, 0x03, 0x00, 0x00, 0x14, 0x08, 0x05, 0x00, 0x11, 0x00, 0x04, 0x00, 0x91,
+        0x09, 0x00, 0x40, 0x39, 0x3f, 0x81, 0x00, 0x71, 0x80, 0xff, 0xff, 0x54, 0x89, 0xff, 0xff, 0x35,
+        0xe0, 0x03, 0x08, 0x2a, 0xc0, 0x03, 0x5f, 0xd6, 0xfd, 0x7b, 0xbd, 0xa9, 0xf5, 0x0b, 0x00, 0xf9,
+        0xf4, 0x4f, 0x02, 0xa9, 0xfd, 0x03, 0x00, 0x91, 0x3f, 0x04, 0x00, 0x71, 0x6b, 0x01, 0x00, 0x54,
+        0xf4, 0x03, 0x00, 0xaa, 0xf3, 0x03, 0x1f, 0x2a, 0xf5, 0x03, 0x01, 0x2a, 0x80, 0x86, 0x40, 0xf8,
+        0xec, 0xff, 0xff, 0x97, 0x1f, 0x00, 0x13, 0x6b, 0x13, 0xc0, 0x93, 0x1a, 0xb5, 0x06, 0x00, 0xf1,
+        0x61, 0xff, 0xff, 0x54, 0x02, 0x00, 0x00, 0x14, 0xf3, 0x03, 0x1f, 0x2a, 0xe0, 0x03, 0x13, 0x2a,
+        0xf4, 0x4f, 0x42, 0xa9, 0xf5, 0x0b, 0x40, 0xf9, 0xfd, 0x7b, 0xc3, 0xa8, 0xc0, 0x03, 0x5f, 0xd6,
+    ];
+
+    const BASE: u64 = 0x40_1000;
+
+    fn sample(arch: Arch, function: &str) -> String {
+        let (code, longest) = match arch {
+            Arch::X86_64 => (SAMPLE_X86, 0x30),
+            Arch::Aarch64 => (SAMPLE_A64, 0x28),
+        };
+        let names: &'static [(u64, &'static str)] = match arch {
+            Arch::X86_64 => &[(BASE, "count_spaces"), (BASE + 0x30, "longest")],
+            Arch::Aarch64 => &[(BASE, "count_spaces"), (BASE + 0x28, "longest")],
+        };
+        let entry = if function == "longest" {
+            BASE + longest
+        } else {
+            BASE
+        };
+        let mut image = Image {
+            base: BASE,
+            code,
+            names,
+        };
+        let c = decompile(&bundled(), arch, entry, &mut image).unwrap();
+        println!("{c}");
+        c
+    }
+
+    #[test]
+    fn a_loop_comes_back_as_a_loop() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            let c = sample(arch, "count_spaces");
+            assert!(c.contains("count_spaces(char *param_1)"), "{arch:?}: {c}");
+            assert!(c.contains("== ' '"), "{arch:?}: {c}");
+            assert!(c.contains("while") || c.contains("for"), "{arch:?}: {c}");
+            assert!(c.contains("return"), "{arch:?}: {c}");
+        }
+    }
+
+    #[test]
+    fn what_it_calls_goes_by_name() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            let c = sample(arch, "longest");
+            assert!(c.contains("longest("), "{arch:?}: {c}");
+            assert!(c.contains("= count_spaces("), "{arch:?}: {c}");
+        }
+    }
+
+    #[test]
+    fn unreadable_code_is_an_error() {
+        let mut image = Image {
+            base: BASE,
+            code: SAMPLE_X86,
+            names: &[],
+        };
+        let failed = decompile(&bundled(), Arch::X86_64, 0x90_0000, &mut image).unwrap_err();
+        assert!(failed.contains("0x900000"), "{failed}");
+    }
+
+    #[test]
+    fn bundled_descriptions_are_written_once() {
+        let parent = std::env::temp_dir().join(format!("droiddbg-decomp-{}", std::process::id()));
+        let dir = spec_dir(&parent).unwrap();
+        let written: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(written.len(), SPEC.len());
+        assert_eq!(spec_dir(&parent).unwrap(), dir);
+        fs::remove_dir_all(parent).unwrap();
+    }
+}

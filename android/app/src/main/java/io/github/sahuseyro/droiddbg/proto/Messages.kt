@@ -134,6 +134,10 @@ sealed interface Command {
     @Serializable @SerialName("find_refs")
     data class FindRefs(val pid: Int, val addr: ULong, val max: Int = 500) : Command
 
+    /** The function [addr] lies in, read back as C. */
+    @Serializable @SerialName("decompile")
+    data class Decompile(val pid: Int, val addr: ULong) : Command
+
     /** The reply payload holds each patch's original bytes, then its current ones. */
     @Serializable @SerialName("patches")
     data class Patches(val pid: Int) : Command
@@ -231,6 +235,10 @@ sealed interface Reply {
 
     @Serializable @SerialName("patches")
     data class Patches(val patches: List<Patch>) : Reply
+
+    /** The function that starts at [entry] as C, worked out from its machine code. */
+    @Serializable @SerialName("pseudocode")
+    data class Pseudocode(val entry: ULong, val symbol: SymbolRef? = null, val text: String) : Reply
 
     /**
      * Where a value search stands: [count] places, the first of them in

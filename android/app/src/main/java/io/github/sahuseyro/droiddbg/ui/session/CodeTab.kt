@@ -416,7 +416,13 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
 
         val hits = vm.symbolHits
         val references = vm.references
+        val pseudocode = vm.pseudocode
         when {
+            pseudocode != null -> PseudocodeView(vm, pseudocode, Modifier.weight(1f))
+            vm.decompiling -> EmptyState(
+                "Reading the function as C",
+                "Working out from its instructions what the function does. A long one takes a few seconds.",
+            )
             references != null -> ReferenceResults(vm, references, Modifier.weight(1f))
             vm.referencesLoading -> EmptyState(
                 "Looking for references",
@@ -592,20 +598,35 @@ private fun WhereBar(vm: SessionViewModel, lines: List<CodeLine>, state: LazyLis
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            symbol?.name ?: module ?: "unmapped",
+            buildAnnotatedString {
+                withStyle(SpanStyle(color = Dbg.Text, fontWeight = FontWeight.SemiBold)) {
+                    append(symbol?.name ?: module ?: "unmapped")
+                }
+                if (module != null) {
+                    withStyle(SpanStyle(color = Dbg.TextFaint, fontSize = Dbg.Caption.fontSize)) {
+                        append(if (symbol != null) "  $module" else "  no symbols here")
+                    }
+                }
+            },
             style = Dbg.Small,
-            fontWeight = FontWeight.SemiBold,
-            color = Dbg.Text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = Modifier.weight(1f),
         )
-        if (module != null) {
-            Spacer(Modifier.width(8.dp))
-            Text(if (symbol != null) module else "no symbols here", style = Dbg.Caption, color = Dbg.TextFaint, maxLines = 1)
-        }
-        Spacer(Modifier.weight(1f))
-        Text(top?.addr?.hex() ?: "", style = Dbg.DataTiny)
+        // The function in view, read back as C.
+        val shape = RoundedCornerShape(11.dp)
+        Text(
+            "As C",
+            style = Dbg.Caption,
+            fontWeight = FontWeight.Medium,
+            color = if (top != null && !vm.decompiling) Dbg.Text else Dbg.TextGhost,
+            modifier = Modifier
+                .padding(start = 10.dp)
+                .clip(shape)
+                .border(1.dp, Dbg.Line, shape)
+                .pressable(enabled = top != null && !vm.decompiling) { top?.let { vm.decompile(it.addr) } }
+                .padding(horizontal = 9.dp, vertical = 3.dp),
+        )
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
 }
@@ -864,11 +885,19 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 modifier = Modifier.weight(0.9f),
             )
             Button(
-                "Comment",
+                "Note",
                 onClick = { vm.editNote(line.addr, NoteField.Comment) },
                 style = ButtonStyle.Soft,
                 height = 36.dp,
-                modifier = Modifier.weight(1.3f),
+                modifier = Modifier.weight(0.9f),
+            )
+            Button(
+                "As C",
+                onClick = { vm.decompile(line.addr) },
+                style = ButtonStyle.Soft,
+                enabled = !vm.decompiling,
+                height = 36.dp,
+                modifier = Modifier.weight(0.9f),
             )
         }
     }
