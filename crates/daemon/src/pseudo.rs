@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::mem::ProcMem;
 use droiddbg_core::strings;
-use droiddbg_core::symbols::Process;
+use droiddbg_core::symbols::{demangle, Process};
 use droiddbg_decomp::Target;
 use droiddbg_proto::{InstructionKind, SymbolRef};
 
@@ -56,10 +56,15 @@ impl Live<'_, '_> {
     /// The name of the symbol that starts at exactly `addr`.
     fn symbol_at(&mut self, addr: u64) -> Option<String> {
         // What the function's own file imports goes by the name it asked for.
+        self.stored_at(addr).map(|name| demangle(&name))
+    }
+
+    /// As [`Live::symbol_at`], with the name as the file it is from has it.
+    fn stored_at(&mut self, addr: u64) -> Option<String> {
         if let Some(name) = self.imports.get(&addr) {
             return Some(name.clone());
         }
-        let symbol = self.process.name(addr)?;
+        let symbol = self.process.name_as_stored(addr)?;
         (symbol.offset == 0).then_some(symbol.name)
     }
 
@@ -312,6 +317,18 @@ impl Target for Live<'_, '_> {
             Some(name) if NEVER_RETURN.contains(&name.as_str()) => false,
             _ => self.has_a_way_back(addr),
         }
+    }
+
+    fn named_in_c(&mut self, addr: u64) -> bool {
+        let stored = match self.stored_at(addr) {
+            Some(stored) => Some(stored),
+            None => self
+                .stub_target(addr)
+                .and_then(|target| self.stored_at(target)),
+        };
+        // A C++ function may read `snprintf` once its name is made
+        // readable, and be another function altogether.
+        stored.is_some_and(|stored| demangle(&stored) == stored)
     }
 
     fn starts(&mut self, addr: u64) -> bool {

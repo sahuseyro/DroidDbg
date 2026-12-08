@@ -10,6 +10,7 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use libz_sys as _;
 
@@ -64,6 +65,13 @@ pub trait Target {
         true
     }
 
+    /// Whether the function at `addr` is the C function its name says: one
+    /// that is takes its arguments as that function is declared to. A C++
+    /// function, whose name once made readable may be the same, does not.
+    fn named_in_c(&mut self, _addr: u64) -> bool {
+        true
+    }
+
     /// Whether a function starts at exactly `addr`. A jump there from the
     /// end of another function hands on to it, and is read as a call; a
     /// jump anywhere else is within the function being read.
@@ -109,6 +117,7 @@ extern "C" {
         name: NameFn,
         returns: ReturnsFn,
         starts: ReturnsFn,
+        named_in_c: ReturnsFn,
         ctx: *mut c_void,
         out: *mut *mut c_char,
     ) -> c_int;
@@ -162,6 +171,12 @@ unsafe extern "C" fn returns_target(ctx: *mut c_void, addr: u64) -> c_int {
     catch_unwind(AssertUnwindSafe(|| target.returns(addr))).map_or(1, c_int::from)
 }
 
+unsafe extern "C" fn named_in_c_target(ctx: *mut c_void, addr: u64) -> c_int {
+    // SAFETY: as in `read_target`.
+    let target = unsafe { &mut *(ctx as *mut &mut dyn Target) };
+    catch_unwind(AssertUnwindSafe(|| target.named_in_c(addr))).map_or(0, c_int::from)
+}
+
 unsafe extern "C" fn starts_target(ctx: *mut c_void, addr: u64) -> c_int {
     // SAFETY: as in `read_target`.
     let target = unsafe { &mut *(ctx as *mut &mut dyn Target) };
@@ -171,10 +186,18 @@ unsafe extern "C" fn starts_target(ctx: *mut c_void, addr: u64) -> c_int {
 /// The decompiler keeps state of its own between calls.
 static ENGINE: Mutex<()> = Mutex::new(());
 
+/// How long the decompiler is given for one function: what Ghidra gives it.
+const LIMIT: Duration = Duration::from_secs(30);
+
 /// Decompiles the function that starts at `entry` and returns it as C.
 ///
 /// `spec` is a directory holding the processor descriptions, as [`spec_dir`]
-/// returns; the one given first is used for the life of the program.
+/// returns.
+///
+/// The work is done in a process of its own, a copy of this one that ends
+/// with it: there are functions the decompiler never finishes with and code
+/// it fails on outright, and neither may take the caller along. What
+/// `target` is asked there changes nothing in the caller's copy of it.
 pub fn decompile(
     spec: &Path,
     arch: Arch,
@@ -186,6 +209,111 @@ pub fn decompile(
     let _one_at_a_time = ENGINE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    apart(LIMIT, || in_this_process(&spec, arch, entry, target))
+}
+
+/// Runs `work` in a copy of this process and returns what it comes to, or
+/// an error where it is not done within `limit` or the copy dies of it.
+fn apart(limit: Duration, work: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let failed = |what: &str| format!("{what}: {}", io::Error::last_os_error());
+    let mut ends = [0 as c_int; 2];
+    // SAFETY: `ends` holds the two descriptors the call writes.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(failed("cannot make a pipe for the decompiler"));
+    }
+    let [from, to] = ends;
+    // SAFETY: the copy runs `work`, which reads memory and computes, writes
+    // to a pipe that is its own, and ends without returning into the
+    // caller's code or running what the caller left to run at exit.
+    let copy = unsafe { libc::fork() };
+    if copy < 0 {
+        let error = failed("cannot start a process for the decompiler");
+        // SAFETY: both are open and this function's own.
+        unsafe { (libc::close(from), libc::close(to)) };
+        return Err(error);
+    }
+    if copy == 0 {
+        // A leading byte tells an answer from an account of what went wrong.
+        let (kind, text) = match catch_unwind(AssertUnwindSafe(work)) {
+            Ok(Ok(text)) => (0u8, text),
+            Ok(Err(text)) => (1u8, text),
+            Err(_) => (1u8, "the decompiler failed".to_string()),
+        };
+        let mut bytes = vec![kind];
+        bytes.extend_from_slice(text.as_bytes());
+        let mut left = bytes.as_slice();
+        while !left.is_empty() {
+            // SAFETY: `left` is readable for its length.
+            let wrote = unsafe { libc::write(to, left.as_ptr().cast(), left.len()) };
+            if wrote <= 0 {
+                break;
+            }
+            left = &left[wrote as usize..];
+        }
+        // SAFETY: ends this copy at once.
+        unsafe { libc::_exit(0) };
+    }
+    // SAFETY: the copy holds its own; with this one open, the end of what
+    // it writes would never show.
+    unsafe { libc::close(to) };
+    let deadline = Instant::now() + limit;
+    let mut bytes = Vec::new();
+    let mut late = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut wait = libc::pollfd {
+            fd: from,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one descriptor to wait on, for as long as is left.
+        let ready = unsafe { libc::poll(&mut wait, 1, left.as_millis().min(60_000) as c_int) };
+        if ready == 0 && left.is_zero() {
+            late = true;
+            break;
+        }
+        if ready <= 0 {
+            continue;
+        }
+        let mut chunk = [0u8; 16 * 1024];
+        // SAFETY: `chunk` is writable for its length.
+        let got = unsafe { libc::read(from, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if got <= 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..got as usize]);
+    }
+    // SAFETY: `from` is open, and `copy` is this function's child, ended
+    // here if it has not ended itself and then waited for.
+    unsafe {
+        libc::close(from);
+        if late {
+            libc::kill(copy, libc::SIGKILL);
+        }
+        libc::waitpid(copy, std::ptr::null_mut(), 0);
+    }
+    if late {
+        return Err(format!(
+            "the decompiler did not finish with this function in {} seconds",
+            limit.as_secs()
+        ));
+    }
+    let Some((kind, text)) = bytes.split_first() else {
+        return Err("the decompiler failed on this function".into());
+    };
+    let text = String::from_utf8_lossy(text).into_owned();
+    match kind {
+        0 => Ok(text),
+        _ => Err(text),
+    }
+}
+
+fn in_this_process(
+    spec: &CStr,
+    arch: Arch,
+    entry: u64,
+    target: &mut dyn Target,
+) -> Result<String, String> {
     let mut target = target;
     let constant: Vec<u64> = target
         .constant()
@@ -209,6 +337,7 @@ pub fn decompile(
             name_target,
             returns_target,
             starts_target,
+            named_in_c_target,
             &mut target as *mut &mut dyn Target as *mut c_void,
             &mut out,
         )
@@ -552,6 +681,24 @@ mod tests {
         assert!(c.contains("strftime(acStack_55,0xd,"), "{c}");
         assert!(c.contains("snprintf(acStack_a3,0x4e,"), "{c}");
         assert!(!c.contains("func_0x"), "{c}");
+    }
+
+    #[test]
+    fn work_that_does_not_end_or_dies_is_an_error() {
+        let limit = Duration::from_millis(200);
+        assert_eq!(apart(limit, || Ok("done".into())), Ok("done".into()));
+        assert_eq!(apart(limit, || Err("no".into())), Err("no".into()));
+        // More than a pipe holds at once.
+        let long = "x".repeat(1 << 20);
+        assert_eq!(apart(limit, || Ok(long.clone())), Ok(long.clone()));
+        let late = apart(limit, || loop {
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        assert!(late.unwrap_err().contains("did not finish"));
+        let died = apart(limit, || std::process::abort());
+        assert!(died.unwrap_err().contains("failed"));
+        let panicked = apart(limit, || panic!("on purpose"));
+        assert!(panicked.unwrap_err().contains("failed"));
     }
 
     #[test]

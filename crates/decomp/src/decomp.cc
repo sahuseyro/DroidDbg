@@ -26,7 +26,8 @@ typedef int (*ddbg_read_fn)(void *ctx, uint64_t addr, uint8_t *buf, int size);
 typedef int (*ddbg_name_fn)(void *ctx, uint64_t addr, char *buf, int cap);
 // Returns 0 when the function at `addr` never returns to its caller.
 typedef int (*ddbg_returns_fn)(void *ctx, uint64_t addr);
-// Returns 1 when a function starts at exactly `addr`.
+// Returns 1 when a function starts at exactly `addr`. Also the shape of the
+// question whether the function at `addr` is the C function of its name.
 typedef int (*ddbg_starts_fn)(void *ctx, uint64_t addr);
 }
 
@@ -164,6 +165,43 @@ void declare(Architecture &arch, const std::string &line) {
   }
 }
 
+// How many instructions are walked to find what a function calls.
+const size_t MAX_WALKED = 20000;
+
+// One thing an instruction does to where the processor goes next.
+struct Step {
+  OpCode code;
+  // Whether it names the address it goes to, and that address.
+  bool known;
+  uint64_t to;
+};
+
+// Collects the steps of an instruction from what it is translated to.
+class Steps : public PcodeEmit {
+ public:
+  AddrSpace *code = nullptr;
+  std::vector<Step> taken;
+  void dump(const Address &, OpCode opc, VarnodeData *, VarnodeData *vars, int4 isize) override {
+    switch (opc) {
+      case CPUI_BRANCH:
+      case CPUI_CBRANCH:
+      case CPUI_CALL: {
+        // One that stays within the instruction is no step out of it.
+        bool out = isize > 0 && vars[0].space == code;
+        if (out || opc == CPUI_CALL) taken.push_back({opc, out, out ? vars[0].offset : 0});
+        break;
+      }
+      case CPUI_BRANCHIND:
+      case CPUI_CALLIND:
+      case CPUI_RETURN:
+        taken.push_back({opc, false, 0});
+        break;
+      default:
+        break;
+    }
+  }
+};
+
 // How many times a function is decompiled over for what came to light.
 const int MAX_PASSES = 4;
 // How far apart the stand-ins for two system calls are.
@@ -193,7 +231,7 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
                       const uint64_t *constant, int ranges, const char *declared,
                       uint64_t syscalls, bool *unnumbered,
                       ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns,
-                      ddbg_starts_fn starts, void *ctx) {
+                      ddbg_starts_fn starts, ddbg_starts_fn named_in_c, void *ctx) {
   std::call_once(started, [&] {
     std::vector<std::string> paths{specdir};
     startDecompilerLibrary(paths);
@@ -259,6 +297,8 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     std::string text = named(addr.getOffset(), fallback.str().c_str());
     const bool kernel = is_syscall(addr.getOffset());
     auto found = known.functions.find(text);
+    // A name alone does not make it the C function declared under it.
+    if (!kernel && named_in_c && !named_in_c(ctx, addr.getOffset())) found = known.functions.end();
     if (kernel) {
       // What the kernel does goes by a name of its own: the C function
       // that asks for it is most often called the same. Where no
@@ -300,6 +340,68 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   // Whether it returns shows in its own code.
   fd->getFuncProto().setNoReturn(false);
 
+  // Where the function hands on to another by jumping to its start.
+  std::set<uint64_t> handed_on;
+
+  // Walk the function's instructions before decompiling it, to know what
+  // it calls and where it ends. The decompiler follows every jump: one to
+  // the start of another function leads it into that function, from there
+  // into the next one jumped to, and so through much of a library.
+  {
+    Steps steps;
+    steps.code = arch.getDefaultCodeSpace();
+    std::set<uint64_t> seen;
+    std::vector<uint64_t> todo{entry};
+    std::vector<uint64_t> calls;
+    while (!todo.empty() && seen.size() < MAX_WALKED) {
+      uint64_t pc = todo.back();
+      todo.pop_back();
+      while (seen.insert(pc).second && seen.size() < MAX_WALKED) {
+        steps.taken.clear();
+        int4 length;
+        try {
+          length = arch.translate->oneInstruction(steps, Address(steps.code, pc));
+        } catch (const LowlevelError &) {
+          break;
+        }
+        bool on = true;
+        int jumps = 0;
+        for (const Step &step : steps.taken) {
+          if (step.code == CPUI_CALL) {
+            if (step.known) {
+              calls.push_back(step.to);
+              on = !returns || returns(ctx, step.to);
+            }
+            continue;
+          }
+          if (step.code == CPUI_CALLIND) continue;
+          ++jumps;
+          // Whatever the instruction does last says whether the next runs.
+          on = step.code == CPUI_CBRANCH;
+        }
+        for (const Step &step : steps.taken) {
+          if (!step.known || step.code == CPUI_CALL || step.code == CPUI_CALLIND) continue;
+          bool elsewhere = step.to != entry && starts && starts(ctx, step.to);
+          if (elsewhere && jumps == 1 && step.code == CPUI_BRANCH) {
+            calls.push_back(step.to);
+            handed_on.insert(pc);
+          } else {
+            todo.push_back(step.to);
+          }
+        }
+        if (!on) break;
+        pc += length;
+      }
+    }
+    for (uint64_t callee : calls) {
+      Address target(steps.code, callee);
+      if (global->queryFunction(target) == nullptr) add(target);
+    }
+    for (uint64_t from : handed_on) {
+      fd->getOverride().insertFlowOverride(Address(steps.code, from), "callreturn");
+    }
+  }
+
   Action *action = arch.allacts.getCurrent();
   action->reset(*fd);
   action->perform(*fd);
@@ -307,7 +409,6 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   // Make known what it calls, then decompile again with that knowledge.
   // What is learnt changes what the function is taken to be made of, so
   // that more may come to light: go on while it does.
-  std::set<uint64_t> handed_on;
   for (int pass = 0; pass < MAX_PASSES; ++pass) {
     bool added = false;
     for (int4 i = 0; i < fd->numCalls(); ++i) {
@@ -390,13 +491,14 @@ extern "C" {
 int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
                    const uint64_t *constant, int ranges, const char *declared,
                    uint64_t syscalls, ddbg_read_fn read, ddbg_name_fn name,
-                   ddbg_returns_fn returns, ddbg_starts_fn starts, void *ctx, char **out) {
+                   ddbg_returns_fn returns, ddbg_starts_fn starts, ddbg_starts_fn named_in_c,
+                   void *ctx, char **out) {
   try {
     bool unnumbered = false;
     std::string text;
     try {
       text = decompile(specdir, language, entry, constant, ranges, declared, syscalls, &unnumbered,
-                       read, name, returns, starts, ctx);
+                       read, name, returns, starts, named_in_c, ctx);
     } catch (const LowlevelError &) {
       // Read the plain way, a function says what is wrong with it.
       if (syscalls == 0) throw;
@@ -404,7 +506,7 @@ int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
     }
     if (unnumbered) {
       text = decompile(specdir, language, entry, constant, ranges, declared, 0, &unnumbered, read,
-                       name, returns, starts, ctx);
+                       name, returns, starts, named_in_c, ctx);
     }
     *out = copy(text);
     return 0;

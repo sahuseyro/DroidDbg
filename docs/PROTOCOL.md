@@ -201,8 +201,11 @@ calling convention gives it; one whose number comes from elsewhere stays
 the processor's operation, `CallSupervisor` or `syscall`. An address that
 holds a text is written as that text, a global
 variable by its symbol or as `DAT_` and its address.
-It needs no attach, and fails with `internal` where the code cannot be
-made sense of.
+A function that ends by jumping to the start of another calls it and
+returns what it answers. It needs no attach, and fails with `internal`
+where the code cannot be made sense of or the decompiler is not done with
+it in 30 seconds; the work is done in a process of its own, so that neither
+that nor a failure of the decompiler itself touches the daemon.
 
 Symbols come from the `.symtab` and `.dynsym` of the mapped ELF files,
 including libraries mapped straight out of an APK. C++ and Rust names are

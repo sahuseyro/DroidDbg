@@ -480,13 +480,23 @@ impl Process<'_> {
 
     /// The symbol `addr` lies in.
     pub fn name(&mut self, addr: u64) -> Option<SymbolRef> {
+        let mut symbol = self.name_as_stored(addr)?;
+        symbol.name = demangle(&symbol.name);
+        Some(symbol)
+    }
+
+    /// As [`Process::name`], with the name as the file has it: a C++ or
+    /// Rust function then goes by the whole of what tells it from another
+    /// of the same name, where the readable form may leave it a C
+    /// function's.
+    pub fn name_as_stored(&mut self, addr: u64) -> Option<SymbolRef> {
         let region = self.region_at(addr)?.clone();
         let (base, module) = self.module(&region)?;
         let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
         let (symbol, offset) = module.lookup(module.vaddr_at(offset)?)?;
         Some(SymbolRef {
             module: short_name(&region.path).to_string(),
-            name: demangle(&symbol.name),
+            name: symbol.name.to_string(),
             offset,
         })
     }

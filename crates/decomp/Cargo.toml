@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+libc.workspace = true
 # The decompiler reads its compressed processor descriptions with zlib.
 libz-sys = { version = "1.1", default-features = false, features = ["static"] }
 
