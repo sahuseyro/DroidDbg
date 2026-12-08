@@ -314,6 +314,15 @@ impl Target for Live<'_, '_> {
         }
     }
 
+    fn starts(&mut self, addr: u64) -> bool {
+        // The unwind table knows best where it covers the address: a name
+        // may also stand for a place inside a function written by hand.
+        match self.process.function_start(addr) {
+            Some(start) => start == addr,
+            None => self.name(addr).is_some(),
+        }
+    }
+
     fn constant(&mut self) -> Vec<(u64, u64)> {
         self.process
             .regions()

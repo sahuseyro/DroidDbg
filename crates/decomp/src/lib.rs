@@ -63,6 +63,13 @@ pub trait Target {
     fn returns(&mut self, _addr: u64) -> bool {
         true
     }
+
+    /// Whether a function starts at exactly `addr`. A jump there from the
+    /// end of another function hands on to it, and is read as a call; a
+    /// jump anywhere else is within the function being read.
+    fn starts(&mut self, addr: u64) -> bool {
+        self.name(addr).is_some()
+    }
 }
 
 /// How well-known functions of the C library are called, and the types
@@ -101,6 +108,7 @@ extern "C" {
         read: ReadFn,
         name: NameFn,
         returns: ReturnsFn,
+        starts: ReturnsFn,
         ctx: *mut c_void,
         out: *mut *mut c_char,
     ) -> c_int;
@@ -154,6 +162,12 @@ unsafe extern "C" fn returns_target(ctx: *mut c_void, addr: u64) -> c_int {
     catch_unwind(AssertUnwindSafe(|| target.returns(addr))).map_or(1, c_int::from)
 }
 
+unsafe extern "C" fn starts_target(ctx: *mut c_void, addr: u64) -> c_int {
+    // SAFETY: as in `read_target`.
+    let target = unsafe { &mut *(ctx as *mut &mut dyn Target) };
+    catch_unwind(AssertUnwindSafe(|| target.starts(addr))).map_or(0, c_int::from)
+}
+
 /// The decompiler keeps state of its own between calls.
 static ENGINE: Mutex<()> = Mutex::new(());
 
@@ -194,6 +208,7 @@ pub fn decompile(
             read_target,
             name_target,
             returns_target,
+            starts_target,
             &mut target as *mut &mut dyn Target as *mut c_void,
             &mut out,
         )
@@ -501,6 +516,42 @@ mod tests {
             assert!(c.contains("= sys_made_up()"), "{arch:?}: {c}");
             assert!(c.contains("+ 1"), "{arch:?}: {c}");
         }
+    }
+
+    /// `asctime_r` as Android's C library has it, compiled for AArch64 by
+    /// clang -O2 with a stack protector, followed by empty stand-ins for
+    /// what it calls. It ends, on two of its paths, by jumping to
+    /// `__strcpy_chk`, and the stand-ins lie right behind the call to
+    /// `__stack_chk_fail` that is its last instruction.
+    const ASCTIME: &[u8] = include_bytes!("../tests/data/asctime.bin");
+
+    #[test]
+    fn a_jump_to_another_function_hands_on_to_it() {
+        let mut image = Image {
+            base: BASE,
+            code: ASCTIME,
+            names: &[
+                (0x40_1000, "asctime_r"),
+                (0x40_1188, "strftime"),
+                (0x40_11a8, "snprintf"),
+                (0x40_11f8, "__strlen_chk"),
+                (0x40_1210, "__strcpy_chk"),
+                (0x40_122c, "__errno"),
+                (0x40_1234, "__stack_chk_fail"),
+            ],
+            aborts: Some(0x40_1234),
+        };
+        let c = decompile(&bundled(), Arch::Aarch64, BASE, &mut image).unwrap();
+        println!("{c}");
+        // The other function is called, not read as more of this one.
+        assert!(c.contains("= __strcpy_chk(param_2,acStack_a3,"), "{c}");
+        assert!(!c.contains("register_sp"), "{c}");
+        // Until the last call is known never to return, what lies behind
+        // it passes for this function's own code, and calls into it are
+        // none: they are named once it is known, on a further reading.
+        assert!(c.contains("strftime(acStack_55,0xd,"), "{c}");
+        assert!(c.contains("snprintf(acStack_a3,0x4e,"), "{c}");
+        assert!(!c.contains("func_0x"), "{c}");
     }
 
     #[test]

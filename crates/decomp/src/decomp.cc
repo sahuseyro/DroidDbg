@@ -7,6 +7,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -25,6 +26,8 @@ typedef int (*ddbg_read_fn)(void *ctx, uint64_t addr, uint8_t *buf, int size);
 typedef int (*ddbg_name_fn)(void *ctx, uint64_t addr, char *buf, int cap);
 // Returns 0 when the function at `addr` never returns to its caller.
 typedef int (*ddbg_returns_fn)(void *ctx, uint64_t addr);
+// Returns 1 when a function starts at exactly `addr`.
+typedef int (*ddbg_starts_fn)(void *ctx, uint64_t addr);
 }
 
 namespace {
@@ -161,6 +164,8 @@ void declare(Architecture &arch, const std::string &line) {
   }
 }
 
+// How many times a function is decompiled over for what came to light.
+const int MAX_PASSES = 4;
 // How far apart the stand-ins for two system calls are.
 const uint64_t SYSCALL_STEP = 4;
 // One past the highest number a system call is taken to have.
@@ -187,7 +192,8 @@ bool from_syscalls(const Varnode *vn, uint64_t syscalls, int depth) {
 std::string decompile(const char *specdir, const char *language, uint64_t entry,
                       const uint64_t *constant, int ranges, const char *declared,
                       uint64_t syscalls, bool *unnumbered,
-                      ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns, void *ctx) {
+                      ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns,
+                      ddbg_starts_fn starts, void *ctx) {
   std::call_once(started, [&] {
     std::vector<std::string> paths{specdir};
     startDecompilerLibrary(paths);
@@ -299,22 +305,55 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   action->perform(*fd);
 
   // Make known what it calls, then decompile again with that knowledge.
-  bool added = false;
-  for (int4 i = 0; i < fd->numCalls(); ++i) {
-    FuncCallSpecs *call = fd->getCallSpecs(i);
-    Address callee = call->getEntryAddress();
-    if (callee.isInvalid()) {
-      // A call through a pointer that turned out to be a constant.
-      const Varnode *through = call->getOp()->getIn(0);
-      if (!through->isConstant()) continue;
-      callee = Address(arch.getDefaultCodeSpace(), through->getOffset());
+  // What is learnt changes what the function is taken to be made of, so
+  // that more may come to light: go on while it does.
+  std::set<uint64_t> handed_on;
+  for (int pass = 0; pass < MAX_PASSES; ++pass) {
+    bool added = false;
+    for (int4 i = 0; i < fd->numCalls(); ++i) {
+      FuncCallSpecs *call = fd->getCallSpecs(i);
+      Address callee = call->getEntryAddress();
+      if (callee.isInvalid()) {
+        // A call through a pointer that turned out to be a constant.
+        const Varnode *through = call->getOp()->getIn(0);
+        if (!through->isConstant()) continue;
+        callee = Address(arch.getDefaultCodeSpace(), through->getOffset());
+      }
+      if (callee.getSpace() != arch.getDefaultCodeSpace()) continue;
+      if (global->queryFunction(callee) != nullptr) continue;
+      add(callee);
+      added = true;
     }
-    if (callee.getSpace() != arch.getDefaultCodeSpace()) continue;
-    if (global->queryFunction(callee) != nullptr) continue;
-    add(callee);
-    added = true;
-  }
-  if (added) {
+
+    // A function that ends by jumping to the start of another hands on to
+    // it: a call whose answer is its own. Read as a jump, the other's code
+    // passes for more of this function. What each instruction does to the
+    // flow is counted first, since only a plain jump can be read so.
+    std::map<uint64_t, std::pair<int, uint64_t>> jumps;
+    auto look = [&](const PcodeOp *op) {
+      OpCode code = op->code();
+      if (code != CPUI_BRANCH && code != CPUI_CBRANCH && code != CPUI_BRANCHIND) return;
+      std::pair<int, uint64_t> &seen = jumps[op->getAddr().getOffset()];
+      const Address &to = op->getIn(0)->getAddr();
+      // One that is not plain, or stays within its instruction, rules it out.
+      bool plain = code == CPUI_BRANCH && to.getSpace() == arch.getDefaultCodeSpace();
+      seen.first += plain ? 1 : 2;
+      seen.second = to.getOffset();
+    };
+    for (auto op = fd->beginOpAlive(); op != fd->endOpAlive(); ++op) look(*op);
+    for (auto op = fd->beginOpDead(); op != fd->endOpDead(); ++op) look(*op);
+    for (const auto &jump : jumps) {
+      uint64_t to = jump.second.second;
+      if (jump.second.first != 1 || to == entry || handed_on.count(jump.first)) continue;
+      if (!starts || !starts(ctx, to)) continue;
+      Address target(arch.getDefaultCodeSpace(), to);
+      if (global->queryFunction(target) == nullptr) add(target);
+      fd->getOverride().insertFlowOverride(Address(arch.getDefaultCodeSpace(), jump.first), "callreturn");
+      handed_on.insert(jump.first);
+      added = true;
+    }
+
+    if (!added) break;
     arch.clearAnalysis(fd);
     action->reset(*fd);
     action->perform(*fd);
@@ -351,13 +390,13 @@ extern "C" {
 int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
                    const uint64_t *constant, int ranges, const char *declared,
                    uint64_t syscalls, ddbg_read_fn read, ddbg_name_fn name,
-                   ddbg_returns_fn returns, void *ctx, char **out) {
+                   ddbg_returns_fn returns, ddbg_starts_fn starts, void *ctx, char **out) {
   try {
     bool unnumbered = false;
     std::string text;
     try {
       text = decompile(specdir, language, entry, constant, ranges, declared, syscalls, &unnumbered,
-                       read, name, returns, ctx);
+                       read, name, returns, starts, ctx);
     } catch (const LowlevelError &) {
       // Read the plain way, a function says what is wrong with it.
       if (syscalls == 0) throw;
@@ -365,7 +404,7 @@ int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
     }
     if (unnumbered) {
       text = decompile(specdir, language, entry, constant, ranges, declared, 0, &unnumbered, read,
-                       name, returns, ctx);
+                       name, returns, starts, ctx);
     }
     *out = copy(text);
     return 0;
