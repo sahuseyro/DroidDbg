@@ -802,20 +802,36 @@ impl Engine {
     fn set_breakpoint(&mut self, addr: u64) -> Result<()> {
         self.check_code(addr)?;
         let running = self.threads.values().any(|t| !t.stopped);
+        let mut armed = false;
         self.with_target_paused(|engine| {
-            engine
-                .breakpoints
-                .entry(addr)
-                .or_insert(Breakpoint {
-                    user: false,
-                    temporary: None,
-                    saved: None,
-                })
-                .user = true;
-            if running {
-                engine.arm(addr);
+            let breakpoint = engine.breakpoints.entry(addr).or_insert(Breakpoint {
+                user: false,
+                temporary: None,
+                saved: None,
+            });
+            let was_user = std::mem::replace(&mut breakpoint.user, true);
+            // Readable code is not always writable: a shared mapping, such
+            // as a JIT's code cache, refuses the trap. Find out now rather
+            // than keep a breakpoint that can never be reached.
+            engine.arm(addr);
+            armed = engine.breakpoints[&addr].saved.is_some();
+            if !armed {
+                let keep = engine.breakpoints.get_mut(&addr).is_some_and(|b| {
+                    b.user = was_user;
+                    b.user || b.temporary.is_some()
+                });
+                if !keep {
+                    engine.breakpoints.remove(&addr);
+                }
+            } else if !running {
+                engine.disarm(addr);
             }
-        })
+        })?;
+        if armed {
+            Ok(())
+        } else {
+            Err(Error::MemoryFault { addr })
+        }
     }
 
     fn remove_breakpoint(&mut self, addr: u64) -> Result<()> {
@@ -915,23 +931,28 @@ impl Engine {
         }
     }
 
-    /// The instruction at `addr`, if its bytes can be read.
-    fn instruction_at(&self, addr: u64) -> Option<Decoded> {
+    /// The instruction at `addr`, if its bytes can be read, and whether it
+    /// is one to run to its end instead of stepping: a call, or a system
+    /// call, which may wait for a thread that a step would hold still.
+    fn instruction_at(&self, addr: u64) -> Option<(Decoded, bool)> {
         let mut bytes = vec![0u8; Arch::NATIVE.max_len()];
         let n = ProcMem::open(self.pid, false)
             .ok()?
             .read(addr, &mut bytes)
             .ok()?;
-        Some(disasm::decode(Arch::NATIVE, &bytes[..n], addr))
+        let insn = disasm::decode(Arch::NATIVE, &bytes[..n], addr);
+        let run =
+            insn.kind == InstructionKind::Call || disasm::is_syscall(Arch::NATIVE, &bytes[..n]);
+        Some((insn, run))
     }
 
-    /// Steps `tid` once, or, if it stands on a call, starts running it to
-    /// the instruction after the call and returns `None`.
+    /// Steps `tid` once, or, if it stands on a call or a system call,
+    /// starts running it to the instruction after and returns `None`.
     fn step_over(&mut self, tid: i32) -> Result<Option<StopInfo>> {
         let raw = self.raw_regs(tid)?;
         let pc = raw[regs::PC];
         match self.instruction_at(pc) {
-            Some(insn) if insn.kind == InstructionKind::Call => {
+            Some((insn, true)) => {
                 let condition = Condition {
                     tid: Some(tid),
                     min_sp: raw[regs::SP],
@@ -993,7 +1014,7 @@ impl Engine {
     fn trace_step(&mut self, tid: i32) -> Result<Option<StopInfo>> {
         let raw = self.raw_regs(tid)?;
         let pc = raw[regs::PC];
-        let Some(insn) = self.instruction_at(pc) else {
+        let Some((insn, run)) = self.instruction_at(pc) else {
             // Nothing readable here to step through.
             return Ok(Some(StopInfo {
                 tid,
@@ -1004,7 +1025,7 @@ impl Engine {
         };
         match insn.kind {
             InstructionKind::Return => self.step(tid).map(Some),
-            InstructionKind::Call => {
+            _ if run => {
                 let condition = Condition {
                     tid: Some(tid),
                     min_sp: raw[regs::SP],
@@ -1074,14 +1095,71 @@ impl Engine {
         self.regs(tid).map(|r| r.pc).unwrap_or(0)
     }
 
+    /// Executes one instruction on `tid`. An atomic sequence counts as one:
+    /// it cannot be stepped through, so it is run to wherever it leaves.
     fn step(&mut self, tid: i32) -> Result<StopInfo> {
+        let planted = self.atomic_exits(tid).and_then(|exits| self.plant(&exits));
+        let request = if planted.is_some() {
+            PTRACE_CONT
+        } else {
+            PTRACE_SINGLESTEP
+        };
+        let result = self.advance(tid, request);
+        if let Some(planted) = planted {
+            self.unplant(&planted);
+        }
+        result
+    }
+
+    /// Where the atomic sequence `tid` is about to enter can leave, if it
+    /// is about to enter one.
+    fn atomic_exits(&mut self, tid: i32) -> Option<Vec<u64>> {
+        let pc = self.raw_regs(tid).ok()?[regs::PC];
+        let mut bytes = vec![0u8; disasm::ATOMIC_SEQUENCE_BYTES];
+        let n = ProcMem::open(self.pid, false)
+            .ok()?
+            .read(pc, &mut bytes)
+            .ok()?;
+        disasm::atomic_sequence_exits(Arch::NATIVE, &bytes[..n], pc)
+    }
+
+    /// Writes a trap at each address for the length of one step and
+    /// returns the code they replace, or `None` if not all could be written.
+    fn plant(&self, addrs: &[u64]) -> Option<Vec<(u64, Vec<u8>)>> {
+        let trap = Arch::NATIVE.trap();
+        let mem = ProcMem::open(self.pid, true).ok()?;
+        let mut planted = Vec::new();
+        for &addr in addrs {
+            let mut original = vec![0u8; trap.len()];
+            let written = mem.read(addr, &mut original).ok() == Some(trap.len())
+                && mem.write(addr, trap).ok() == Some(trap.len());
+            if !written {
+                self.unplant(&planted);
+                return None;
+            }
+            planted.push((addr, original));
+        }
+        Some(planted)
+    }
+
+    fn unplant(&self, planted: &[(u64, Vec<u8>)]) {
+        if let Ok(mem) = ProcMem::open(self.pid, true) {
+            for (addr, original) in planted {
+                let _ = mem.write(*addr, original);
+            }
+        }
+    }
+
+    /// Lets `tid` go with `request`, a single-step or a continue that a
+    /// trap will end, and reports where it stops.
+    fn advance(&mut self, tid: i32, request: c_int) -> Result<StopInfo> {
         // A leftover interrupt or a clone notification can report before the
         // step itself does; step again until the real result shows up.
         for _ in 0..8 {
             let tracee = self.stopped_tracee(tid)?;
             let signal = std::mem::take(&mut tracee.pending_signal);
             tracee.stopped = false;
-            ptrace(PTRACE_SINGLESTEP, tid, 0, signal as usize)
+            ptrace(request, tid, 0, signal as usize)
                 .map_err(|e| Error::from_io("single-step", tid, e))?;
 
             let outcome = match self.wait_for(tid, Some(Instant::now() + STEP_TIMEOUT)) {

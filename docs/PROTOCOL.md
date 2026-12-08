@@ -137,9 +137,14 @@ reading its response.
 - Breakpoints are software breakpoints and belong to the whole process.
   They are written into memory only while the target runs. A thread that
   reaches one stops with reason `breakpoint` and `pc` at the breakpoint.
-- `step_over` is `step`, except that a call runs until it returns. If the
-  instruction is not a call the reply is `stopped`; otherwise it is `done`
-  and a `stopped` event follows. `run_to` runs until the given thread
+- `set_breakpoint` fails with `memory_fault` when the code cannot be
+  written, as in a shared mapping.
+- `step` treats an aarch64 load-exclusive / store-exclusive sequence as one
+  instruction, because single-stepping through one never completes.
+- `step_over` is `step`, except that a call runs until it returns and a
+  system call runs with the other threads resumed, since it may be waiting
+  for one of them. For any other instruction the reply is `stopped`; for
+  these two it is `done` and a `stopped` event follows. `run_to` runs until the given thread
   reaches `addr`. `step_out` runs until the current function returns, by
   stepping over everything up to and including its return instruction.
   All three end early, with the usual event, if a breakpoint or a signal

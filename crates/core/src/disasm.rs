@@ -219,6 +219,70 @@ pub fn decode_run(arch: Arch, bytes: &[u8], addr: u64, count: usize) -> Vec<(u64
     out
 }
 
+/// Whether the instruction at the start of `bytes` enters the kernel. A
+/// system call can wait on another thread, so it has to be run rather than
+/// single-stepped while the other threads are held still.
+pub fn is_syscall(arch: Arch, bytes: &[u8]) -> bool {
+    match arch {
+        // svc, with any immediate.
+        Arch::Aarch64 => word(bytes, 0).is_some_and(|w| w & 0xffe0_001f == 0xd400_0001),
+        // syscall
+        Arch::X86_64 => bytes.starts_with(&[0x0f, 0x05]),
+    }
+}
+
+fn word(bytes: &[u8], index: usize) -> Option<u32> {
+    let at = index * 4;
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// The longest load-exclusive to store-exclusive sequence looked for.
+const ATOMIC_SEQUENCE_MAX: usize = 16;
+
+/// If `bytes`, which start at `addr`, begin an aarch64 load-exclusive /
+/// store-exclusive sequence, returns every address the sequence can leave
+/// through: the instruction after the store and the targets of conditional
+/// branches out of it.
+///
+/// Such a sequence cannot be single-stepped. Each step is an exception, an
+/// exception drops the exclusive reservation, the store then fails and the
+/// code loops back to try again, forever. It has to run in one go.
+pub fn atomic_sequence_exits(arch: Arch, bytes: &[u8], addr: u64) -> Option<Vec<u64>> {
+    const EXCLUSIVE_MASK: u32 = 0x3fc0_0000;
+    const LOAD_EXCLUSIVE: u32 = 0x0840_0000;
+    const STORE_EXCLUSIVE: u32 = 0x0800_0000;
+
+    if arch != Arch::Aarch64 || word(bytes, 0)? & EXCLUSIVE_MASK != LOAD_EXCLUSIVE {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for index in 1..=ATOMIC_SEQUENCE_MAX {
+        let at = addr + index as u64 * 4;
+        let insn = word(bytes, index)?;
+        if insn & EXCLUSIVE_MASK == STORE_EXCLUSIVE {
+            let end = at + 4;
+            let mut exits = vec![end];
+            for target in targets {
+                if !(addr..end).contains(&target) && !exits.contains(&target) {
+                    exits.push(target);
+                }
+            }
+            return Some(exits);
+        }
+        let decoded = decode(arch, &insn.to_le_bytes(), at);
+        match decoded.kind {
+            InstructionKind::Other => {}
+            InstructionKind::Branch => targets.push(decoded.target?),
+            // Not a sequence a compiler writes; leave it to a plain step.
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// How many bytes [`atomic_sequence_exits`] wants to see.
+pub const ATOMIC_SEQUENCE_BYTES: usize = (ATOMIC_SEQUENCE_MAX + 1) * 4;
+
 /// Finds where to start decoding so that `before` instructions end exactly
 /// at `addr`. `bytes` are the bytes directly below `addr`.
 ///
@@ -260,6 +324,63 @@ mod tests {
 
     fn a64(word: u32, addr: u64) -> Decoded {
         decode(Arch::Aarch64, &word.to_le_bytes(), addr)
+    }
+
+    fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn atomic_sequences_are_found_with_their_exits() {
+        // A compare-and-swap as compilers write it:
+        //   ldaxr x8, [x0]; cmp x8, x1; b.ne +12; stlxr w9, x2, [x0]; cbnz w9, -16
+        let cas = words(&[
+            0xc85f_fc08,
+            0xeb01_011f,
+            0x5400_0061,
+            0xc809_fc02,
+            0x35ff_ff89,
+        ]);
+        assert_eq!(
+            atomic_sequence_exits(Arch::Aarch64, &cas, 0x1000),
+            Some(vec![0x1010, 0x1014])
+        );
+
+        // A plain increment leaves only through its end.
+        //   ldxr w8, [x0]; add w8, w8, #1; stxr w9, w8, [x0]
+        let add = words(&[0x885f_7c08, 0x1100_0508, 0x8809_7c08]);
+        assert_eq!(
+            atomic_sequence_exits(Arch::Aarch64, &add, 0x2000),
+            Some(vec![0x200c])
+        );
+
+        // Not at a load-exclusive, cut short, or not aarch64 at all.
+        assert_eq!(
+            atomic_sequence_exits(Arch::Aarch64, &add[4..], 0x2004),
+            None
+        );
+        assert_eq!(
+            atomic_sequence_exits(Arch::Aarch64, &add[..8], 0x2000),
+            None
+        );
+        assert_eq!(atomic_sequence_exits(Arch::X86_64, &add, 0x2000), None);
+        // An ordinary load and an LSE compare-and-swap are neither.
+        assert_eq!(
+            atomic_sequence_exits(Arch::Aarch64, &words(&[0xf940_0008]), 0),
+            None
+        );
+        assert_eq!(
+            atomic_sequence_exits(Arch::Aarch64, &words(&[0xc8a1_7c02]), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn system_calls_are_recognised() {
+        assert!(is_syscall(Arch::Aarch64, &words(&[0xd400_0001])));
+        assert!(!is_syscall(Arch::Aarch64, &words(&[0xd420_0000])));
+        assert!(is_syscall(Arch::X86_64, &[0x0f, 0x05]));
+        assert!(!is_syscall(Arch::X86_64, &[0x90]));
     }
 
     #[test]
