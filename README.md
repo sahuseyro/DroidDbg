@@ -132,7 +132,7 @@ is developed and tested.
 - [x] Memory read, write and search
 - [x] Attach, registers, single-step, all-stop control
 - [x] Android app: process picker, memory map, hex editor, search, registers
-- [ ] Verification on real devices (Magisk, KernelSU, APatch)
+- [ ] Verification on real devices with different root managers
 - [ ] Software breakpoints and hardware watchpoints
 - [ ] Disassembly and ELF symbol resolution
 - [ ] Register editing, search refinement (changed / unchanged / increased)
@@ -143,8 +143,10 @@ is developed and tested.
 
 ## Requirements
 
-A rooted device (Magisk, KernelSU or APatch) on a 64-bit kernel. 32-bit
-targets are not supported.
+A rooted device on a 64-bit kernel. Any root manager works, as long as it
+provides an `su` that gives uid 0 (Magisk, KernelSU, APatch or your own):
+DroidDbg tries the `su` on PATH first, then the usual install locations.
+32-bit targets are not supported.
 
 ## Responsible use
 
@@ -157,5 +159,5 @@ software you own or are authorised to analyse.
 and anything you distribute that is built on it must be released under the
 same terms with its source code.
 
-The app bundles the JetBrains Mono typeface, licensed under the
-[SIL Open Font License 1.1](third_party/JetBrainsMono/OFL.txt).
+The app bundles the Geist and Geist Mono typefaces by Vercel, licensed under
+the [SIL Open Font License 1.1](third_party/Geist/OFL.txt).

@@ -1,6 +1,7 @@
 package io.github.sahuseyro.droiddbg.daemon
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.ConnectionClosedException
@@ -25,7 +26,14 @@ sealed interface DaemonState {
     /** Waiting for `su` and the daemon's handshake. */
     data object Starting : DaemonState
 
-    data class Ready(val client: DaemonClient, val hello: Reply.Hello) : DaemonState
+    data class Ready(
+        val client: DaemonClient,
+        val hello: Reply.Hello,
+        /** The `su` that started the daemon: `su` from PATH or a full path. */
+        val su: String = "su",
+        /** From starting `su` to the handshake, grant dialog included. */
+        val elapsedMs: Long = 0,
+    ) : DaemonState
 
     data class Failed(val reason: FailReason, val detail: String) : DaemonState
 }
@@ -68,13 +76,12 @@ class DaemonConnection(private val context: Context, private val scope: Coroutin
         if (!binary.exists()) {
             return DaemonState.Failed(FailReason.Other, "The daemon is missing from this build ($binary).")
         }
-        val started = try {
-            withContext(Dispatchers.IO) {
-                ProcessBuilder("su", "-c", "exec '${binary.absolutePath}' --stdio").start()
-            }
-        } catch (e: IOException) {
-            return DaemonState.Failed(FailReason.NoRoot, e.message ?: "su could not be started")
-        }
+        val startedAt = SystemClock.elapsedRealtime()
+        val (started, su) = withContext(Dispatchers.IO) { startSu(binary) }
+            ?: return DaemonState.Failed(
+                FailReason.NoRoot,
+                "No su found on PATH or in ${SU_PATHS.joinToString()}.",
+            )
         process = started
         // The daemon logs to stderr; stdout carries only protocol frames.
         thread(name = "droiddbgd-log", isDaemon = true) {
@@ -108,12 +115,43 @@ class DaemonConnection(private val context: Context, private val scope: Coroutin
                 _state.value = DaemonState.Failed(FailReason.Lost, "The daemon stopped.")
             }
         }
-        return DaemonState.Ready(client, hello)
+        return DaemonState.Ready(client, hello, su, SystemClock.elapsedRealtime() - startedAt)
+    }
+
+    /**
+     * Runs the daemon through the first `su` that starts. Root managers put
+     * `su` in different places (Magisk, KernelSU, APatch and custom ones), so
+     * after the one on PATH, the usual locations are tried too. Which manager
+     * grants root does not matter: any `su` that gives uid 0 works.
+     */
+    private fun startSu(binary: File): Pair<Process, String>? {
+        val command = "exec '${binary.absolutePath}' --stdio"
+        val candidates = listOf("su") + SU_PATHS.filter { File(it).exists() }
+        for (su in candidates) {
+            try {
+                val process = ProcessBuilder(su, "-c", command).start()
+                Log.i(TAG, "started through $su")
+                return process to su
+            } catch (e: IOException) {
+                Log.i(TAG, "$su: ${e.message}")
+            }
+        }
+        return null
     }
 
     private companion object {
         const val TAG = "droiddbgd"
         const val DAEMON_FILE = "libdroiddbgd.so"
         const val HANDSHAKE_TIMEOUT_MS = 60_000L
+        val SU_PATHS = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/debug_ramdisk/su",
+            "/su/bin/su",
+            "/vendor/bin/su",
+            "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su",
+        )
     }
 }

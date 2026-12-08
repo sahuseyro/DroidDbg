@@ -125,11 +125,14 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
                 arch,
                 pid,
                 uid,
+                kernel,
+                selinux,
             } = client.call(Command::Hello {}, &[])?.msg
             {
                 println!(
                     "daemon {daemon_version}, protocol {protocol}, {arch}, pid {pid}, uid {uid}"
                 );
+                println!("kernel {kernel}, selinux {selinux}");
             }
         }
         Action::Ps { filter } => {

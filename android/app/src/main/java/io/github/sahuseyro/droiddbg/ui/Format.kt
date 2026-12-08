@@ -2,6 +2,7 @@ package io.github.sahuseyro.droiddbg.ui
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 fun ULong.hex(): String = "0x" + toString(16)
 
@@ -22,7 +23,7 @@ fun formatSize(bytes: ULong): String = when {
 }
 
 private fun trimmed(value: Double): String =
-    if (value >= 100 || value % 1.0 == 0.0) value.toLong().toString() else "%.1f".format(value)
+    if (value >= 100 || value % 1.0 == 0.0) value.toLong().toString() else "%.1f".format(Locale.ROOT, value)
 
 /** Parses an address typed by the user: hex, with or without `0x`. */
 fun parseAddress(text: String): ULong? =
@@ -41,13 +42,30 @@ fun signalName(signal: Int): String = when (signal) {
 }
 
 /** How the text in the search box is turned into bytes. */
-enum class PatternKind(val label: String, val hint: String) {
-    Hex("HEX", "de ad be ef"),
-    Text("TEXT", "exact text"),
-    Int32("I32", "e.g. 1337"),
-    Int64("I64", "e.g. 1337"),
-    Float("F32", "e.g. 99.5"),
-    Double("F64", "e.g. 99.5"),
+enum class PatternKind(val label: String, val field: String, val hint: String) {
+    Hex("Hex", "Bytes", "de ad be ef"),
+    Text("Text", "UTF-8", "exact text"),
+    Int32("Int32", "Value", "1337"),
+    Int64("Int64", "Value", "1337"),
+    Float("Float", "Value", "99.5"),
+    Double("Double", "Value", "99.5"),
+}
+
+/** Resident memory for the process list: `96 MB`, `1.2 GB`. */
+fun formatKb(kb: Long): String = when {
+    kb <= 0 -> "—"
+    kb < 1024 -> "$kb KB"
+    kb < 10 * 1024 -> "%.1f MB".format(Locale.ROOT, kb / 1024.0)
+    kb < 1024 * 1024 -> "${kb / 1024} MB"
+    else -> "%.1f GB".format(Locale.ROOT, kb / (1024.0 * 1024.0))
+}
+
+fun formatBytes(bytes: Long): String = formatKb(bytes / 1024)
+
+/** The bytes of a pattern as spaced hex, cut short for a one-line preview. */
+fun previewHex(bytes: ByteArray, max: Int = 8): String {
+    val shown = bytes.take(max).joinToString(" ") { "%02x".format(it.toInt() and 0xFF) }
+    return if (bytes.size > max) "$shown …" else shown
 }
 
 /** Encodes a search pattern; numbers are little-endian. Null if invalid. */

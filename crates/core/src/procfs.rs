@@ -29,7 +29,41 @@ pub fn process_info(pid: i32) -> Result<ProcessInfo> {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let first = cmdline.split(|&b| b == 0).next().unwrap_or_default();
     info.cmdline = String::from_utf8_lossy(first).into_owned();
+    info.rss_kb = fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .and_then(|statm| parse_statm_rss_kb(&statm, page_size()))
+        .unwrap_or(0);
     Ok(info)
+}
+
+/// `/proc/pid/statm` is `size resident shared ...`, counted in pages.
+fn parse_statm_rss_kb(statm: &str, page_size: u64) -> Option<u64> {
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * page_size / 1024)
+}
+
+fn page_size() -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        n if n > 0 => n as u64,
+        _ => 4096,
+    }
+}
+
+/// Kernel release, e.g. `6.1.75-android14-11`.
+pub fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// SELinux mode: `enforcing`, `permissive` or `disabled`.
+pub fn selinux_mode() -> String {
+    match fs::read_to_string("/sys/fs/selinux/enforce").map(|s| s.trim().to_string()) {
+        Ok(v) if v == "1" => "enforcing".into(),
+        Ok(v) if v == "0" => "permissive".into(),
+        _ => "disabled".into(),
+    }
 }
 
 fn parse_status(pid: i32, status: &str) -> ProcessInfo {
@@ -39,6 +73,7 @@ fn parse_status(pid: i32, status: &str) -> ProcessInfo {
         uid: 0,
         name: String::new(),
         cmdline: String::new(),
+        rss_kb: 0,
     };
     for line in status.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -140,6 +175,24 @@ mod tests {
     fn rejects_garbage() {
         assert!(parse_maps_line("not a maps line").is_none());
         assert!(parse_maps_line("").is_none());
+    }
+
+    #[test]
+    fn parses_statm() {
+        assert_eq!(
+            parse_statm_rss_kb("5120 300 120 10 0 400 0\n", 4096),
+            Some(1200)
+        );
+        assert_eq!(parse_statm_rss_kb("5120 300", 16384), Some(4800));
+        assert_eq!(parse_statm_rss_kb("garbage", 4096), None);
+    }
+
+    #[test]
+    fn reports_own_rss_and_system_info() {
+        let me = process_info(std::process::id() as i32).unwrap();
+        assert!(me.rss_kb > 0);
+        assert!(!kernel_release().is_empty());
+        assert!(["enforcing", "permissive", "disabled"].contains(&selinux_mode().as_str()));
     }
 
     #[test]

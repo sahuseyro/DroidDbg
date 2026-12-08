@@ -1,9 +1,17 @@
 package io.github.sahuseyro.droiddbg.ui
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.LruCache
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -22,11 +31,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.sahuseyro.droiddbg.DroidDbgApplication
 import io.github.sahuseyro.droiddbg.daemon.DaemonState
+import io.github.sahuseyro.droiddbg.daemon.FailReason
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
+import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessListScreen
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessListViewModel
@@ -46,46 +59,93 @@ fun DroidDbgApp() {
         if (app.daemon.state.value !is DaemonState.Ready) app.daemon.connect()
     }
 
+    // Coming back from the root manager after refusing is the moment to try
+    // again: the user has most likely just allowed DroidDbg there.
+    LifecycleResumeEffect(Unit) {
+        val state = app.daemon.state.value
+        if (state is DaemonState.Failed && state.reason in RetryOnReturn) app.daemon.connect()
+        onPauseOrDispose {}
+    }
+
+    // The route screen stays until the user has seen root granted once.
+    var entered by rememberSaveable { mutableStateOf(false) }
+
     DroidDbgTheme {
         Box(Modifier.fillMaxSize().background(Dbg.Ink).safeDrawingPadding()) {
-            when (val state = daemonState) {
-                is DaemonState.Ready -> Connected(state, app.appScope)
-                else -> ConnectScreen(state, onRetry = app.daemon::connect)
+            val state = daemonState
+            AnimatedContent(
+                targetState = state is DaemonState.Ready && entered,
+                transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) },
+                label = "root",
+            ) { inside ->
+                if (inside && state is DaemonState.Ready) {
+                    Connected(state, app.appScope)
+                } else {
+                    ConnectScreen(state, onRetry = app.daemon::connect, onContinue = { entered = true })
+                }
             }
         }
     }
 }
+
+private val RetryOnReturn = setOf(FailReason.RootDenied, FailReason.NoRoot)
 
 @Composable
 private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
     var open by remember(state.client) { mutableStateOf<ProcessEntry?>(null) }
     val processes: ProcessListViewModel = viewModel()
     LaunchedEffect(state.client) { processes.refresh(state.client) }
+    val context = LocalContext.current
+    val device = remember(state.hello, processes.state.all) { deviceInfo(context, state.hello) }
 
     val target = open
-    if (target == null) {
-        ProcessListScreen(
-            state = processes.state,
-            daemonInfo = "${state.hello.arch} · v${state.hello.daemonVersion}",
-            onQuery = processes::setQuery,
-            onFilter = processes::setFilter,
-            onRefresh = { processes.refresh(state.client) },
-            onOpen = { open = it },
-            icon = { rememberAppIcon(it) },
-        )
-    } else {
-        // Keyed by pid so each target gets its own state and its own detach.
-        val session: SessionViewModel = viewModel(
-            key = "session-${target.pid}",
-            factory = SessionFactory(state.client, appScope, target),
-        )
-        val close = {
-            session.leave()
-            open = null
+    AnimatedContent(
+        targetState = target,
+        transitionSpec = {
+            val opening = targetState != null
+            (fadeIn(tween(250)) + slideInHorizontally(tween(320, easing = Settle)) { if (opening) it / 8 else -it / 8 })
+                .togetherWith(fadeOut(tween(150)))
+        },
+        label = "screen",
+    ) { shown ->
+        if (shown == null) {
+            ProcessListScreen(
+                state = processes.state,
+                device = device,
+                onQuery = processes::setQuery,
+                onFilter = processes::setFilter,
+                onToggleSort = processes::toggleSort,
+                onRefresh = { processes.refresh(state.client) },
+                onOpen = { open = it },
+                icon = { rememberAppIcon(it) },
+            )
+        } else {
+            // Keyed by pid so each target gets its own state and its own detach.
+            val session: SessionViewModel = viewModel(
+                key = "session-${shown.pid}",
+                factory = SessionFactory(state.client, appScope, shown),
+            )
+            val close = {
+                session.leave()
+                open = null
+            }
+            BackHandler(onBack = close)
+            SessionScreen(session, onBack = close, icon = shown.packageName?.let { rememberAppIcon(it) })
         }
-        BackHandler(onBack = close)
-        SessionScreen(session, onBack = close)
     }
+}
+
+private fun deviceInfo(context: Context, hello: Reply.Hello): DeviceInfo {
+    val memory = ActivityManager.MemoryInfo()
+    context.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory)
+    return DeviceInfo(
+        model = Build.MODEL.ifEmpty { "Android device" },
+        arch = hello.arch,
+        kernel = hello.kernel,
+        selinux = hello.selinux,
+        ramTotal = memory.totalMem,
+        ramUsed = (memory.totalMem - memory.availMem).coerceAtLeast(0),
+    )
 }
 
 private class SessionFactory(

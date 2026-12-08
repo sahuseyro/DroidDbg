@@ -70,6 +70,10 @@ sealed interface Reply {
         val arch: String,
         val pid: Int,
         val uid: Long,
+        /** Kernel release, e.g. `6.1.75-android14-11`. Empty from older daemons. */
+        val kernel: String = "",
+        /** `enforcing`, `permissive`, `disabled` or `unknown`. */
+        val selinux: String = "",
     ) : Reply
 
     @Serializable @SerialName("processes")
@@ -124,6 +128,8 @@ data class ProcessInfo(
     val uid: Long,
     val name: String,
     val cmdline: String,
+    /** Resident memory in KiB; 0 for kernel threads. */
+    @SerialName("rss_kb") val rssKb: Long = 0,
 )
 
 @Serializable

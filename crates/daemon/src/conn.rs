@@ -116,6 +116,8 @@ impl Conn {
                 pid: std::process::id() as i32,
                 // SAFETY: geteuid has no preconditions.
                 uid: unsafe { libc::geteuid() },
+                kernel: procfs::kernel_release(),
+                selinux: procfs::selinux_mode(),
             }),
             Command::ListProcesses {} => plain(Reply::Processes {
                 processes: procfs::list_processes()?,

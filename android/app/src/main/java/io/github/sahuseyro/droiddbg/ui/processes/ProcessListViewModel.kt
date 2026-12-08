@@ -23,6 +23,7 @@ data class ProcessEntry(
     val uid: Long,
     val name: String,
     val cmdline: String,
+    val rssKb: Long = 0,
     /** Set for processes that belong to an installed app. */
     val packageName: String? = null,
     val label: String? = null,
@@ -32,28 +33,47 @@ data class ProcessEntry(
     val subtitle: String get() = cmdline.ifEmpty { "[$name]" }
 }
 
-enum class ProcessFilter { Apps, All }
+enum class ProcessFilter { Apps, System, All }
+
+enum class ProcessSort(val label: String) { Memory("By memory"), Name("By name") }
 
 data class ProcessListState(
     val all: List<ProcessEntry> = emptyList(),
     val query: String = "",
     val filter: ProcessFilter = ProcessFilter.Apps,
+    val sort: ProcessSort = ProcessSort.Memory,
     val loading: Boolean = false,
     val error: String? = null,
 ) {
-    val appCount: Int get() = all.count { it.isApp }
+    fun count(filter: ProcessFilter): Int = when (filter) {
+        ProcessFilter.Apps -> all.count { it.isApp }
+        ProcessFilter.System -> all.count { !it.isApp }
+        ProcessFilter.All -> all.size
+    }
 
     val visible: List<ProcessEntry>
         get() {
             val needle = query.trim()
-            return all.filter { entry ->
-                (filter == ProcessFilter.All || entry.isApp) &&
-                    (needle.isEmpty() ||
-                        entry.title.contains(needle, ignoreCase = true) ||
-                        entry.cmdline.contains(needle, ignoreCase = true) ||
-                        entry.pid.toString() == needle)
+            val shown = all.filter { entry ->
+                val kept = when (filter) {
+                    ProcessFilter.Apps -> entry.isApp
+                    ProcessFilter.System -> !entry.isApp
+                    ProcessFilter.All -> true
+                }
+                kept && (needle.isEmpty() ||
+                    entry.title.contains(needle, ignoreCase = true) ||
+                    entry.cmdline.contains(needle, ignoreCase = true) ||
+                    entry.pid.toString() == needle)
+            }
+            return when (sort) {
+                ProcessSort.Memory -> shown.sortedWith(compareByDescending<ProcessEntry> { it.rssKb }.thenBy { it.pid })
+                ProcessSort.Name -> shown.sortedWith(compareBy({ it.title.lowercase() }, { it.pid }))
             }
         }
+
+    /** The pids of the three hungriest apps; their bars are lit. */
+    val topApps: Set<Int>
+        get() = all.filter { it.isApp && it.rssKb > 0 }.sortedByDescending { it.rssKb }.take(3).mapTo(HashSet()) { it.pid }
 }
 
 class ProcessListViewModel(application: Application) : AndroidViewModel(application) {
@@ -70,13 +90,17 @@ class ProcessListViewModel(application: Application) : AndroidViewModel(applicat
         state = state.copy(filter = filter)
     }
 
+    fun toggleSort() {
+        state = state.copy(sort = if (state.sort == ProcessSort.Memory) ProcessSort.Name else ProcessSort.Memory)
+    }
+
     fun refresh(client: DaemonClient) {
         if (state.loading) return
         state = state.copy(loading = true, error = null)
         viewModelScope.launch {
             state = try {
                 val processes = client.request<Reply.Processes>(Command.ListProcesses).processes
-                val entries = withContext(Dispatchers.Default) { processes.map(::toEntry).sortedWith(ORDER) }
+                val entries = withContext(Dispatchers.Default) { processes.map(::toEntry) }
                 state.copy(all = entries, loading = false)
             } catch (e: DaemonException) {
                 state.copy(loading = false, error = e.message)
@@ -87,7 +111,7 @@ class ProcessListViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun toEntry(info: ProcessInfo): ProcessEntry {
-        val entry = ProcessEntry(info.pid, info.uid, info.name, info.cmdline)
+        val entry = ProcessEntry(info.pid, info.uid, info.name, info.cmdline, info.rssKb)
         // App processes run under per-app uids and are named after their
         // package, optionally followed by ":service".
         if (info.uid < FIRST_APP_UID) return entry
@@ -111,8 +135,5 @@ class ProcessListViewModel(application: Application) : AndroidViewModel(applicat
 
     private companion object {
         const val FIRST_APP_UID = 10_000L
-
-        /** Apps first, alphabetically; then everything else by pid. */
-        val ORDER = compareBy<ProcessEntry>({ !it.isApp }, { if (it.isApp) it.title.lowercase() else "" }, { it.pid })
     }
 }

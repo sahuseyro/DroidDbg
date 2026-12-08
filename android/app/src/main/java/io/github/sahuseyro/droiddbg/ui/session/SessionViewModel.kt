@@ -1,5 +1,6 @@
 package io.github.sahuseyro.droiddbg.ui.session
 
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -18,7 +19,11 @@ import io.github.sahuseyro.droiddbg.proto.Registers
 import io.github.sahuseyro.droiddbg.proto.Reply
 import io.github.sahuseyro.droiddbg.proto.StopInfo
 import io.github.sahuseyro.droiddbg.proto.ThreadInfo
+import io.github.sahuseyro.droiddbg.ui.AddressBook
+import io.github.sahuseyro.droiddbg.ui.Location
+import io.github.sahuseyro.droiddbg.ui.Module
 import io.github.sahuseyro.droiddbg.ui.PatternKind
+import io.github.sahuseyro.droiddbg.ui.groupModules
 import io.github.sahuseyro.droiddbg.ui.encodePattern
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.parseAddress
@@ -26,7 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.IOException
 
-enum class SessionTab { Maps, Memory, Search, Threads }
+enum class SessionTab(val label: String) { Maps("Map"), Memory("Memory"), Registers("Registers"), Search("Search") }
 
 enum class TargetState { Detached, Running, Stopped, Exited }
 
@@ -73,9 +78,16 @@ class SessionViewModel(
     // Maps
     var regions by mutableStateOf<List<MapRegion>>(emptyList())
         private set
+    /** Locates addresses in [regions]; rebuilt whenever they reload. */
+    var book by mutableStateOf(AddressBook.Empty)
+        private set
+    var modules by mutableStateOf<List<Module>>(emptyList())
+        private set
     var mapsLoading by mutableStateOf(false)
         private set
     var mapsFilter by mutableStateOf("")
+    /** Path of the module whose regions are listed; one at a time. */
+    var expandedModule by mutableStateOf<String?>(null)
 
     // Memory
     var range by mutableStateOf<MemoryRange?>(null)
@@ -84,6 +96,11 @@ class SessionViewModel(
         private set
     /** High nibble typed for the byte under the cursor, waiting for the low one. */
     var pendingNibble by mutableStateOf<Int?>(null)
+        private set
+    /** The hex keypad is open instead of the data inspector. */
+    var editing by mutableStateOf(false)
+    /** The last byte written, with a serial so the same address flashes again. */
+    var lastWrite by mutableStateOf<Pair<ULong, Int>?>(null)
         private set
     var jump by mutableStateOf<Jump?>(null)
         private set
@@ -109,6 +126,11 @@ class SessionViewModel(
         private set
     var searchError by mutableStateOf<String?>(null)
         private set
+    /** The bytes the last search looked for: what every hit holds. */
+    var searchPattern by mutableStateOf<ByteArray?>(null)
+        private set
+    var searchMillis by mutableStateOf(0L)
+        private set
 
     // Threads
     var threads by mutableStateOf<List<ThreadInfo>>(emptyList())
@@ -119,6 +141,12 @@ class SessionViewModel(
         private set
     /** Registers whose value changed since the previous stop. */
     var changedRegisters by mutableStateOf<Set<String>>(emptySet())
+        private set
+    /** Bumped on every register read, so changed values flash each time. */
+    var registerSerial by mutableIntStateOf(0)
+        private set
+    /** Single steps taken since the target last stopped another way. */
+    var stepsSinceStop by mutableIntStateOf(0)
         private set
 
     private val attached get() = target == TargetState.Running || target == TargetState.Stopped
@@ -136,6 +164,7 @@ class SessionViewModel(
                 target = TargetState.Stopped
                 lastStop = event.stop
                 selectedTid = event.stop.tid
+                stepsSinceStop = 0
                 guarded {
                     refreshThreads()
                     loadRegisters()
@@ -184,6 +213,7 @@ class SessionViewModel(
         selectedTid = threads.firstOrNull { it.tid == pid }?.tid ?: threads.firstOrNull()?.tid
         changedRegisters = emptySet()
         registers = null
+        stepsSinceStop = 0
         loadRegisters()
     }
 
@@ -199,6 +229,7 @@ class SessionViewModel(
         client.request<Reply.Done>(Command.Interrupt(pid))
         target = TargetState.Stopped
         lastStop = null
+        stepsSinceStop = 0
         refreshThreads()
         loadRegisters()
     }
@@ -213,6 +244,7 @@ class SessionViewModel(
     fun step() = command {
         val tid = selectedTid ?: pid
         lastStop = client.request<Reply.Stopped>(Command.Step(pid, tid)).stop
+        stepsSinceStop++
         loadRegisters()
         memoryEpoch++
         pages.clear()
@@ -242,6 +274,7 @@ class SessionViewModel(
             fresh.values.filter { before[it.name] != it.value }.mapTo(HashSet()) { it.name }
         }
         registers = fresh
+        registerSerial++
     }
 
     // ---- Maps ----
@@ -250,32 +283,32 @@ class SessionViewModel(
         if (mapsLoading) return
         mapsLoading = true
         viewModelScope.launch {
-            guarded { regions = client.request<Reply.Maps>(Command.Maps(pid)).regions }
+            guarded { useRegions(client.request<Reply.Maps>(Command.Maps(pid)).regions) }
             mapsLoading = false
         }
     }
 
-    val visibleRegions: List<MapRegion>
+    private fun useRegions(fresh: List<MapRegion>) {
+        // Sorted by address, as the kernel prints it; AddressBook relies on that.
+        regions = fresh
+        book = AddressBook(fresh)
+        modules = groupModules(fresh)
+    }
+
+    val visibleModules: List<Module>
         get() {
             val needle = mapsFilter.trim()
-            if (needle.isEmpty()) return regions
-            return regions.filter {
-                it.path.contains(needle, ignoreCase = true) || it.perms.contains(needle) ||
-                    it.start.toString(16).startsWith(needle.removePrefix("0x"), ignoreCase = true)
-            }
+            return if (needle.isEmpty()) modules else modules.filter { it.matches(needle) }
         }
 
-    fun regionAt(addr: ULong): MapRegion? {
-        // `regions` is sorted by address, as the kernel prints it.
-        val index = regions.binarySearch { region ->
-            when {
-                addr < region.start -> 1
-                addr >= region.end -> -1
-                else -> 0
-            }
-        }
-        return regions.getOrNull(index)
+    fun toggleModule(path: String) {
+        expandedModule = if (expandedModule == path) null else path
     }
+
+    fun regionAt(addr: ULong): MapRegion? = book.regionAt(addr)
+
+    /** Where [addr] points, as `module+offset`, or null if it is not mapped. */
+    fun locate(addr: ULong): Location? = book.locate(addr)
 
     // ---- Memory ----
 
@@ -309,6 +342,7 @@ class SessionViewModel(
     fun select(addr: ULong?) {
         cursor = addr
         pendingNibble = null
+        if (addr == null) editing = false
     }
 
     fun moveCursor(delta: Int) {
@@ -338,10 +372,28 @@ class SessionViewModel(
                 if (written == 1) {
                     patchCache(addr, value)
                     edited[addr] = Unit
+                    lastWrite = addr to (lastWrite?.second ?: 0) + 1
                     moveCursor(1)
                 }
             }
         }
+    }
+
+    /** The cached byte at [addr], or null when its page is not loaded or unreadable. */
+    fun byteAt(addr: ULong): Int? {
+        val base = addr and PAGE_MASK.inv()
+        val page = pages[base] ?: return null
+        val offset = (addr - base).toInt()
+        return if (offset < page.valid) page.bytes[offset].toInt() and 0xFF else null
+    }
+
+    /** [count] cached bytes from [addr]; shorter where the cache runs out. */
+    fun bytesAt(addr: ULong, count: Int): ByteArray {
+        val out = ByteArray(count)
+        for (i in 0 until count) {
+            out[i] = (byteAt(addr + i.toULong()) ?: return out.copyOf(i)).toByte()
+        }
+        return out
     }
 
     private fun patchCache(addr: ULong, value: Byte) {
@@ -393,11 +445,14 @@ class SessionViewModel(
         searchError = null
         viewModelScope.launch {
             try {
-                if (regions.isEmpty()) regions = client.request<Reply.Maps>(Command.Maps(pid)).regions
+                if (regions.isEmpty()) useRegions(client.request<Reply.Maps>(Command.Maps(pid)).regions)
+                val started = SystemClock.elapsedRealtime()
                 val found = client.request<Reply.Matches>(
                     Command.Scan(pid, writableOnly = searchWritableOnly, maxMatches = MAX_MATCHES),
                     pattern,
                 )
+                searchMillis = SystemClock.elapsedRealtime() - started
+                searchPattern = pattern
                 searchHits = found.addrs.map { SearchHit(it, regionAt(it)) }
                 searchTruncated = found.truncated
             } catch (e: DaemonException) {
@@ -408,6 +463,13 @@ class SessionViewModel(
             searching = false
         }
     }
+
+    /** The regions a search covers with the current settings, and their size. */
+    val searchScope: Pair<Int, ULong>
+        get() {
+            val covered = regions.filter { it.readable && (!searchWritableOnly || it.writable) }
+            return covered.size to covered.fold(0uL) { sum, r -> sum + r.size }
+        }
 
     /**
      * Releases the target when the user leaves the session, so a process is

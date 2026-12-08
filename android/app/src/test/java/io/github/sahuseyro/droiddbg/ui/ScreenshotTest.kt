@@ -13,6 +13,7 @@ import io.github.sahuseyro.droiddbg.daemon.FailReason
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessFilter
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessListScreen
@@ -107,16 +108,28 @@ class ScreenshotTest {
         return vm
     }
 
+    /** The host's memory, from /proc/meminfo, standing in for the phone's. */
+    private fun hostMemory(): Pair<Long, Long> {
+        val info = File("/proc/meminfo").readLines().associate { line ->
+            line.substringBefore(':') to (line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L)
+        }
+        val total = info.getValue("MemTotal") * 1024
+        return total to total - info.getValue("MemAvailable") * 1024
+    }
+
     @Test
     fun processList() {
+        val hello = runBlocking { client.request<Reply.Hello>(Command.Hello) }
         val processes = runBlocking { client.request<Reply.Processes>(Command.ListProcesses).processes }
-        val entries = processes.map { ProcessEntry(it.pid, it.uid, it.name, it.cmdline) }
+        val entries = processes.map { ProcessEntry(it.pid, it.uid, it.name, it.cmdline, it.rssKb) }
+        val (total, used) = hostMemory()
         shoot("process-list") {
             ProcessListScreen(
                 state = ProcessListState(all = entries, filter = ProcessFilter.All),
-                daemonInfo = "x86_64 · v0.1.0",
+                device = DeviceInfo("Test host", hello.arch, hello.kernel, hello.selinux, total, used),
                 onQuery = {},
                 onFilter = {},
+                onToggleSort = {},
                 onRefresh = {},
                 onOpen = {},
                 icon = { null },
@@ -124,24 +137,42 @@ class ScreenshotTest {
         }
     }
 
+    private fun SessionViewModel.openShell(offset: UInt = 0x12u) {
+        val code = regions.first { (it.path.endsWith("/dash") || it.path.endsWith("/sh")) && it.executable }
+        goTo(code.start + offset)
+    }
+
     @Test
     fun maps() {
         val vm = session()
+        vm.expandedModule = vm.regions.first { it.path.endsWith("/dash") || it.path.endsWith("/sh") }.path
         shoot("session-maps") { SessionScreen(vm, onBack = {}) }
     }
 
     @Test
-    fun memoryWithEditor() {
+    fun memoryWithInspector() {
         val vm = session()
-        val code = vm.regions.first { it.path.endsWith("/dash") || it.path.endsWith("/sh") }
-        vm.goTo(code.start + 0x12u)
-        vm.typeNibble(0x4)
+        vm.openShell()
         compose.setContent {
             DroidDbgTheme { Box(Modifier.fillMaxSize().background(Dbg.Ink)) { SessionScreen(vm, onBack = {}) } }
         }
         waitUntil(5_000) { vm.pages.isNotEmpty() }
         compose.waitForIdle()
         compose.onRoot().captureRoboImage("build/screenshots/session-memory.png")
+    }
+
+    @Test
+    fun memoryWithKeypad() {
+        val vm = session()
+        vm.openShell()
+        vm.editing = true
+        vm.typeNibble(0x4)
+        compose.setContent {
+            DroidDbgTheme { Box(Modifier.fillMaxSize().background(Dbg.Ink)) { SessionScreen(vm, onBack = {}) } }
+        }
+        waitUntil(5_000) { vm.pages.isNotEmpty() }
+        compose.waitForIdle()
+        compose.onRoot().captureRoboImage("build/screenshots/session-memory-edit.png")
     }
 
     @Test
@@ -159,13 +190,18 @@ class ScreenshotTest {
     @Test
     fun threadsAndRegisters() {
         val vm = session()
-        vm.tab = SessionTab.Threads
+        vm.tab = SessionTab.Registers
         vm.attach()
         waitUntil(5_000) { vm.registers != null }
         vm.step()
         waitUntil(5_000) { vm.lastStop != null && !vm.busy }
         shoot("session-threads") { SessionScreen(vm, onBack = {}) }
         check(vm.target == TargetState.Stopped)
+    }
+
+    @Test
+    fun connectStarting() {
+        shoot("connect-starting") { ConnectScreen(DaemonState.Starting, onRetry = {}) }
     }
 
     @Test

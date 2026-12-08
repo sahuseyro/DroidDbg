@@ -1,13 +1,20 @@
 package io.github.sahuseyro.droiddbg.ui.processes
 
-import androidx.compose.foundation.Image
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,39 +22,72 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.ui.AppTile
+import io.github.sahuseyro.droiddbg.ui.Card
+import io.github.sahuseyro.droiddbg.ui.Chip
 import io.github.sahuseyro.droiddbg.ui.EmptyState
-import io.github.sahuseyro.droiddbg.ui.Hairline
-import io.github.sahuseyro.droiddbg.ui.InputField
-import io.github.sahuseyro.droiddbg.ui.Segmented
+import io.github.sahuseyro.droiddbg.ui.IconButton
+import io.github.sahuseyro.droiddbg.ui.TextInput
+import io.github.sahuseyro.droiddbg.ui.formatBytes
+import io.github.sahuseyro.droiddbg.ui.formatKb
+import io.github.sahuseyro.droiddbg.ui.rememberEntrance
+import io.github.sahuseyro.droiddbg.ui.rememberGrowth
+import io.github.sahuseyro.droiddbg.ui.rise
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
+import io.github.sahuseyro.droiddbg.ui.tileTint
+
+/** What the device card shows. Byte counts are 0 when unknown. */
+data class DeviceInfo(
+    val model: String,
+    val arch: String,
+    val kernel: String,
+    val selinux: String,
+    val ramTotal: Long,
+    val ramUsed: Long,
+)
+
+private val TopShades = listOf(Dbg.Copper, Dbg.CopperDeep, Dbg.CopperDark)
 
 /**
  * Pick the process to work on.
  *
- * @param daemonInfo short description of the daemon, e.g. `aarch64 · root`
  * @param icon resolves an app icon for a package, or null while loading
  */
 @Composable
 fun ProcessListScreen(
     state: ProcessListState,
-    daemonInfo: String,
+    device: DeviceInfo,
     onQuery: (String) -> Unit,
     onFilter: (ProcessFilter) -> Unit,
+    onToggleSort: () -> Unit,
     onRefresh: () -> Unit,
     onOpen: (ProcessEntry) -> Unit,
     icon: @Composable (packageName: String) -> ImageBitmap?,
@@ -55,67 +95,76 @@ fun ProcessListScreen(
 ) {
     Column(modifier.fillMaxSize().background(Dbg.Ink)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 22.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Wordmark()
-            Spacer(Modifier.weight(1f))
-            Text(daemonInfo, style = Dbg.Label)
-            Icon(
-                Icons.Filled.Refresh,
-                contentDescription = "Refresh process list",
-                tint = if (state.loading) Dbg.TextFaint else Dbg.Text,
-                modifier = Modifier
-                    .padding(start = 6.dp)
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable(enabled = !state.loading, onClick = onRefresh)
-                    .padding(11.dp),
-            )
+            LogoMark()
+            Spacer(Modifier.width(12.dp))
+            Text("Processes", style = Dbg.Title, modifier = Modifier.weight(1f).semantics { heading() })
+            RefreshButton(state.loading, onRefresh)
         }
+
+        DeviceCard(device, state, Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp))
+
+        TextInput(
+            value = state.query,
+            onValueChange = onQuery,
+            placeholder = "Name, package or PID",
+            searchIcon = true,
+            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp),
+        )
 
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            InputField(
-                value = state.query,
-                onValueChange = onQuery,
-                placeholder = "name, package or pid",
-                prefix = "/",
-                modifier = Modifier.weight(1f),
-            )
-            Segmented(
-                options = ProcessFilter.entries,
-                selected = state.filter,
-                label = {
-                    when (it) {
-                        ProcessFilter.Apps -> "APPS ${state.appCount}"
-                        ProcessFilter.All -> "ALL ${state.all.size}"
-                    }
-                },
-                onSelect = onFilter,
-            )
+            ProcessFilter.entries.forEach { filter ->
+                Chip(
+                    label = filter.name,
+                    detail = state.count(filter).toString(),
+                    selected = filter == state.filter,
+                    onClick = { onFilter(filter) },
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Row(
+                Modifier
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onToggleSort)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(state.sort.label, style = Dbg.Small, fontWeight = FontWeight.Medium)
+                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Dbg.TextDim, modifier = Modifier.size(16.dp))
+            }
         }
-
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-            Text("PROCESS", style = Dbg.Label, modifier = Modifier.weight(1f))
-            Text("PID", style = Dbg.Label)
-        }
-        Hairline()
 
         val visible = state.visible
         when {
-            state.error != null -> EmptyState("COULD NOT LIST PROCESSES", state.error)
-            visible.isEmpty() && state.loading -> EmptyState("READING /proc", "Asking the daemon for the process list.")
+            state.error != null -> EmptyState("Could not list processes", state.error)
+            visible.isEmpty() && state.loading -> EmptyState("Reading /proc", "Asking the daemon for the process list.")
             visible.isEmpty() && state.query.isNotBlank() ->
-                EmptyState("NO MATCH", "Nothing matches \"${state.query.trim()}\". Try ALL to include system processes.")
-            visible.isEmpty() -> EmptyState("NO APP PROCESSES", "Switch to ALL to see system processes.")
-            else -> LazyColumn(Modifier.fillMaxSize()) {
-                items(visible, key = { it.pid }) { entry ->
-                    ProcessRow(entry, icon, onClick = { onOpen(entry) })
+                EmptyState("No match", "Nothing matches \"${state.query.trim()}\". Try All to include system processes.")
+            visible.isEmpty() -> EmptyState("Nothing here", "Switch to All to see every process.")
+            else -> {
+                val entrance = rememberEntrance(state.filter, state.sort)
+                val max = visible.maxOf { it.rssKb }.coerceAtLeast(1)
+                val top = state.topApps
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)) {
+                    itemsIndexed(visible, key = { _, it -> it.pid }) { index, entry ->
+                        ProcessRow(
+                            entry = entry,
+                            share = entry.rssKb.toFloat() / max,
+                            lit = entry.pid in top,
+                            icon = icon,
+                            onClick = { onOpen(entry) },
+                            modifier = Modifier.rise(entrance, entry.pid, index),
+                            barKey = "${entry.pid}/${state.filter}/${state.sort}",
+                            barDelay = (index.coerceAtMost(12) * 40).toLong(),
+                        )
+                    }
                 }
             }
         }
@@ -123,68 +172,171 @@ fun ProcessListScreen(
 }
 
 @Composable
-private fun Wordmark() {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("[", style = Dbg.Data, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Dbg.TextDim)
-        Box(Modifier.padding(horizontal = 3.dp).size(9.dp).clip(RoundedCornerShape(5.dp)).background(Dbg.Amber))
-        Text("]", style = Dbg.Data, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Dbg.TextDim)
-        Spacer(Modifier.width(10.dp))
-        Text("DroidDbg", style = Dbg.Data, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+private fun LogoMark() {
+    Box(
+        Modifier.size(30.dp).drawBehind {
+            val r = CornerRadius(8.dp.toPx())
+            drawRoundRect(Dbg.Surface, cornerRadius = r)
+            drawRoundRect(Dbg.Line, cornerRadius = r, style = Stroke(1.dp.toPx()))
+            val u = size.width / 30f
+            val stroke = 2.dp.toPx()
+            drawLine(Dbg.Copper, Offset(10 * u, 8 * u), Offset(10 * u, 22 * u), stroke, StrokeCap.Round)
+            drawLine(Dbg.Copper, Offset(20 * u, 8 * u), Offset(20 * u, 22 * u), stroke, StrokeCap.Round)
+            drawLine(Dbg.Copper, Offset(10 * u, 15 * u), Offset(20 * u, 15 * u), stroke, StrokeCap.Round)
+            drawCircle(Dbg.Copper, radius = 3 * u, center = Offset(15 * u, 15 * u))
+        },
+    )
+}
+
+@Composable
+private fun RefreshButton(loading: Boolean, onRefresh: () -> Unit) {
+    val angle = if (loading) {
+        val spin = rememberInfiniteTransition(label = "refresh")
+        spin.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart), label = "spin").value
+    } else {
+        0f
     }
+    Box(Modifier.rotate(angle)) {
+        IconButton(
+            Icons.Filled.Refresh,
+            description = "Refresh process list",
+            onClick = onRefresh,
+            enabled = !loading,
+            size = 44.dp,
+            background = Dbg.Surface,
+            bordered = true,
+        )
+    }
+}
+
+@Composable
+private fun DeviceCard(device: DeviceInfo, state: ProcessListState, modifier: Modifier = Modifier) {
+    Card(modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(device.model, style = Dbg.Heading, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${device.arch} · root", style = Dbg.DataSmall)
+        }
+        val system = listOfNotNull(
+            device.kernel.ifEmpty { null },
+            device.selinux.ifEmpty { null }?.let { "SELinux $it" },
+        ).joinToString(" · ")
+        if (system.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(system, style = Dbg.DataSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+
+        // RAM: the three hungriest apps in copper, the rest of what is used,
+        // then free memory.
+        val top = state.all.filter { it.pid in state.topApps }.sortedByDescending { it.rssKb }
+        val topBytes = top.map { it.rssKb * 1024 }
+        val total = device.ramTotal.coerceAtLeast(1)
+        val restUsed = (device.ramUsed - topBytes.sum()).coerceAtLeast(0)
+        val growth by rememberGrowth(state.all.size > 0)
+        Spacer(Modifier.height(14.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .semantics { contentDescription = "Memory in use: ${formatBytes(device.ramUsed)} of ${formatBytes(device.ramTotal)}" },
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (device.ramTotal > 0) {
+                topBytes.forEachIndexed { i, bytes ->
+                    if (bytes > 0) Segment(bytes.toFloat() / total, TopShades[i], growth)
+                }
+                if (restUsed > 0) Segment(restUsed.toFloat() / total, Dbg.LineStrong, growth)
+                Box(Modifier.weight(((total - device.ramUsed).coerceAtLeast(1)).toFloat() / total).fillMaxHeight().background(Dbg.Raised))
+            } else {
+                Box(Modifier.fillMaxSize().background(Dbg.Raised))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row {
+            Text(
+                if (device.ramTotal > 0) {
+                    "${formatBytes(device.ramUsed)} of ${formatBytes(device.ramTotal)} in use" +
+                        if (top.isNotEmpty()) " · top ${top.size} apps lit" else ""
+                } else {
+                    "Memory use unknown"
+                },
+                style = Dbg.Caption,
+                modifier = Modifier.weight(1f),
+            )
+            Text("${state.all.size} procs", style = Dbg.DataSmall)
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.Segment(fraction: Float, color: Color, growth: Float) {
+    Box(
+        Modifier
+            .weight(fraction.coerceAtLeast(0.002f))
+            .fillMaxHeight()
+            .graphicsLayer {
+                scaleX = growth
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+            }
+            .background(color),
+    )
 }
 
 @Composable
 private fun ProcessRow(
     entry: ProcessEntry,
+    share: Float,
+    lit: Boolean,
     icon: @Composable (String) -> ImageBitmap?,
     onClick: () -> Unit,
+    modifier: Modifier,
+    barKey: Any,
+    barDelay: Long,
 ) {
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 9.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val bitmap = entry.packageName?.let { icon(it) }
-        if (bitmap != null) {
-            Image(bitmap, contentDescription = null, modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)))
-        } else {
-            // System processes and apps whose icon is still loading.
-            Box(
-                Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)).background(Dbg.Raised),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    entry.title.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "·",
-                    style = Dbg.Data,
-                    fontWeight = FontWeight.Bold,
-                    color = if (entry.isApp) Dbg.Text else Dbg.TextDim,
-                )
-            }
-        }
+        AppTile(entry.packageName?.let { icon(it) }, entry.title, tileTint(entry.cmdline.ifEmpty { entry.name }, !entry.isApp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(
-                entry.title,
-                color = Dbg.Text,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                entry.subtitle,
-                style = Dbg.DataSmall,
-                color = Dbg.TextDim,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(horizontalAlignment = Alignment.End) {
-            Text(entry.pid.toString(), style = Dbg.Data, color = Dbg.Cyan)
-            Text("u${entry.uid}", style = Dbg.DataSmall, color = Dbg.TextFaint)
+            Row {
+                Text(
+                    entry.title,
+                    style = Dbg.Body,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(formatKb(entry.rssKb), style = Dbg.Data, color = Dbg.Text)
+            }
+            Spacer(Modifier.height(2.dp))
+            Row {
+                Text(
+                    entry.subtitle,
+                    style = Dbg.DataSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(entry.pid.toString(), style = Dbg.DataSmall, color = Dbg.TextFaint)
+            }
+            Spacer(Modifier.height(7.dp))
+            val growth by rememberGrowth(barKey, delayMs = barDelay)
+            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Dbg.Raised)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(share.coerceIn(0f, 1f) * growth)
+                        .fillMaxHeight()
+                        .background(if (lit) Dbg.Copper else Dbg.OtherMemory),
+                )
+            }
         }
     }
 }

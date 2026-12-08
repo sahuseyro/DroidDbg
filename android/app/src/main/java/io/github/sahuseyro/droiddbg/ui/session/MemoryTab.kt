@@ -1,6 +1,14 @@
 package io.github.sahuseyro.droiddbg.ui.session
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -22,9 +29,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,10 +37,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -46,82 +56,91 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.sahuseyro.droiddbg.ui.ActionButton
+import io.github.sahuseyro.droiddbg.ui.Button
+import io.github.sahuseyro.droiddbg.ui.ButtonStyle
+import io.github.sahuseyro.droiddbg.ui.CardShape
 import io.github.sahuseyro.droiddbg.ui.EmptyState
-import io.github.sahuseyro.droiddbg.ui.Hairline
-import io.github.sahuseyro.droiddbg.ui.InputField
-import io.github.sahuseyro.droiddbg.ui.PermsText
+import io.github.sahuseyro.droiddbg.ui.IconButton
+import io.github.sahuseyro.droiddbg.ui.Settle
+import io.github.sahuseyro.droiddbg.ui.TextInput
 import io.github.sahuseyro.droiddbg.ui.addressDigits
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.hexPadded
+import io.github.sahuseyro.droiddbg.ui.permsColor
+import io.github.sahuseyro.droiddbg.ui.pressable
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.abs
 
-private val HexStyle = Dbg.Data.copy(fontSize = 13.sp, lineHeight = 22.sp)
-private val RowHeight = 22.dp
+private val HexStyle = Dbg.Data.copy(fontSize = 13.sp, lineHeight = 24.sp)
+private val RowHeight = 24.dp
 private val SidePadding = 12.dp
 
 @Composable
 fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxSize()) {
+    Column(modifier.fillMaxSize().padding(bottom = DockClearance)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            InputField(
+            TextInput(
                 value = vm.addressInput,
                 onValueChange = { vm.addressInput = it },
                 placeholder = "address",
-                prefix = "GO",
+                label = "Go to",
+                mono = true,
                 imeAction = ImeAction.Go,
                 onSubmit = vm::submitAddress,
+                height = 44.dp,
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            ActionButton("OPEN", onClick = vm::submitAddress, enabled = vm.addressInput.isNotBlank())
-            Icon(
-                Icons.Filled.Refresh,
-                contentDescription = "Reload memory",
-                tint = Dbg.Text,
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable(onClick = vm::refreshMemory)
-                    .padding(11.dp),
-            )
+            IconButton(Icons.Filled.Refresh, "Reload memory", onClick = vm::refreshMemory, size = 44.dp, background = Dbg.Surface, bordered = true)
         }
 
         val range = vm.range
         if (range == null) {
             EmptyState(
-                "NO ADDRESS OPEN",
-                "Type an address above, or pick a region in MAPS, a hit in SEARCH or a register in THREADS.",
+                "No address open",
+                "Type an address, or open a region from Map, a hit from Search or a register.",
             )
             return@Column
         }
 
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = SidePadding, vertical = 4.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PermsText(range.perms)
+            Text(range.perms, style = Dbg.DataSmall, color = permsColor(range.perms))
             Spacer(Modifier.width(8.dp))
             Text(
                 range.label.substringAfterLast('/'),
                 style = Dbg.DataSmall,
-                color = Dbg.TextDim,
+                color = Dbg.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text("${range.start.hex()} – ${range.end.hex()}", style = Dbg.DataSmall, color = Dbg.TextFaint)
+            Text("${range.start.hex()}–${range.end.hex()}", style = Dbg.DataTiny)
         }
-        Hairline()
 
         HexGrid(vm, range, Modifier.weight(1f))
 
-        if (vm.cursor != null) {
-            Hairline()
-            HexKeypad(vm)
+        val cursor = vm.cursor
+        if (cursor != null) {
+            AnimatedContent(
+                targetState = vm.editing,
+                transitionSpec = {
+                    (fadeIn(tween(200)) + slideInVertically(tween(300, easing = Settle)) { it / 4 })
+                        .togetherWith(fadeOut(tween(120)))
+                },
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp),
+                label = "panel",
+            ) { editing ->
+                if (editing) Keypad(vm, cursor) else Inspector(vm, cursor)
+            }
         }
     }
 }
@@ -175,18 +194,32 @@ private fun HexGrid(vm: SessionViewModel, range: MemoryRange, modifier: Modifier
                 val rowAddr = range.start + row.toULong() * perRow
                 val pageBase = rowAddr and SessionViewModel.PAGE_MASK.inv()
                 LaunchedEffect(pageBase, vm.memoryEpoch) { vm.ensurePage(pageBase) }
-                val page = vm.pages[pageBase]
-                val cursor = vm.cursor
                 val text = hexRow(
                     rowAddr = rowAddr,
                     range = range,
                     layout = layout,
-                    page = page,
+                    page = vm.pages[pageBase],
                     pageBase = pageBase,
-                    cursor = cursor,
+                    cursor = vm.cursor,
                     pendingNibble = vm.pendingNibble,
                     isEdited = { it in vm.edited },
                 )
+
+                // The byte just written glows copper and fades.
+                val write = vm.lastWrite
+                val writtenIndex = if (write != null && write.first >= rowAddr && write.first < rowAddr + perRow) {
+                    (write.first - rowAddr).toInt()
+                } else {
+                    -1
+                }
+                val glow = remember { Animatable(0f) }
+                LaunchedEffect(if (writtenIndex >= 0) write else null) {
+                    if (writtenIndex >= 0) {
+                        glow.snapTo(0.9f)
+                        glow.animateTo(0f, tween(900))
+                    }
+                }
+
                 BasicText(
                     text,
                     style = HexStyle,
@@ -195,6 +228,17 @@ private fun HexGrid(vm: SessionViewModel, range: MemoryRange, modifier: Modifier
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(RowHeight)
+                        .drawBehind {
+                            if (writtenIndex >= 0 && glow.value > 0f) {
+                                val x = sidePx + (layout.hexStart + writtenIndex * 3) * charWidth
+                                drawRoundRect(
+                                    Dbg.Copper.copy(alpha = glow.value),
+                                    topLeft = Offset(x - 3f, 2f),
+                                    size = Size(charWidth * 2 + 6f, size.height - 4f),
+                                    cornerRadius = CornerRadius(5.dp.toPx()),
+                                )
+                            }
+                        }
                         .pointerInput(rowAddr, layout) {
                             detectTapGestures { offset ->
                                 val index = layout.byteAt(((offset.x - sidePx) / charWidth).toInt())
@@ -209,12 +253,12 @@ private fun HexGrid(vm: SessionViewModel, range: MemoryRange, modifier: Modifier
     }
 }
 
-private val AddrSpan = SpanStyle(color = Dbg.Cyan.copy(alpha = 0.75f))
-private val ZeroSpan = SpanStyle(color = Dbg.TextFaint)
-private val ByteSpan = SpanStyle(color = Dbg.TextDim)
-private val PrintableSpan = SpanStyle(color = Dbg.Text)
-private val EditedSpan = SpanStyle(color = Dbg.Amber, fontWeight = FontWeight.Bold)
-private val CursorSpan = SpanStyle(color = Dbg.Ink, background = Dbg.Amber, fontWeight = FontWeight.Bold)
+private val AddrSpan = SpanStyle(color = Dbg.Address)
+private val ZeroSpan = SpanStyle(color = Dbg.TextGhost)
+private val ByteSpan = SpanStyle(color = Dbg.Text)
+private val AsciiSpan = SpanStyle(color = Dbg.TextDim)
+private val EditedSpan = SpanStyle(color = Dbg.CopperLight, fontWeight = FontWeight.SemiBold)
+private val CursorSpan = SpanStyle(color = Dbg.Ink, background = Dbg.Copper, fontWeight = FontWeight.SemiBold)
 private const val HEX = "0123456789abcdef"
 
 private fun hexRow(
@@ -243,11 +287,10 @@ private fun hexRow(
         val offset = (addr - pageBase).toInt()
         val value = if (page != null && offset < page.valid) page.bytes[offset].toInt() and 0xFF else -1
         val printable = value in 0x20..0x7E
-        val base = when {
+        val style = when {
             addr == cursor -> CursorSpan
             isEdited(addr) -> EditedSpan
             value <= 0 -> ZeroSpan
-            printable -> PrintableSpan
             else -> ByteSpan
         }
         val cell = when {
@@ -256,64 +299,130 @@ private fun hexRow(
             value < 0 -> "??"
             else -> "${HEX[value ushr 4]}${HEX[value and 15]}"
         }
-        withStyle(base) { append(cell) }
+        withStyle(style) { append(cell) }
         append(' ')
         ascii.append(if (printable) value.toChar() else '.')
-        asciiStyles += if (addr == cursor) CursorSpan else if (printable) base else ZeroSpan
+        asciiStyles += if (addr == cursor) CursorSpan else if (printable) AsciiSpan else ZeroSpan
     }
     append(' ')
     ascii.forEachIndexed { i, c -> withStyle(asciiStyles[i]) { append(c) } }
 }
 
-/** Sixteen keys are all a hex editor needs; the system keyboard stays away. */
 @Composable
-private fun HexKeypad(vm: SessionViewModel) {
-    val cursor = vm.cursor ?: return
-    Column(Modifier.fillMaxWidth().background(Dbg.Surface).padding(horizontal = 8.dp, vertical = 6.dp)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("EDIT", style = Dbg.Label, color = Dbg.Amber)
-            Spacer(Modifier.width(8.dp))
-            Text(cursor.hex(), style = Dbg.DataSmall, color = Dbg.Text, modifier = Modifier.weight(1f))
-            KeypadIcon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous byte") { vm.moveCursor(-1) }
-            KeypadIcon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next byte") { vm.moveCursor(1) }
-            KeypadIcon(Icons.Filled.Close, "Stop editing") { vm.select(null) }
-        }
-        for (rowStart in listOf(0, 8)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (nibble in rowStart until rowStart + 8) {
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .padding(vertical = 2.dp)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Dbg.Raised)
-                            .clickable(role = Role.Button) { vm.typeNibble(nibble) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            HEX[nibble].uppercase(),
-                            style = Dbg.Data,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+private fun Panel(content: @Composable () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(Dbg.Surface)
+            .border(1.dp, Dbg.Line, CardShape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) { content() }
+}
+
+/** What the bytes at the cursor mean when read as each common type. */
+@Composable
+private fun Inspector(vm: SessionViewModel, cursor: ULong) {
+    val bytes = vm.bytesAt(cursor, 8)
+    val buffer = ByteBuffer.wrap(bytes.copyOf(8)).order(ByteOrder.LITTLE_ENDIAN)
+    fun need(n: Int, read: () -> String) = if (bytes.size >= n) read() else "—"
+    val u64 = buffer.getLong(0).toULong()
+    val values = listOf(
+        "u8" to need(1) { (bytes[0].toInt() and 0xFF).toString() },
+        "i16" to need(2) { buffer.getShort(0).toString() },
+        "i32" to need(4) { buffer.getInt(0).toString() },
+        "f32" to need(4) { formatFloat(buffer.getFloat(0).toDouble()) },
+        "u64" to need(8) { u64.hex() },
+        "f64" to need(8) { formatFloat(buffer.getDouble(0)) },
+    )
+    val pointee = if (bytes.size >= 8) vm.locate(u64) else null
+
+    Panel {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(cursor.hex(), style = Dbg.Data, color = Dbg.TextDim, modifier = Modifier.weight(1f))
+                Button("Edit byte", onClick = { vm.editing = true }, height = 34.dp, style = ButtonStyle.Light)
+            }
+            Spacer(Modifier.height(6.dp))
+            values.chunked(2).forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    pair.forEach { (name, value) ->
+                        Row(Modifier.weight(1f).height(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(name, style = Dbg.Small, modifier = Modifier.weight(1f))
+                            Text(value, style = Dbg.Data, maxLines = 1)
+                        }
                     }
                 }
+            }
+            Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(1.dp).background(Dbg.Line))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = pointee != null) { vm.goTo(u64) },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Points to", style = Dbg.Small, modifier = Modifier.weight(1f))
+                Text(
+                    when {
+                        bytes.size < 8 -> "—"
+                        pointee == null -> "not mapped"
+                        else -> "${pointee.label} ${pointee.region.perms.take(3)}"
+                    },
+                    style = Dbg.Data,
+                    color = pointee?.let { permsColor(it.region.perms) } ?: Dbg.TextFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
 }
 
+private fun formatFloat(value: Double): String = when {
+    value.isNaN() -> "NaN"
+    value.isInfinite() -> if (value > 0) "∞" else "-∞"
+    value == 0.0 -> "0"
+    abs(value) >= 1e9 || abs(value) < 1e-6 -> "%.2e".format(Locale.ROOT, value)
+    else -> "%.4f".format(Locale.ROOT, value).trimEnd('0').trimEnd('.')
+}
+
+/** Sixteen keys are all a hex editor needs; the system keyboard stays away. */
 @Composable
-private fun KeypadIcon(icon: ImageVector, description: String, onClick: () -> Unit) {
-    Icon(
-        icon,
-        contentDescription = description,
-        tint = Dbg.Text,
-        modifier = Modifier
-            .size(40.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
-            .padding(8.dp),
-    )
+private fun Keypad(vm: SessionViewModel, cursor: ULong) {
+    Panel {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Editing", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.CopperLight)
+                Spacer(Modifier.width(8.dp))
+                Text(cursor.hex(), style = Dbg.Data, color = Dbg.TextDim, modifier = Modifier.weight(1f))
+                IconButton(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous byte", onClick = { vm.moveCursor(-1) }, size = 36.dp)
+                Spacer(Modifier.width(6.dp))
+                IconButton(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next byte", onClick = { vm.moveCursor(1) }, size = 36.dp)
+                Spacer(Modifier.width(6.dp))
+                Button("Done", onClick = { vm.editing = false }, style = ButtonStyle.Soft, height = 36.dp)
+            }
+            Spacer(Modifier.height(10.dp))
+            for (rowStart in listOf(0, 8)) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (nibble in rowStart until rowStart + 8) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .pressable(role = Role.Button) { vm.typeNibble(nibble) }
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Dbg.Raised)
+                                .semantics { contentDescription = "Hex ${HEX[nibble]}" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(HEX[nibble].uppercase(), style = Dbg.Data.copy(fontSize = 17.sp), fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

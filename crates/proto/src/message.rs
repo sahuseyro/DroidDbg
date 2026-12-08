@@ -95,6 +95,12 @@ pub enum Reply {
         arch: String,
         pid: i32,
         uid: u32,
+        /// Kernel release, as `uname -r` prints it.
+        #[serde(default)]
+        kernel: String,
+        /// `enforcing`, `permissive` or `disabled`.
+        #[serde(default)]
+        selinux: String,
     },
     Processes {
         processes: Vec<ProcessInfo>,
@@ -163,6 +169,9 @@ pub struct ProcessInfo {
     pub name: String,
     /// First `argv` entry; on Android this is the package name for apps.
     pub cmdline: String,
+    /// Resident memory in KiB; 0 for kernel threads.
+    #[serde(default)]
+    pub rss_kb: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

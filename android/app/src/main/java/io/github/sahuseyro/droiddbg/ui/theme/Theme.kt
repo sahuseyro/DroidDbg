@@ -14,53 +14,77 @@ import androidx.compose.ui.unit.sp
 import io.github.sahuseyro.droiddbg.R
 
 /**
- * The palette is built like an instrument panel: a near-black ink ground,
- * and colour used only where it carries meaning.
+ * A deep green-black ground, one warm accent (copper) for whatever needs
+ * the eye now, and a few memory colours that mean the same thing on every
+ * screen: code, data, heap, stack.
  */
 object Dbg {
-    val Ink = Color(0xFF0D1014)
-    val Surface = Color(0xFF141920)
-    val Raised = Color(0xFF1B222B)
-    val Line = Color(0xFF27313C)
+    val Ink = Color(0xFF0E1714)
+    val Surface = Color(0xFF15211D)
+    val Raised = Color(0xFF1C2B26)
+    val Line = Color(0xFF263832)
+    val LineStrong = Color(0xFF2F4740)
 
-    val Text = Color(0xFFE4E9EE)
-    val TextDim = Color(0xFF8793A0)
-    val TextFaint = Color(0xFF55606C)
+    val Text = Color(0xFFE6EFEA)
+    val TextDim = Color(0xFF9DB0A7)
+    val TextFaint = Color(0xFF7A8E85)
+    val TextGhost = Color(0xFF4F655C)
 
-    /** Attention: the stopped target, the selection, the primary action. */
-    val Amber = Color(0xFFF5A524)
-    /** The target is running; readable memory. */
-    val Green = Color(0xFF6CCB5F)
-    /** Faults, fatal signals, executable memory. */
-    val Red = Color(0xFFF0616D)
-    /** Addresses and anything you can jump to. */
-    val Cyan = Color(0xFF4FC1E8)
+    /** The accent: the stopped target, the cursor, the primary action. */
+    val Copper = Color(0xFFE0955A)
+    val CopperLight = Color(0xFFF0B27E)
+    val CopperDeep = Color(0xFFC47A44)
+    val CopperDark = Color(0xFF9C6436)
+    val CopperDim = Color(0xFF5B4330)
+
+    /** Addresses in the hex view. */
+    val Address = Color(0xFF5FA8C9)
+
+    // Memory kinds.
+    val Code = Color(0xFFFF6B5E)
+    val CodeText = Color(0xFFFF8A7F)
+    val Heap = Color(0xFF6FCF97)
+    val Stack = Color(0xFF8AB4F8)
+    val OtherMemory = Color(0xFF3E5A51)
+
+    val Danger = Color(0xFFFF8A7F)
+
+    val Sans = FontFamily(
+        Font(R.font.geist_regular, FontWeight.Normal),
+        Font(R.font.geist_medium, FontWeight.Medium),
+        Font(R.font.geist_semibold, FontWeight.SemiBold),
+        Font(R.font.geist_bold, FontWeight.Bold),
+    )
 
     val Mono = FontFamily(
-        Font(R.font.jetbrains_mono_regular, FontWeight.Normal),
-        Font(R.font.jetbrains_mono_medium, FontWeight.Medium),
-        Font(R.font.jetbrains_mono_bold, FontWeight.Bold),
+        Font(R.font.geist_mono_regular, FontWeight.Normal),
+        Font(R.font.geist_mono_medium, FontWeight.Medium),
+        Font(R.font.geist_mono_semibold, FontWeight.SemiBold),
     )
+
+    val Title = TextStyle(
+        fontFamily = Sans,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 24.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.02).em,
+        color = Text,
+    )
+    val Heading = TextStyle(fontFamily = Sans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp, color = Text)
+    val Body = TextStyle(fontFamily = Sans, fontSize = 15.sp, lineHeight = 22.sp, color = Text)
+    val Small = TextStyle(fontFamily = Sans, fontSize = 13.sp, lineHeight = 18.sp, color = TextDim)
+    val Caption = TextStyle(fontFamily = Sans, fontSize = 12.sp, lineHeight = 16.sp, color = TextDim)
 
     /** Addresses, bytes, register values. */
     val Data = TextStyle(fontFamily = Mono, fontSize = 13.sp, lineHeight = 18.sp, color = Text)
-    val DataSmall = Data.copy(fontSize = 11.sp, lineHeight = 15.sp)
-
-    /** Small capitals that name a column or a section. */
-    val Label = TextStyle(
-        fontFamily = Mono,
-        fontWeight = FontWeight.Medium,
-        fontSize = 10.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.12.em,
-        color = TextDim,
-    )
+    val DataSmall = TextStyle(fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = TextDim)
+    val DataTiny = TextStyle(fontFamily = Mono, fontSize = 11.sp, lineHeight = 14.sp, color = TextFaint)
 }
 
 private val Colors = darkColorScheme(
-    primary = Dbg.Amber,
+    primary = Dbg.Copper,
     onPrimary = Dbg.Ink,
-    secondary = Dbg.Cyan,
+    secondary = Dbg.Address,
     onSecondary = Dbg.Ink,
     background = Dbg.Ink,
     onBackground = Dbg.Text,
@@ -73,17 +97,19 @@ private val Colors = darkColorScheme(
     surfaceContainerHighest = Dbg.Raised,
     outline = Dbg.Line,
     outlineVariant = Dbg.Line,
-    error = Dbg.Red,
+    error = Dbg.Danger,
     onError = Dbg.Ink,
 )
 
 private val Type = Typography().run {
     copy(
-        titleLarge = titleLarge.copy(fontFamily = Dbg.Mono, fontWeight = FontWeight.Bold, fontSize = 18.sp),
-        titleMedium = titleMedium.copy(fontWeight = FontWeight.Medium, fontSize = 15.sp),
-        bodyMedium = bodyMedium.copy(fontSize = 14.sp, lineHeight = 20.sp),
-        bodySmall = bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
-        labelLarge = labelLarge.copy(fontFamily = Dbg.Mono, fontWeight = FontWeight.Medium, fontSize = 13.sp),
+        titleLarge = titleLarge.copy(fontFamily = Dbg.Sans),
+        titleMedium = titleMedium.copy(fontFamily = Dbg.Sans),
+        bodyLarge = bodyLarge.copy(fontFamily = Dbg.Sans),
+        bodyMedium = bodyMedium.copy(fontFamily = Dbg.Sans),
+        bodySmall = bodySmall.copy(fontFamily = Dbg.Sans),
+        labelLarge = labelLarge.copy(fontFamily = Dbg.Sans),
+        labelMedium = labelMedium.copy(fontFamily = Dbg.Sans),
     )
 }
 
