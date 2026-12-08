@@ -1,19 +1,68 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds the signed APK and the command-line
-# binaries and publishes them as a GitHub release.
+# Publishes a release whenever main carries a version that has none yet.
+# The version is the one in the workspace's Cargo.toml: raise it, push to
+# main, and once CI passes on that commit this builds the signed APK and the
+# command-line binaries and publishes them as release v<version>. Pushes
+# that leave the version alone publish nothing.
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  release:
+  version:
+    # Only after CI passed on a push to main, or when started by hand.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      sha: ${{ steps.read.outputs.sha }}
+      publish: ${{ steps.read.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Read the version
+        id: read
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::No version in [workspace.package] of Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "v$version is already released; nothing to do."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing v$version."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android, x86_64-linux-android
@@ -23,6 +72,10 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+      - name: Install the NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
@@ -43,19 +96,15 @@ jobs:
           DROIDDBG_KEYSTORE_PASSWORD: ${{ secrets.DROIDDBG_KEYSTORE_PASSWORD }}
           DROIDDBG_KEY_ALIAS: ${{ secrets.DROIDDBG_KEY_ALIAS }}
           DROIDDBG_KEY_PASSWORD: ${{ secrets.DROIDDBG_KEY_PASSWORD }}
-        run: |
-          ./gradlew assembleRelease \
-            -Pdroiddbg.versionName="${GITHUB_REF_NAME#v}" \
-            -Pdroiddbg.versionCode="${GITHUB_RUN_NUMBER}"
+        run: ./gradlew assembleRelease
 
       - name: Build the command-line binaries
         run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droiddbgd -p droiddbg-cli
 
       - name: Collect release files
         run: |
-          version="${GITHUB_REF_NAME#v}"
           mkdir dist
-          cp android/app/build/outputs/apk/release/app-release.apk "dist/DroidDbg-$version.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/DroidDbg-$VERSION.apk"
           for pair in arm64:aarch64-linux-android x86_64:x86_64-linux-android; do
             abi="${pair%%:*}" triple="${pair#*:}"
             cp "target/$triple/release/droiddbgd" "dist/droiddbgd-$abi"
@@ -66,6 +115,10 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ needs.version.outputs.sha }}
+          name: DroidDbg ${{ env.VERSION }}
           files: dist/*
           generate_release_notes: true
-          prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
+          prerelease: ${{ startsWith(env.VERSION, '0.') }}
+          fail_on_unmatched_files: true

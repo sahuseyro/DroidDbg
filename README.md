@@ -10,9 +10,11 @@ phone itself.
 > Linux. The app has not been run on a real device yet. Expect the protocol
 > to change before 1.0.
 
-| Processes | Memory map | Hex editor | Search | Registers |
-| --- | --- | --- | --- | --- |
-| ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Registers](docs/screenshots/session-threads.png) |
+| Getting root | Processes | Memory map | Hex editor |
+| --- | --- | --- | --- |
+| ![Getting root](docs/screenshots/connect-starting.png) | ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) |
+| **Editing bytes** | **Search** | **Registers** | **Root not granted** |
+| ![Hex keypad](docs/screenshots/session-memory-edit.png) | ![Search](docs/screenshots/session-search.png) | ![Registers](docs/screenshots/session-threads.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -68,12 +70,25 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 In the app:
 
-- Process picker with search, app names and icons
-- Memory map with filtering; tap a region to open it
-- Hex editor with paged loading and a built-in hex keypad that writes as you type
-- Search by hex bytes, text, 32/64-bit integers, floats and doubles
-- Threads and registers, with the registers a step changed highlighted
+- Starts its daemon through `su` from whichever root manager you use, and
+  shows where it is stuck if root is not granted
+- Process picker with search, app names and icons, sorted by memory use
+- Memory map drawn as an address strip, grouped by module; tap a region to
+  open it
+- Hex editor with paged loading, a value inspector (u8 to f64, and where a
+  pointer leads) and a built-in hex keypad that writes as you type
+- Search by hex bytes, text, 32/64-bit integers, floats and doubles; every
+  hit is shown as module + offset
+- Threads and registers, with pointers resolved to their module and the
+  registers a step changed highlighted
 - Attach, pause, step, run and detach from any tab
+
+## Installing
+
+Download `DroidDbg-<version>.apk` from the
+[Releases](https://github.com/sahuseyro/DroidDbg/releases) page and install
+it on a rooted arm64 or x86_64 device running Android 8.0 or newer. The
+daemon and the command-line client are attached to each release as well.
 
 ## Building
 

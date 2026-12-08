@@ -1,15 +1,26 @@
 # Releasing
 
-Releases are built by GitHub Actions. Pushing a tag that starts with `v`
-builds the signed APK and the command-line binaries and publishes them on
-the repository's Releases page.
+Releases are published by GitHub Actions; nobody creates them by hand.
+The version lives in one place, `[workspace.package]` in the root
+`Cargo.toml`. The daemon, the command-line client and the app all take it
+from there (the app's `versionCode` is derived from it: 1.2.3 becomes
+1002003).
 
-```sh
-git tag v0.2.0
-git push origin v0.2.0
-```
+To release:
 
-Tags below `v1.0.0` are marked as pre-releases.
+1. Raise `version` in `Cargo.toml` and run `cargo check` so `Cargo.lock`
+   follows.
+2. Commit and push to `main`.
+
+When CI passes on that commit, the Release workflow sees that there is no
+`v<version>` tag yet, builds the signed APK and the command-line binaries
+and publishes release `v<version>` with notes generated from the commits
+since the previous one. Pushes that leave the version alone publish
+nothing, and a CI failure publishes nothing.
+
+Versions below 1.0.0 are marked as pre-releases. The workflow can also be
+started by hand from the Actions tab (Release → Run workflow); it still
+publishes only a version that has no release yet.
 
 ## Signing key
 

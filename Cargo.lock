@@ -100,7 +100,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "droiddbg-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "droiddbg-proto",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "droiddbg-proto",
  "libc",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbgd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "droiddbg-core",
  "droiddbg-proto",

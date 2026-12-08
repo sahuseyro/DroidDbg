@@ -10,7 +10,13 @@ use droiddbgd::{bind, serve, Config};
 fn start_daemon(name: &str) -> String {
     let addr = format!("@droiddbg-test-{}-{name}", std::process::id());
     let listener = bind(&addr).expect("bind");
-    thread::spawn(move || serve(listener, Config::default()));
+    // Only root may connect by default; CI runs the tests as an ordinary user.
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let config = Config {
+        allowed_uids: vec![me],
+    };
+    thread::spawn(move || serve(listener, config));
     addr
 }
 

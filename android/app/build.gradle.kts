@@ -16,6 +16,20 @@ val daemonAbis = mapOf(
 )
 val daemonJniLibs = layout.buildDirectory.dir("daemon/jniLibs")
 
+// The app carries the same version as the daemon inside it: the one in the
+// workspace's Cargo.toml, which is also what a release is named after.
+val workspaceVersion: String = workspaceDir.resolve("Cargo.toml").readText()
+    .substringAfter("[workspace.package]")
+    .let { Regex("""(?m)^version\s*=\s*"([^"]+)"""").find(it) }
+    ?.groupValues?.get(1)
+    ?: error("no version in [workspace.package] of Cargo.toml")
+
+// 1.2.3 → 1002003, so every later version has a larger code.
+fun versionCodeOf(version: String): Int {
+    val (major, minor, patch) = version.substringBefore('-').split('.').map(String::toInt)
+    return major * 1_000_000 + minor * 1_000 + patch
+}
+
 android {
     namespace = "io.github.sahuseyro.droiddbg"
     compileSdk = 35
@@ -25,9 +39,8 @@ android {
         applicationId = "io.github.sahuseyro.droiddbg"
         minSdk = 26
         targetSdk = 35
-        // Release builds pass these from the git tag and the CI run number.
-        versionCode = (findProperty("droiddbg.versionCode") as String?)?.toInt() ?: 1
-        versionName = (findProperty("droiddbg.versionName") as String?) ?: "0.1.0"
+        versionCode = versionCodeOf(workspaceVersion)
+        versionName = workspaceVersion
         ndk { abiFilters += daemonAbis.keys }
     }
 

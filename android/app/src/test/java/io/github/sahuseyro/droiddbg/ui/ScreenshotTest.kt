@@ -121,7 +121,11 @@ class ScreenshotTest {
     fun processList() {
         val hello = runBlocking { client.request<Reply.Hello>(Command.Hello) }
         val processes = runBlocking { client.request<Reply.Processes>(Command.ListProcesses).processes }
-        val entries = processes.map { ProcessEntry(it.pid, it.uid, it.name, it.cmdline, it.rssKb) }
+        // The build machine's own sandbox tooling says nothing about the app.
+        val sandbox = listOf("claude", "sbx-", "environment-man", "process_api")
+        val entries = processes
+            .filter { p -> sandbox.none { p.name.startsWith(it) || p.cmdline.contains(it) } }
+            .map { ProcessEntry(it.pid, it.uid, it.name, it.cmdline, it.rssKb) }
         val (total, used) = hostMemory()
         shoot("process-list") {
             ProcessListScreen(
