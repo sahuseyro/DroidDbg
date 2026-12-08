@@ -30,6 +30,8 @@ const MAX_READ: u32 = 16 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u32 = 1024;
 /// Most addresses one request names, and most symbols one search returns.
 const MAX_NAMES: usize = 4096;
+/// Most threads asked where the runtime of a Java program describes them.
+const MAX_HINTS: usize = 64;
 /// Most strings, references or search results one reply lists.
 const MAX_LISTED: u32 = 10_000;
 
@@ -147,7 +149,26 @@ impl Conn {
                 format!("no code at {addr:#x}"),
             ));
         }
-        let found = pseudo::decompile(&memory, &hidden, &mut process, addr)
+        // A stopped thread of a Java program may show where the runtime
+        // describes it, which says what compiled Java calls the runtime by.
+        let threads: Vec<(i32, u64)> = self
+            .sessions
+            .get(&pid)
+            .and_then(|session| Some((session, session.threads().ok()?)))
+            .into_iter()
+            .flat_map(|(session, threads)| {
+                threads
+                    .into_iter()
+                    .filter(|thread| thread.stopped)
+                    .take(MAX_HINTS)
+                    .filter_map(move |thread| {
+                        let regs = session.regs(thread.tid).ok()?;
+                        let held = regs.values.iter().find(|r| r.name == pseudo::THREAD_HINT)?;
+                        Some((thread.tid, held.value))
+                    })
+            })
+            .collect();
+        let found = pseudo::decompile(Arch::NATIVE, &memory, &hidden, &mut process, &threads, addr)
             .map_err(|why| Fail(ErrorCode::Internal, format!("cannot decompile: {why}")))?;
         Ok((
             Reply::Pseudocode {

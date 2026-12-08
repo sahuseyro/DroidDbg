@@ -54,11 +54,35 @@ class CallbackImage : public LoadImage {
   void adjustVma(long) override {}
 };
 
+// Reaches what a calling convention says calls do to registers, which it
+// keeps to itself and takes from the processor description alone. Naming a
+// private member is allowed where a template is instantiated by hand, and
+// that hands the name on to effects().
+typedef std::vector<EffectRecord> ProtoModel::*EffectList;
+EffectList effects(void);
+template <EffectList list>
+struct Reach {
+  friend EffectList effects(void) { return list; }
+};
+template struct Reach<&ProtoModel::effectlist>;
+
 class ProcessArchitecture : public SleighArchitecture {
  public:
   CallbackImage *image = nullptr;
   ProcessArchitecture(const string &target, ostream *errs)
       : SleighArchitecture("process", target, errs) {}
+
+  // Has every calling convention leave `kept` as it was: a register code
+  // keeps for one thing is not one the functions it calls change.
+  void keep(const VarnodeData &kept) {
+    const Address addr(kept.space, kept.offset);
+    for (auto &model : protoModels) {
+      if (model.second->hasEffect(addr, kept.size) == EffectRecord::unaffected) continue;
+      std::vector<EffectRecord> &list = model.second->*effects();
+      list.push_back(EffectRecord(kept, EffectRecord::unaffected));
+      std::sort(list.begin(), list.end(), EffectRecord::compareByAddress);
+    }
+  }
 
   // How the kernel of an AArch64 machine is called: up to six arguments in
   // x0 to x5, the answer in x0, and every other register left as it was.
@@ -229,7 +253,7 @@ bool from_syscalls(const Varnode *vn, uint64_t syscalls, int depth) {
 // told, which leaves such a call unreadable.
 std::string decompile(const char *specdir, const char *language, uint64_t entry,
                       const uint64_t *constant, int ranges, const char *declared,
-                      uint64_t syscalls, bool *unnumbered,
+                      const char *held, uint64_t syscalls, bool *unnumbered,
                       ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns,
                       ddbg_starts_fn starts, ddbg_starts_fn named_in_c, void *ctx) {
   std::call_once(started, [&] {
@@ -271,6 +295,23 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     Range range(arch.getDefaultDataSpace(), constant[2 * i], constant[2 * i + 1]);
     arch.symboltab->setPropertyRange(Varnode::readonly, range);
   }
+
+  // A register the code never sets, and expects a known thing in, is that
+  // thing from the function's first instruction on.
+  std::istringstream registers(held ? held : "");
+  std::string holder;
+  uint64_t value;
+  // What the processor description says of registers there stays said.
+  const Address first(arch.getDefaultCodeSpace(), entry);
+  TrackedSet on_entry = arch.context->getTrackedSet(first);
+  while (registers >> holder >> std::hex >> value) {
+    TrackedContext one;
+    one.loc = arch.translate->getRegister(holder);
+    one.val = value;
+    on_entry.push_back(one);
+    arch.keep(one.loc);
+  }
+  arch.context->createSet(first, first + 1) = on_entry;
 
   auto named = [&](uint64_t addr, const char *fallback) {
     char buf[512];
@@ -482,7 +523,9 @@ extern "C" {
 // Decompiles the function at `entry`. `constant` holds `ranges` pairs of
 // first and last address of memory that does not change. `declared` holds C
 // declarations of types and well-known functions, one to a line; the one
-// given first is used from then on. A system call is read as a call to the
+// given first is used from then on. `held` names registers whose value on
+// entering the function is known, one to a line with that value in
+// hexadecimal after it. A system call is read as a call to the
 // function at `syscalls` plus four times its number, which `name` is then
 // asked about as about any other; with 0, or where the number of one cannot
 // be told, system calls are left as the processor's own operation. Returns 0
@@ -490,23 +533,23 @@ extern "C" {
 // freed with ddbg_free. Not safe to call from two threads at once.
 int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
                    const uint64_t *constant, int ranges, const char *declared,
-                   uint64_t syscalls, ddbg_read_fn read, ddbg_name_fn name,
+                   const char *held, uint64_t syscalls, ddbg_read_fn read, ddbg_name_fn name,
                    ddbg_returns_fn returns, ddbg_starts_fn starts, ddbg_starts_fn named_in_c,
                    void *ctx, char **out) {
   try {
     bool unnumbered = false;
     std::string text;
     try {
-      text = decompile(specdir, language, entry, constant, ranges, declared, syscalls, &unnumbered,
-                       read, name, returns, starts, named_in_c, ctx);
+      text = decompile(specdir, language, entry, constant, ranges, declared, held, syscalls,
+                       &unnumbered, read, name, returns, starts, named_in_c, ctx);
     } catch (const LowlevelError &) {
       // Read the plain way, a function says what is wrong with it.
       if (syscalls == 0) throw;
       unnumbered = true;
     }
     if (unnumbered) {
-      text = decompile(specdir, language, entry, constant, ranges, declared, 0, &unnumbered, read,
-                       name, returns, starts, named_in_c, ctx);
+      text = decompile(specdir, language, entry, constant, ranges, declared, held, 0, &unnumbered,
+                       read, name, returns, starts, named_in_c, ctx);
     }
     *out = copy(text);
     return 0;

@@ -1,9 +1,10 @@
 //! A function of the target read back as C.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use droiddbg_core::art::{self, Art, Thing};
 use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::mem::ProcMem;
 use droiddbg_core::strings;
@@ -16,6 +17,37 @@ const TEXT_PEEK: usize = 400;
 /// How many instructions of a function are read to see whether all it does
 /// is jump on to another.
 const STUB: usize = 4;
+
+/// What stands in for its thread where compiled Java code is read: an
+/// address no memory is at. Such code keeps one register for the thread
+/// it runs on, and calls into the runtime through addresses kept there.
+const THREAD: u64 = 0xffff_fffe_0000_0000;
+/// How much of the runtime's description of a thread is looked at.
+const THREAD_LEN: u64 = 0x2000;
+/// How much of the top of a thread's own storage is searched for the
+/// address of that description.
+const STORAGE: u64 = 0x1_0000;
+/// The register compiled Java code keeps for its thread, as the decompiler
+/// names it. On x86-64 it is the base of a segment.
+fn thread_register(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Aarch64 => "x19",
+        Arch::X86_64 => "GS_OFFSET",
+    }
+}
+
+/// The register in which a thread of a Java program may hold the address
+/// of the runtime's description of itself, as the kernel names it.
+#[cfg(target_arch = "aarch64")]
+pub const THREAD_HINT: &str = "x19";
+#[cfg(target_arch = "x86_64")]
+pub const THREAD_HINT: &str = "gs_base";
+
+/// Whether the file mapped under `path` is Java code compiled for the
+/// processor: before the program ran, or by the runtime while it does.
+fn is_compiled_java(path: &str) -> bool {
+    path.ends_with(".odex") || path.ends_with(".oat") || path.contains("jit-")
+}
 
 pub struct Pseudocode {
     pub entry: u64,
@@ -39,12 +71,22 @@ pub fn unhide(data: &mut [u8], addr: u64, hidden: &[(u64, Vec<u8>)]) {
 }
 
 struct Live<'a, 'p> {
+    arch: Arch,
     memory: &'a ProcMem,
     hidden: &'a [(u64, Vec<u8>)],
     process: &'a mut Process<'p>,
     /// The names by which the file being read takes things from other
     /// files, by the address the loader found for each.
     imports: HashMap<u64, String>,
+    /// What the Android runtime keeps of a Java program in the target.
+    art: Art<'a, ProcMem>,
+    /// The addresses of its own code the runtime keeps for each thread to
+    /// call it by, by how far into its description of the thread they are.
+    /// Empty where the function being read is not compiled Java.
+    thread: BTreeMap<u64, u64>,
+    /// What the runtime has filled in for the compiled Java being read,
+    /// as first and last address of each stretch.
+    filled: Vec<(u64, u64)>,
 }
 
 impl Live<'_, '_> {
@@ -71,7 +113,7 @@ impl Live<'_, '_> {
     /// Where the code at `addr` goes, if it is a stub that only jumps on:
     /// the entries through which a library calls into another are.
     fn stub_target(&mut self, addr: u64) -> Option<u64> {
-        let arch = Arch::NATIVE;
+        let arch = self.arch;
         let mut code = [0u8; 32];
         let got = self.read(addr, &mut code);
         let mut run = disasm::decode_run(arch, &code[..got], addr, STUB);
@@ -98,9 +140,21 @@ impl Live<'_, '_> {
     /// What a number in the C text stands for, if it is the address of a
     /// named thing or of a text.
     fn literal(&mut self, value: u64) -> Option<String> {
+        if value == THREAD && !self.thread.is_empty() {
+            return Some("thread".into());
+        }
         self.process.region_at(value)?;
         if let Some(name) = self.symbol_at(value) {
             return Some(format!("&{name}"));
+        }
+        match self.art.thing(value) {
+            Some(Thing::Class(name)) => return Some(format!("{name}.class")),
+            Some(Thing::Method(name)) => return Some(format!("&{name}")),
+            Some(Thing::Text(text, cut)) => {
+                let cut = if cut { "…" } else { "" };
+                return Some(format!("\"{}{cut}\"", text.escape_debug()));
+            }
+            None => {}
         }
         let mut peek = [0u8; TEXT_PEEK];
         let got = self.read(value, &mut peek);
@@ -115,6 +169,8 @@ impl Live<'_, '_> {
 
     /// Replaces the addresses written out in `text` by what is there.
     fn annotate(&mut self, text: &str) -> String {
+        let text = self.name_globals(text);
+        let text = &name_java_calls(&text, |method| self.art.method(method));
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
         let mut copied = 0;
@@ -144,15 +200,73 @@ impl Live<'_, '_> {
             }
         }
         out.push_str(&text[copied..]);
-        self.name_globals(&out)
+        out
     }
 
     /// Gives the variables the decompiler names by type and address, such
     /// as `pcRam000055ad068ff450`, the symbol at that address, or the short
-    /// `DAT_55ad068ff450` Ghidra itself writes for data that has none.
+    /// `DAT_55ad068ff450` Ghidra itself writes for data that has none. What
+    /// compiled Java keeps with its thread goes by how far into it it is.
     fn name_globals(&mut self, text: &str) -> String {
-        name_globals(text, |addr| self.symbol_at(addr))
+        name_globals(text, |addr| match addr.checked_sub(THREAD) {
+            Some(offset) if offset < THREAD_LEN && !self.thread.is_empty() => {
+                Some(format!("thread_0x{offset:x}"))
+            }
+            _ => self.symbol_at(addr),
+        })
     }
+}
+
+/// Names the calls compiled Java makes of a method the runtime describes
+/// at a known address: `(*DAT_6aa30ce0)(0x6aa30cc8,text)`, which runs the
+/// code that description has for the method and hands it the description,
+/// reads `java.lang.StringBuilder.append(text)`. Where the decompiler
+/// does not see the description handed over, the call is named all the
+/// same.
+fn name_java_calls(text: &str, mut method: impl FnMut(u64) -> Option<String>) -> String {
+    const CALL: &str = "(*DAT_";
+    const HANDS: &str = ")(";
+    let hex = |from: &str| -> Option<(u64, usize)> {
+        let digits = from.bytes().take_while(u8::is_ascii_hexdigit).count();
+        Some((u64::from_str_radix(&from[..digits], 16).ok()?, digits))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find(CALL) {
+        let (before, call) = rest.split_at(found);
+        out.push_str(before);
+        let named = (|| {
+            let (code, digits) = hex(&call[CALL.len()..])?;
+            let handed = call[CALL.len() + digits..].strip_prefix(HANDS)?;
+            let described = code.checked_sub(art::METHOD_ENTRY)?;
+            let name = method(described)?;
+            // The description, where it is the first thing handed over,
+            // is said by the name already.
+            let first = handed.strip_prefix("0x").and_then(|number| {
+                let (value, digits) = hex(number)?;
+                let after = &number[digits..];
+                match after.as_bytes().first()? {
+                    b',' if value == described => Some(&after[1..]),
+                    b')' if value == described => Some(after),
+                    _ => None,
+                }
+            });
+            Some((name, first.unwrap_or(handed)))
+        })();
+        match named {
+            Some((name, after)) => {
+                out.push_str(&name);
+                out.push('(');
+                rest = after;
+            }
+            None => {
+                out.push_str(CALL);
+                rest = &call[CALL.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn name_globals(text: &str, mut symbol_at: impl FnMut(u64) -> Option<String>) -> String {
@@ -214,7 +328,7 @@ impl Live<'_, '_> {
             return true;
         }
         let inside = addr..addr + len;
-        disasm::decode_all(Arch::NATIVE, &code, addr)
+        disasm::decode_all(self.arch, &code, addr)
             .into_iter()
             .any(|(_, insn)| match insn.kind {
                 InstructionKind::Return | InstructionKind::Invalid => true,
@@ -288,6 +402,15 @@ const MAX_SCANNED: u64 = 0x1_0000;
 
 impl Target for Live<'_, '_> {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+        if let Some(offset) = addr.checked_sub(THREAD).filter(|o| *o < THREAD_LEN) {
+            // What stands in for the thread holds what any thread's does.
+            let len = buf.len().min((THREAD_LEN - offset) as usize);
+            for (at, byte) in (offset..).zip(&mut buf[..len]) {
+                let word = self.thread.get(&(at & !7)).copied().unwrap_or(0);
+                *byte = word.to_le_bytes()[(at & 7) as usize];
+            }
+            return len;
+        }
         let got = self.memory.read(addr, buf).unwrap_or(0);
         unhide(&mut buf[..got], addr, self.hidden);
         got
@@ -346,7 +469,16 @@ impl Target for Live<'_, '_> {
             .iter()
             .filter(|region| region.readable() && !region.writable() && region.end > region.start)
             .map(|region| (region.start, region.end - 1))
+            .chain(self.thread.keys().map(|at| (THREAD + at, THREAD + at + 7)))
+            .chain(self.filled.iter().copied())
             .collect()
+    }
+
+    fn held(&mut self) -> Vec<(&'static str, u64)> {
+        match self.thread.is_empty() {
+            true => Vec::new(),
+            false => vec![(thread_register(self.arch), THREAD)],
+        }
     }
 }
 
@@ -392,16 +524,145 @@ fn spec() -> Result<&'static PathBuf, String> {
     .map_err(Clone::clone)
 }
 
-/// Decompiles the function `addr` lies in. `hidden` is the code that
-/// breakpoint traps stand in for.
+/// The addresses of its own code the Android runtime keeps for each thread
+/// of a Java program to call it by, by how far into its description of a
+/// thread each is. `hints` are threads by number, each with an address
+/// that may be that of its description.
+fn thread_entries(
+    memory: &ProcMem,
+    process: &mut Process<'_>,
+    hints: &[(i32, u64)],
+) -> BTreeMap<u64, u64> {
+    // The functions by name that what is at `thread` holds the addresses
+    // of: the runtime's description of a thread holds many, the C
+    // library's record of one, which looks alike, hardly any.
+    let entries = |process: &mut Process<'_>, thread: u64| {
+        let mut held = vec![0u8; THREAD_LEN as usize];
+        let got = memory.read(thread, &mut held).unwrap_or(0);
+        let words = held[..got]
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes")));
+        let found: BTreeMap<u64, u64> = (0..)
+            .step_by(8)
+            .zip(words)
+            .filter(|(_, to)| {
+                process.region_at(*to).is_some_and(is_code)
+                    && process.name_as_stored(*to).is_some_and(|s| s.offset == 0)
+            })
+            .collect();
+        (found.len() >= MIN_ENTRIES).then_some(found)
+    };
+    let hinted: Vec<u64> = hints
+        .iter()
+        .filter(|(tid, addr)| art::is_thread(memory, *addr, *tid))
+        .map(|(_, addr)| art::unmarked(*addr))
+        .collect();
+    if let Some(found) = hinted
+        .into_iter()
+        .find_map(|thread| entries(process, thread))
+    {
+        return found;
+    }
+    // Android names the memory a thread has its stack and its own storage
+    // in after the thread; the address is kept in that storage.
+    let storage: Vec<(i32, u64, u64)> = process
+        .regions()
+        .iter()
+        .filter_map(|region| {
+            let tid = region
+                .path
+                .strip_prefix("[anon:stack_and_tls:")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()?;
+            Some((tid, region.end - region.len().min(STORAGE), region.end))
+        })
+        .collect();
+    for (tid, start, end) in storage {
+        let mut top = vec![0u8; (end - start) as usize];
+        let got = memory.read(start, &mut top).unwrap_or(0);
+        let writable = |addr: u64| process.region_at(addr).is_some_and(|r| r.writable());
+        let described = art::threads_among(memory, &top[..got], tid, writable);
+        if let Some(found) = described
+            .into_iter()
+            .find_map(|thread| entries(process, thread))
+        {
+            return found;
+        }
+    }
+    BTreeMap::new()
+}
+
+/// The fewest addresses of functions the runtime's description of a
+/// thread holds; it holds some hundred.
+const MIN_ENTRIES: usize = 32;
+
+/// Whether what is mapped at `region` may be code to run.
+fn is_code(region: &droiddbg_proto::MapRegion) -> bool {
+    region.executable()
+}
+
+/// What the runtime has filled in of the methods, classes and texts the
+/// compiled Java code at `entry` uses, as first and last address of each
+/// stretch. Once filled in these do not change, and reading them as what
+/// they hold names the methods called and the things handed to them.
+fn filled_in(
+    memory: &ProcMem,
+    process: &mut Process<'_>,
+    art: &mut Art<'_, ProcMem>,
+    entry: u64,
+) -> Vec<(u64, u64)> {
+    let filled = process.filled(entry);
+    let read = |(start, end): (u64, u64)| {
+        let mut held = vec![0u8; end.saturating_sub(start).min(MAX_FILLED) as usize];
+        let got = memory.read(start, &mut held).unwrap_or(0);
+        held.truncate(got);
+        held
+    };
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    let mut add = |start: u64, len: u64| match found.last_mut() {
+        Some(last) if last.1 + 1 == start => last.1 += len,
+        _ => found.push((start, start + len - 1)),
+    };
+    for (slot, method) in (filled.methods.0..)
+        .step_by(8)
+        .zip(read(filled.methods).chunks_exact(8))
+    {
+        let method = u64::from_le_bytes(method.try_into().expect("eight bytes"));
+        if art.is_method_of_a_class(method) {
+            add(slot, 8);
+        }
+    }
+    for (slot, object) in (filled.objects.0..)
+        .step_by(4)
+        .zip(read(filled.objects).chunks_exact(4))
+    {
+        if object != [0; 4] {
+            add(slot, 4);
+        }
+    }
+    found
+}
+
+/// The most of what a file has the runtime fill in that is looked at.
+const MAX_FILLED: u64 = 0x100_0000;
+
+/// Decompiles the function `addr` lies in, as code for `arch`. `hidden` is
+/// the code that breakpoint traps stand in for. `threads` are stopped
+/// threads by number, each with what it holds in the register called
+/// [`THREAD_HINT`].
 pub fn decompile(
+    arch: Arch,
     memory: &ProcMem,
     hidden: &[(u64, Vec<u8>)],
     process: &mut Process<'_>,
+    threads: &[(i32, u64)],
     addr: u64,
 ) -> Result<Pseudocode, String> {
-    let arch = droiddbg_decomp::Arch::native()
-        .ok_or_else(|| "this processor is not one the decompiler knows".to_string())?;
+    let language = match arch {
+        Arch::Aarch64 => droiddbg_decomp::Arch::Aarch64,
+        Arch::X86_64 => droiddbg_decomp::Arch::X86_64,
+    };
     // Of the starts a symbol and the unwind table give, the nearer one: a
     // stripped file's symbols are few, and far from most of its code.
     let by_symbol = process.name(addr).map(|s| addr - s.offset);
@@ -409,18 +670,33 @@ pub fn decompile(
     let entry = by_symbol.max(by_unwind).unwrap_or(addr);
     let symbol = process.name(entry).filter(|s| s.offset == 0);
     let slots = process.imports(entry);
+    let mut art = Art::new(memory);
+    let java = process
+        .region_at(entry)
+        .is_some_and(|region| is_compiled_java(&region.path));
+    let (thread, filled) = match java {
+        true => (
+            thread_entries(memory, process, threads),
+            filled_in(memory, process, &mut art, entry),
+        ),
+        false => Default::default(),
+    };
     let mut live = Live {
+        arch,
         memory,
         hidden,
         process,
         imports: HashMap::new(),
+        art,
+        thread,
+        filled,
     };
     for (slot, name) in slots {
         if let Some(found) = live.pointer_at(slot).filter(|found| *found != 0) {
             live.imports.entry(found).or_insert(name);
         }
     }
-    let text = droiddbg_decomp::decompile(spec()?, arch, entry, &mut live)?;
+    let text = droiddbg_decomp::decompile(spec()?, language, entry, &mut live)?;
     let text = live.annotate(&without_noise(&text));
     Ok(Pseudocode {
         entry,
@@ -431,7 +707,31 @@ pub fn decompile(
 
 #[cfg(test)]
 mod tests {
-    use super::{name_globals, without_noise};
+    use super::{name_globals, name_java_calls, without_noise};
+
+    #[test]
+    fn a_call_of_a_java_method_goes_by_its_name() {
+        let method = |addr: u64| match addr {
+            0x6aa30cc8 => Some("java.lang.StringBuilder.append".to_string()),
+            0x6f51a0c8 => Some("java.lang.StringBuilder.<init>".to_string()),
+            _ => None,
+        };
+        let text = "  uVar1 = (*DAT_6aa30ce0)(0x6aa30cc8,0x6a71d8e0);\n  \
+                    (*DAT_6aa30ce0)(0x6aa30cc8);\n  \
+                    (*DAT_6f51a0e0)();\n  \
+                    (*DAT_6f51a0e0)(uVar1,0x10);\n  \
+                    (*DAT_6aa30ce0)(0x6aa30cc9,1);\n  \
+                    (*DAT_70000000)(0x6aa30cc8);";
+        assert_eq!(
+            name_java_calls(text, method),
+            "  uVar1 = java.lang.StringBuilder.append(0x6a71d8e0);\n  \
+             java.lang.StringBuilder.append();\n  \
+             java.lang.StringBuilder.<init>();\n  \
+             java.lang.StringBuilder.<init>(uVar1,0x10);\n  \
+             java.lang.StringBuilder.append(0x6aa30cc9,1);\n  \
+             (*DAT_70000000)(0x6aa30cc8);"
+        );
+    }
 
     #[test]
     fn globals_go_by_symbol_or_by_address() {

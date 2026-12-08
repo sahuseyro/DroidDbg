@@ -58,6 +58,14 @@ pub trait Target {
         Vec::new()
     }
 
+    /// Registers whose value on entering the function is known, by the
+    /// name the processor description gives each. Code written to a
+    /// convention that keeps a register for one thing, as compiled Java
+    /// keeps one for its thread, is read with that thing in its place.
+    fn held(&mut self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
     /// Whether the function at `addr` ever returns to its caller. After a
     /// call to one that does not, such as `abort`, nothing runs: taking the
     /// code that follows for more of the function garbles it.
@@ -112,6 +120,7 @@ extern "C" {
         constant: *const u64,
         ranges: c_int,
         declared: *const c_char,
+        held: *const c_char,
         syscalls: u64,
         read: ReadFn,
         name: NameFn,
@@ -321,6 +330,13 @@ fn in_this_process(
         .filter(|(first, last)| first <= last)
         .flat_map(|(first, last)| [first, last])
         .collect();
+    // One register to a line: its name, and its value in hexadecimal.
+    let held: String = target
+        .held()
+        .into_iter()
+        .map(|(register, value)| format!("{register} {value:x}\n"))
+        .collect();
+    let held = CString::new(held).expect("register names hold no NUL");
     let mut out: *mut c_char = std::ptr::null_mut();
     // SAFETY: the strings and `target` outlive the call, the callbacks match
     // what the C side declares, and `out` receives a string to free.
@@ -332,6 +348,7 @@ fn in_this_process(
             constant.as_ptr(),
             (constant.len() / 2) as c_int,
             DECLARATIONS.as_ptr().cast(),
+            held.as_ptr(),
             SYSCALLS,
             read_target,
             name_target,

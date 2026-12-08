@@ -55,6 +55,27 @@ struct Module {
     /// The slots the loader fills with the address of something another
     /// file defines, and the name it looks that up by.
     imports: Vec<(u64, Box<str>)>,
+    /// Where a file of compiled Java code has the runtime fill things in.
+    filled: Filled,
+}
+
+/// The stretches of memory in which the Android runtime fills in, as a
+/// program first uses them, what its compiled Java code works with: the
+/// methods it calls, a word each, and the classes and texts it names, half
+/// a word each. Each is given by its first address and the one after its
+/// last, and is empty in a file that is not compiled Java.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Filled {
+    pub methods: (u64, u64),
+    pub objects: (u64, u64),
+}
+
+/// The stretch the dynamic symbol called `name` covers.
+fn stretch(file: &object::File, name: &str) -> (u64, u64) {
+    file.dynamic_symbols()
+        .find(|symbol| symbol.name() == Ok(name))
+        .map(|symbol| (symbol.address(), symbol.address() + symbol.size()))
+        .unwrap_or_default()
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -287,6 +308,10 @@ impl Module {
             symbols,
             functions,
             imports,
+            filled: Filled {
+                methods: stretch(&file, "oatbssmethods"),
+                objects: stretch(&file, "oatbssroots"),
+            },
         })
     }
 
@@ -535,6 +560,27 @@ impl Process<'_> {
                 Some((mapped.start + (file_offset - mapped.offset), demangle(name)))
             })
             .collect()
+    }
+
+    /// Where the file of compiled Java code mapped at `addr` has the
+    /// runtime fill things in, as addresses in the target.
+    pub fn filled(&mut self, addr: u64) -> Filled {
+        let found = (|| {
+            let region = self.region_at(addr)?.clone();
+            let (base, module) = self.module(&region)?;
+            let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+            // That memory is not in the file: it lies as far from the
+            // code as the file says, wherever the code was put.
+            let moved = addr.wrapping_sub(module.vaddr_at(offset)?);
+            let placed =
+                |(start, end): (u64, u64)| (start.wrapping_add(moved), end.wrapping_add(moved));
+            let filled = module.filled;
+            Some(Filled {
+                methods: placed(filled.methods),
+                objects: placed(filled.objects),
+            })
+        })();
+        found.unwrap_or_default()
     }
 
     /// How many bytes the function that starts at exactly `addr` is long,

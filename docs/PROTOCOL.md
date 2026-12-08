@@ -202,7 +202,22 @@ the processor's operation, `CallSupervisor` or `syscall`. An address that
 holds a text is written as that text, a global
 variable by its symbol or as `DAT_` and its address.
 A function that ends by jumping to the start of another calls it and
-returns what it answers. It needs no attach, and fails with `internal`
+returns what it answers.
+
+In code the Android runtime compiled from Java (a file ending in `.odex`
+or `.oat`), what the runtime has already looked up is read as what it is:
+a call through a method's description is a call of
+`java.lang.StringBuilder.append`, the address of a class is `Foo.class`,
+of a Java string its text, of a method `&` and its name. Calls into the
+runtime go by its name for them (`art_quick_alloc_object_initialized_tlab`)
+and what else the code reads of its thread is `thread_` and how far into
+the thread's description it lies. A method or class the process has not
+used yet has not been looked up and stays an address. The runtime's own
+functions are named once a thread's description is found: on arm64 from
+the registers of a stopped thread or, without attach, from the threads'
+stacks; on x86-64 only from a stopped thread of an attached session.
+
+It needs no attach, and fails with `internal`
 where the code cannot be made sense of or the decompiler is not done with
 it in 30 seconds; the work is done in a process of its own, so that neither
 that nor a failure of the decompiler itself touches the daemon.

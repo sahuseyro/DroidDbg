@@ -104,6 +104,12 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
   not read on past a call that never returns. A system call is shown as the
   call it is, `sys_openat(dirfd, pathname, flags, mode)`, with its arguments
   and its answer
+- Compiled Java read with its own names: in the code the Android runtime
+  makes of an app's Java (`.odex`, `.oat`), a call is the method it calls,
+  `java.lang.StringBuilder.append(...)`, a class is `Foo.class`, a Java
+  string is its text, and calls into the runtime go by the runtime's name
+  for them, such as `art_quick_alloc_object_initialized_tlab`. A method the
+  app has not used yet has no name to show
 - Symbols from everywhere a file keeps them: its symbol tables, the
   compressed table Android's system libraries set aside for debuggers
   (`.gnu_debugdata`), and imports listed in Android's packed relocations
@@ -241,7 +247,9 @@ tools and shows how to point it at a phone.
 - [x] Pseudocode view from the Ghidra decompiler
 - [ ] Start an app suspended, before its first instruction
 - [ ] Configurable signal handling
-- [ ] Java/ART layer
+- [x] Names of Java methods, classes and strings in compiled Java code
+- [ ] Java/ART layer: method signatures, Java call stack, breakpoints by
+      method name
 - [ ] Scripting
 
 ## Requirements
