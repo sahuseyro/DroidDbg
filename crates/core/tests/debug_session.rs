@@ -143,6 +143,28 @@ fn stops_on_reported_signal_and_passes_it_on() {
 }
 
 #[test]
+fn step_delivers_a_handled_signal_instead_of_reporting_it() {
+    let child = Command::new("sh")
+        .args(["-c", "trap : USR1; while :; do :; done"])
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    std::thread::sleep(Duration::from_millis(100));
+    let target = Target(child);
+    let pid = target.pid();
+    let session = Session::attach(pid, no_events()).unwrap();
+
+    // The signal waits for the stopped shell and arrives with its next step.
+    send_signal(pid, 10);
+    for _ in 0..50 {
+        let stop = session.step(pid).unwrap();
+        assert_eq!(stop.reason, StopReason::Trap, "{stop:?}");
+        assert_eq!(stop.signal, 0);
+    }
+    session.detach().unwrap();
+}
+
+#[test]
 fn attach_to_missing_process_fails() {
     assert!(matches!(
         Session::attach(i32::MAX, no_events()),

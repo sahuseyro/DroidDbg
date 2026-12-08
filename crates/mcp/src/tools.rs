@@ -281,7 +281,8 @@ fn region_label(region: &MapRegion, addr: u64) -> String {
 fn reason_text(stop: &StopInfo) -> String {
     match stop.reason {
         StopReason::Interrupt => "paused".into(),
-        StopReason::Trap => "step finished".into(),
+        // Also how run_to, step over and step out end.
+        StopReason::Trap => "arrived, step or run finished".into(),
         StopReason::Breakpoint => "breakpoint".into(),
         StopReason::Watchpoint => match stop.addr {
             Some(addr) => format!("watchpoint on {} was accessed", hex(addr)),

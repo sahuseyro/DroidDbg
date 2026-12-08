@@ -201,7 +201,7 @@ fn a_debugging_session_through_tools() {
     assert!(mcp.ok("disassemble", json!({"pid": pid})).contains("=>"));
 
     let stepped = mcp.ok("step", json!({"pid": pid, "count": 5}));
-    assert!(stepped.contains("step finished"), "{stepped}");
+    assert!(stepped.contains("step or run finished"), "{stepped}");
 
     // The shell loops, so a breakpoint where it was is reached again.
     mcp.ok("set_breakpoint", json!({"pid": pid, "address": pc}));

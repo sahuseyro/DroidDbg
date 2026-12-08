@@ -1365,6 +1365,14 @@ impl Engine {
                     reason: StopReason::Interrupt,
                     ..
                 } => continue,
+                // A signal the program handles itself arrived instead of
+                // the step. Step again with it: that delivers it, and the
+                // step ends on the first instruction of its handler, or
+                // after the next instruction if it is ignored.
+                Outcome::Stop {
+                    reason: StopReason::Signal,
+                    signal,
+                } if !REPORTED_SIGNALS.contains(&signal) => continue,
                 Outcome::Stop { reason, signal } => return Ok(self.stop_info(tid, reason, signal)),
             }
         }
