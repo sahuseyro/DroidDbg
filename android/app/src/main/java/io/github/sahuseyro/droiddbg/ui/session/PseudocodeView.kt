@@ -132,7 +132,7 @@ internal fun colourC(text: String): AnnotatedString = buildAnnotatedString {
 @Composable
 internal fun PseudocodeView(vm: SessionViewModel, shown: Pseudocode, modifier: Modifier) {
     val clipboard = LocalClipboardManager.current
-    val name = vm.labelAt(shown.entry) ?: shown.symbol?.name ?: "sub_${shown.entry.toString(16)}"
+    val name = vm.labelAt(shown.entry) ?: shown.symbol?.name ?: "FUN_${shown.entry.toString(16)}"
     Column(modifier) {
         Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).height(52.dp),

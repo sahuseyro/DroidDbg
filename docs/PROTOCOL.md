@@ -190,8 +190,13 @@ neither covers `addr`, it is taken for the first instruction. `symbol` is
 left out when no symbol starts at `entry`. The text is the Ghidra
 decompiler's reading of the machine code: variable names and types are its
 guesses. Functions it calls are named where a symbol starts at their
-address, also through the stubs and address tables calls into other
-libraries go by, and an address that holds a text is written as that text.
+address, and by the name the file imports them under, also through the
+stubs and address tables calls into other libraries go by; the rest are
+`FUN_` and their address. Well-known functions of the C library are called
+as they are declared, and nothing follows a call to a function that never
+returns: one known for it, such as `abort`, or one whose code has no way
+back. An address that holds a text is written as that text, a global
+variable by its symbol or as `DAT_` and its address.
 It needs no attach, and fails with `internal` where the code cannot be
 made sense of.
 

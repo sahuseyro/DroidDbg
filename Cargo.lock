@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "droiddbg-proto",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "cpp_demangle",
  "droiddbg-proto",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-decomp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "cc",
  "libz-sys",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-mcp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "droiddbg-proto",
  "droiddbgd",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-proto"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbgd"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "droiddbg-core",
  "droiddbg-decomp",

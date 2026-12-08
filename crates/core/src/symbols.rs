@@ -13,7 +13,10 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef};
-use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
+use object::{
+    Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget,
+    SymbolKind,
+};
 
 use crate::{procfs, Result};
 
@@ -47,6 +50,9 @@ struct Module {
     /// table has them. A file stripped of its symbols still says this much.
     /// The end equals the start where the table does not give it.
     functions: Vec<(u64, u64)>,
+    /// The slots the loader fills with the address of something another
+    /// file defines, and the name it looks that up by.
+    imports: Vec<(u64, Box<str>)>,
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -142,10 +148,24 @@ impl Module {
         });
         symbols.dedup_by_key(|s| s.addr);
         let functions = function_ranges(&file);
+        let imports = file
+            .dynamic_relocations()
+            .into_iter()
+            .flatten()
+            .filter_map(|(slot, relocation)| {
+                let RelocationTarget::Symbol(index) = relocation.target() else {
+                    return None;
+                };
+                let name = file.dynamic_symbol_table()?.symbol_by_index(index).ok()?;
+                let name = name.name().ok().filter(|name| !name.is_empty())?;
+                Some((slot, name.into()))
+            })
+            .collect();
         Some(Module {
             segments,
             symbols,
             functions,
+            imports,
         })
     }
 
@@ -360,6 +380,50 @@ impl Process<'_> {
         Some(addr - (vaddr - module.function_start(vaddr)?))
     }
 
+    /// What the file mapped at `addr` takes from other files: where in
+    /// memory the loader put each address, and the name it went by. This
+    /// names a call for what its author called, also when the function that
+    /// answers to the name is one of several the loader chose from.
+    pub fn imports(&mut self, addr: u64) -> Vec<(u64, String)> {
+        let Some(region) = self.region_at(addr).cloned() else {
+            return Vec::new();
+        };
+        let Some((base, module)) = self.module(&region) else {
+            return Vec::new();
+        };
+        module
+            .imports
+            .iter()
+            .filter_map(|(slot, name)| {
+                let file_offset = module.offset_of(*slot)? + base;
+                let mapped = self.regions.iter().find(|r| {
+                    r.path == region.path
+                        && file_offset >= r.offset
+                        && file_offset - r.offset < r.len()
+                })?;
+                Some((mapped.start + (file_offset - mapped.offset), demangle(name)))
+            })
+            .collect()
+    }
+
+    /// How many bytes the function that starts at exactly `addr` is long,
+    /// where its symbol or the unwind table gives that.
+    pub fn function_len(&mut self, addr: u64) -> Option<u64> {
+        let region = self.region_at(addr)?.clone();
+        let (base, module) = self.module(&region)?;
+        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+        let vaddr = module.vaddr_at(offset)?;
+        let by_symbol = module
+            .lookup(vaddr)
+            .filter(|(symbol, offset)| *offset == 0 && symbol.size > 0)
+            .map(|(symbol, _)| symbol.size);
+        by_symbol.or_else(|| {
+            let index = module.functions.partition_point(|f| f.0 < vaddr);
+            let &(start, end) = module.functions.get(index)?;
+            (start == vaddr && end > start).then(|| end - start)
+        })
+    }
+
     /// Symbols whose name contains `query`, best matches first. A query
     /// with `::` in it matches when every part is in the name, which is how
     /// a mangled C++ name holds them.
@@ -470,8 +534,33 @@ mod tests {
         // The same for a library, and nothing for memory that is no file's.
         let getpid = libc::getpid as *const () as u64;
         assert_eq!(process.function_start(getpid + 2), Some(getpid));
+        // How long each is, is known as well, but only from its start.
+        assert!(process.function_len(start).is_some_and(|len| len > 8));
+        assert!(process.function_len(getpid).is_some_and(|len| len > 2));
+        assert_eq!(process.function_len(start + 5), None);
         let local = 0u8;
         assert_eq!(process.function_start(&local as *const u8 as u64), None);
+    }
+
+    #[test]
+    fn imports_are_listed_by_the_name_asked_for() {
+        let me = std::process::id() as i32;
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+
+        // This program takes its C library from another file.
+        let here = imports_are_listed_by_the_name_asked_for as *const () as u64;
+        let imports = process.imports(here);
+        let (slot, _) = imports
+            .iter()
+            .find(|(_, name)| name == "getpid" || name == "malloc" || name == "memcpy")
+            .unwrap_or_else(|| panic!("{imports:?}"));
+        // The loader has put an address of the library there.
+        // SAFETY: the slot is a pointer in this program's own tables.
+        let filled = unsafe { *(*slot as *const u64) };
+        assert!(process.region_at(filled).is_some(), "{filled:#x}");
+        let local = 0u8;
+        assert!(process.imports(&local as *const u8 as u64).is_empty());
     }
 
     #[test]

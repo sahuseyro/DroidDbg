@@ -71,6 +71,12 @@ enum Action {
         #[arg(default_value_t = 24)]
         count: u32,
     },
+    /// Read the function an address lies in back as C
+    Decompile {
+        pid: i32,
+        #[arg(value_parser = parse_u64)]
+        addr: u64,
+    },
     /// Find symbols by name
     Symbols {
         pid: i32,
@@ -249,6 +255,21 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
                     };
                     println!("{:016x}  {hex:<22} {}{target}", insn.addr, insn.text);
                 }
+            }
+        }
+        Action::Decompile { pid, addr } => {
+            let cmd = Command::Decompile { pid, addr };
+            if let Reply::Pseudocode {
+                entry,
+                symbol,
+                text,
+            } = client.call(cmd, &[])?.msg
+            {
+                match symbol {
+                    Some(symbol) => println!("// {}!{} at {entry:#x}", symbol.module, symbol.name),
+                    None => println!("// at {entry:#x}"),
+                }
+                println!("{text}");
             }
         }
         Action::Symbols { pid, query, max } => {

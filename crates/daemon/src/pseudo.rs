@@ -1,5 +1,6 @@
 //! A function of the target read back as C.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -41,6 +42,9 @@ struct Live<'a, 'p> {
     memory: &'a ProcMem,
     hidden: &'a [(u64, Vec<u8>)],
     process: &'a mut Process<'p>,
+    /// The names by which the file being read takes things from other
+    /// files, by the address the loader found for each.
+    imports: HashMap<u64, String>,
 }
 
 impl Live<'_, '_> {
@@ -51,6 +55,10 @@ impl Live<'_, '_> {
 
     /// The name of the symbol that starts at exactly `addr`.
     fn symbol_at(&mut self, addr: u64) -> Option<String> {
+        // What the function's own file imports goes by the name it asked for.
+        if let Some(name) = self.imports.get(&addr) {
+            return Some(name.clone());
+        }
         let symbol = self.process.name(addr)?;
         (symbol.offset == 0).then_some(symbol.name)
     }
@@ -131,9 +139,138 @@ impl Live<'_, '_> {
             }
         }
         out.push_str(&text[copied..]);
+        self.name_globals(&out)
+    }
+
+    /// Gives the variables the decompiler names by type and address, such
+    /// as `pcRam000055ad068ff450`, the symbol at that address, or the short
+    /// `DAT_55ad068ff450` Ghidra itself writes for data that has none.
+    fn name_globals(&mut self, text: &str) -> String {
+        name_globals(text, |addr| self.symbol_at(addr))
+    }
+}
+
+fn name_globals(text: &str, mut symbol_at: impl FnMut(u64) -> Option<String>) -> String {
+    {
+        const DIGITS: usize = 16;
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut pos = 0;
+        while let Some(found) = text[pos..].find("Ram") {
+            let digits = pos + found + 3;
+            pos = digits;
+            let end = digits + DIGITS;
+            let Some(Ok(addr)) = text
+                .get(digits..end)
+                .map(|hex| u64::from_str_radix(hex, 16))
+            else {
+                continue;
+            };
+            // The letters in front say what type the decompiler took it for.
+            let start = bytes[..digits - 3]
+                .iter()
+                .rposition(|b| !(b.is_ascii_lowercase() || *b == b'_'))
+                .map_or(0, |before| before + 1);
+            let whole = |at: Option<&u8>| !at.is_some_and(|b| b.is_ascii_alphanumeric());
+            if start < copied
+                || !whole(start.checked_sub(1).map(|i| &bytes[i]))
+                || !whole(bytes.get(end))
+            {
+                continue;
+            }
+            out.push_str(&text[copied..start]);
+            match symbol_at(addr) {
+                Some(name) => out.push_str(&name),
+                None => out.push_str(&format!("DAT_{addr:x}")),
+            }
+            copied = end;
+            pos = end;
+        }
+        out.push_str(&text[copied..]);
         out
     }
 }
+
+impl Live<'_, '_> {
+    /// Whether the code of the function at `addr` has a way back to its
+    /// caller: a return, or a jump out of itself to something that may
+    /// return in its place. Without either it can only end in a call to
+    /// something that never returns, or not at all.
+    fn has_a_way_back(&mut self, addr: u64) -> bool {
+        let Some(len) = self.process.function_len(addr) else {
+            return true;
+        };
+        if len > MAX_SCANNED {
+            return true;
+        }
+        let mut code = vec![0u8; len as usize];
+        if self.read(addr, &mut code) != code.len() {
+            return true;
+        }
+        let inside = addr..addr + len;
+        disasm::decode_all(Arch::NATIVE, &code, addr)
+            .into_iter()
+            .any(|(_, insn)| match insn.kind {
+                InstructionKind::Return | InstructionKind::Invalid => true,
+                InstructionKind::Jump | InstructionKind::Branch => {
+                    !insn.target.is_some_and(|to| inside.contains(&to))
+                        || insn.takes == Takes::Pointer
+                }
+                InstructionKind::Call | InstructionKind::Other => false,
+            })
+    }
+}
+
+/// Functions of the C library and the C++ runtime that never return.
+const NEVER_RETURN: &[&str] = &[
+    "abort",
+    "exit",
+    "_exit",
+    "_Exit",
+    "quick_exit",
+    "longjmp",
+    "_longjmp",
+    "siglongjmp",
+    "pthread_exit",
+    "err",
+    "errx",
+    "__assert",
+    "__assert2",
+    "__assert_fail",
+    "__assert_rtn",
+    "__stack_chk_fail",
+    "__fortify_fatal",
+    "__libc_fatal",
+    "__android_log_assert",
+    "__cxa_throw",
+    "__cxa_rethrow",
+    "__cxa_bad_cast",
+    "__cxa_bad_typeid",
+    "__cxa_pure_virtual",
+    "__cxa_call_unexpected",
+    "_Unwind_Resume",
+    "std::terminate",
+    "std::unexpected",
+    "std::__throw_bad_alloc",
+    "std::__throw_length_error",
+    "std::__throw_out_of_range",
+    "std::__throw_logic_error",
+    "std::__throw_bad_function_call",
+    "std::__ndk1::__throw_length_error",
+    "std::__ndk1::__throw_out_of_range",
+    "std::__ndk1::__throw_bad_function_call",
+    "core::panicking::panic",
+    "core::panicking::panic_fmt",
+    "core::panicking::panic_bounds_check",
+    "core::option::unwrap_failed",
+    "core::result::unwrap_failed",
+    "std::process::exit",
+    "std::process::abort",
+];
+
+/// The longest function whose code is read to see whether it returns.
+const MAX_SCANNED: u64 = 0x1_0000;
 
 impl Target for Live<'_, '_> {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> usize {
@@ -148,6 +285,18 @@ impl Target for Live<'_, '_> {
         }
         let target = self.stub_target(addr)?;
         self.symbol_at(target)
+    }
+
+    fn returns(&mut self, addr: u64) -> bool {
+        // What is called through a stub is the function it leads to.
+        let addr = match self.symbol_at(addr) {
+            Some(_) => addr,
+            None => self.stub_target(addr).unwrap_or(addr),
+        };
+        match self.symbol_at(addr) {
+            Some(name) if NEVER_RETURN.contains(&name.as_str()) => false,
+            _ => self.has_a_way_back(addr),
+        }
     }
 
     fn constant(&mut self) -> Vec<(u64, u64)> {
@@ -218,11 +367,18 @@ pub fn decompile(
     let by_unwind = process.function_start(addr);
     let entry = by_symbol.max(by_unwind).unwrap_or(addr);
     let symbol = process.name(entry).filter(|s| s.offset == 0);
+    let slots = process.imports(entry);
     let mut live = Live {
         memory,
         hidden,
         process,
+        imports: HashMap::new(),
     };
+    for (slot, name) in slots {
+        if let Some(found) = live.pointer_at(slot).filter(|found| *found != 0) {
+            live.imports.entry(found).or_insert(name);
+        }
+    }
     let text = droiddbg_decomp::decompile(spec()?, arch, entry, &mut live)?;
     let text = live.annotate(&without_noise(&text));
     Ok(Pseudocode {
@@ -234,7 +390,22 @@ pub fn decompile(
 
 #[cfg(test)]
 mod tests {
-    use super::without_noise;
+    use super::{name_globals, without_noise};
+
+    #[test]
+    fn globals_go_by_symbol_or_by_address() {
+        let text = "  pcVar1 = pcRam000055ad068ff450;\n  \
+                    uRam000055ad068ff458._4_4_ = 1;\n  \
+                    return _iRam000055ad068ff460 + program0x1;";
+        let named = name_globals(text, |addr| {
+            (addr == 0x55ad068ff450).then(|| "stackp".into())
+        });
+        assert_eq!(
+            named,
+            "  pcVar1 = stackp;\n  DAT_55ad068ff458._4_4_ = 1;\n  \
+             return DAT_55ad068ff460 + program0x1;"
+        );
+    }
 
     #[test]
     fn remarks_about_the_decompilers_own_work_are_dropped() {

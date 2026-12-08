@@ -99,7 +99,9 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Pseudocode: a function read back as C by the Ghidra decompiler, which is
   built into the daemon, with the functions it calls named and its strings
   shown. Works on code stripped of its symbols, whose functions are found
-  through the unwind tables
+  through the unwind tables. Library calls take their names from the import
+  table and their arguments from the C library's declarations, and code is
+  not read on past a call that never returns
 - Clean detach when a client disconnects
 
 In the app:
@@ -201,6 +203,7 @@ cd /data/local/tmp
 ./droiddbg regs 12345
 ./droiddbg symbols 12345 malloc
 ./droiddbg disasm 12345 0x7b2c4d1000 32
+./droiddbg decompile 12345 0x7b2c4d1000
 ```
 
 The same commands work on a desktop Linux machine, which is how the engine

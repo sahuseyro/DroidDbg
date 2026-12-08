@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -22,6 +23,8 @@ typedef int (*ddbg_read_fn)(void *ctx, uint64_t addr, uint8_t *buf, int size);
 // Writes the name of the function at `addr` into `buf` and returns its
 // length, or 0 when it has none.
 typedef int (*ddbg_name_fn)(void *ctx, uint64_t addr, char *buf, int cap);
+// Returns 0 when the function at `addr` never returns to its caller.
+typedef int (*ddbg_returns_fn)(void *ctx, uint64_t addr);
 }
 
 namespace {
@@ -99,9 +102,51 @@ char *copy(const std::string &text) {
   return out;
 }
 
+// What is declared about types and well-known functions, read once.
+struct Declarations {
+  // Type definitions, in the order they were given.
+  std::vector<std::string> types;
+  // The declaration of each function, by its name.
+  std::map<std::string, std::string> functions;
+};
+
+// Sorts the lines of `text`, one C declaration each, into `Declarations`.
+// A function's line starts with `extern` and names it before the first `(`.
+const Declarations &declarations(const char *text) {
+  static Declarations parsed;
+  static std::once_flag once;
+  std::call_once(once, [&] {
+    std::istringstream lines(text ? text : "");
+    std::string line;
+    while (std::getline(lines, line)) {
+      if (line.compare(0, 8, "typedef ") == 0) {
+        parsed.types.push_back(line);
+      } else if (line.compare(0, 7, "extern ") == 0) {
+        size_t end = line.find('(');
+        if (end == std::string::npos) continue;
+        size_t start = end;
+        while (start > 0 && (isalnum(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '_')) --start;
+        parsed.functions[line.substr(start, end - start)] = line;
+      }
+    }
+  });
+  return parsed;
+}
+
+// Tells the decompiler one declaration. One it cannot use is left out:
+// the function it is about is then read without it, as any other.
+void declare(Architecture &arch, const std::string &line) {
+  try {
+    std::istringstream s(line);
+    parse_C(&arch, s);
+  } catch (const LowlevelError &) {
+  } catch (const DecoderError &) {
+  }
+}
+
 std::string decompile(const char *specdir, const char *language, uint64_t entry,
-                      const uint64_t *constant, int ranges,
-                      ddbg_read_fn read, ddbg_name_fn name, void *ctx) {
+                      const uint64_t *constant, int ranges, const char *declared,
+                      ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns, void *ctx) {
   std::call_once(started, [&] {
     std::vector<std::string> paths{specdir};
     startDecompilerLibrary(paths);
@@ -134,17 +179,34 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     return text;
   };
 
+  const Declarations &known = declarations(declared);
+  for (const std::string &type : known.types) declare(arch, type);
+
+  // Makes the function at `addr` known: by its name, or as Ghidra would
+  // call one without, with what is known of how it is called and whether
+  // it ever comes back.
   Scope *global = arch.symboltab->getGlobalScope();
+  auto add = [&](const Address &addr) {
+    std::ostringstream fallback;
+    fallback << "FUN_" << std::hex << addr.getOffset();
+    std::string text = named(addr.getOffset(), fallback.str().c_str());
+    Funcdata *made = global->addFunction(addr, text)->getFunction();
+    auto found = known.functions.find(text);
+    if (found != known.functions.end()) declare(arch, found->second);
+    if (returns && !returns(ctx, addr.getOffset())) made->getFuncProto().setNoReturn(true);
+    return made;
+  };
+
   Address at(arch.getDefaultCodeSpace(), entry);
-  std::ostringstream fallback;
-  fallback << "sub_" << std::hex << entry;
-  Funcdata *fd = global->addFunction(at, named(entry, fallback.str().c_str()))->getFunction();
+  Funcdata *fd = add(at);
+  // Whether it returns shows in its own code.
+  fd->getFuncProto().setNoReturn(false);
 
   Action *action = arch.allacts.getCurrent();
   action->reset(*fd);
   action->perform(*fd);
 
-  // Name what it calls, then decompile again so the names are used.
+  // Make known what it calls, then decompile again with that knowledge.
   bool added = false;
   for (int4 i = 0; i < fd->numCalls(); ++i) {
     FuncCallSpecs *call = fd->getCallSpecs(i);
@@ -157,9 +219,7 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     }
     if (callee.getSpace() != arch.getDefaultCodeSpace()) continue;
     if (global->queryFunction(callee) != nullptr) continue;
-    std::string text = named(callee.getOffset(), "");
-    if (text.empty()) continue;
-    global->addFunction(callee, text);
+    add(callee);
     added = true;
   }
   if (added) {
@@ -179,14 +239,18 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
 extern "C" {
 
 // Decompiles the function at `entry`. `constant` holds `ranges` pairs of
-// first and last address of memory that does not change. Returns 0 and the
-// C text in `*out`, or 1 and what went wrong in `*out`. Either is freed
-// with ddbg_free. Not safe to call from two threads at once.
+// first and last address of memory that does not change. `declared` holds C
+// declarations of types and well-known functions, one to a line; the one
+// given first is used from then on. Returns 0 and the C text in `*out`, or
+// 1 and what went wrong in `*out`. Either is freed with ddbg_free. Not safe
+// to call from two threads at once.
 int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
-                   const uint64_t *constant, int ranges,
-                   ddbg_read_fn read, ddbg_name_fn name, void *ctx, char **out) {
+                   const uint64_t *constant, int ranges, const char *declared,
+                   ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns,
+                   void *ctx, char **out) {
   try {
-    *out = copy(decompile(specdir, language, entry, constant, ranges, read, name, ctx));
+    *out = copy(
+        decompile(specdir, language, entry, constant, ranges, declared, read, name, returns, ctx));
     return 0;
   } catch (const LowlevelError &e) {
     *out = copy(e.explain);

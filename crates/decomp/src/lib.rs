@@ -56,10 +56,22 @@ pub trait Target {
     fn constant(&mut self) -> Vec<(u64, u64)> {
         Vec::new()
     }
+
+    /// Whether the function at `addr` ever returns to its caller. After a
+    /// call to one that does not, such as `abort`, nothing runs: taking the
+    /// code that follows for more of the function garbles it.
+    fn returns(&mut self, _addr: u64) -> bool {
+        true
+    }
 }
+
+/// How well-known functions of the C library are called, and the types
+/// they use: what lets a call be shown with the arguments it really has.
+const DECLARATIONS: &str = concat!(include_str!("declarations.h"), "\0");
 
 type ReadFn = unsafe extern "C" fn(*mut c_void, u64, *mut u8, c_int) -> c_int;
 type NameFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_char, c_int) -> c_int;
+type ReturnsFn = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
 
 extern "C" {
     fn ddbg_decompile(
@@ -68,8 +80,10 @@ extern "C" {
         entry: u64,
         constant: *const u64,
         ranges: c_int,
+        declared: *const c_char,
         read: ReadFn,
         name: NameFn,
+        returns: ReturnsFn,
         ctx: *mut c_void,
         out: *mut *mut c_char,
     ) -> c_int;
@@ -117,6 +131,12 @@ unsafe extern "C" fn name_target(
     len as c_int
 }
 
+unsafe extern "C" fn returns_target(ctx: *mut c_void, addr: u64) -> c_int {
+    // SAFETY: as in `read_target`.
+    let target = unsafe { &mut *(ctx as *mut &mut dyn Target) };
+    catch_unwind(AssertUnwindSafe(|| target.returns(addr))).map_or(1, c_int::from)
+}
+
 /// The decompiler keeps state of its own between calls.
 static ENGINE: Mutex<()> = Mutex::new(());
 
@@ -152,8 +172,10 @@ pub fn decompile(
             entry,
             constant.as_ptr(),
             (constant.len() / 2) as c_int,
+            DECLARATIONS.as_ptr().cast(),
             read_target,
             name_target,
+            returns_target,
             &mut target as *mut &mut dyn Target as *mut c_void,
             &mut out,
         )
@@ -229,6 +251,8 @@ mod tests {
         base: u64,
         code: &'static [u8],
         names: &'static [(u64, &'static str)],
+        /// The address of a function that never returns, if any.
+        aborts: Option<u64>,
     }
 
     impl Target for Image {
@@ -249,6 +273,10 @@ mod tests {
                 .iter()
                 .find(|(at, _)| *at == addr)
                 .map(|(_, name)| name.to_string())
+        }
+
+        fn returns(&mut self, addr: u64) -> bool {
+            self.aborts != Some(addr)
         }
     }
 
@@ -313,6 +341,7 @@ mod tests {
             base: BASE,
             code,
             names,
+            aborts: None,
         };
         let c = decompile(&bundled(), arch, entry, &mut image).unwrap();
         println!("{c}");
@@ -339,12 +368,58 @@ mod tests {
         }
     }
 
+    /// `longest`, with the function it calls taken for something else.
+    fn longest_calling(arch: Arch, callee: &'static str, aborts: bool) -> String {
+        let (code, entry) = match arch {
+            Arch::X86_64 => (SAMPLE_X86, BASE + 0x30),
+            Arch::Aarch64 => (SAMPLE_A64, BASE + 0x28),
+        };
+        let names: &'static [(u64, &'static str)] = match callee {
+            "strlen" => &[(BASE, "strlen")],
+            _ => &[],
+        };
+        let mut image = Image {
+            base: BASE,
+            code,
+            names,
+            aborts: aborts.then_some(BASE),
+        };
+        decompile(&bundled(), arch, entry, &mut image).unwrap()
+    }
+
+    #[test]
+    fn a_known_function_is_called_as_it_is_declared() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            // Taken for strlen, the callee takes a text and gives a size.
+            let c = longest_calling(arch, "strlen", false);
+            assert!(c.contains("size_t "), "{arch:?}: {c}");
+            assert!(c.contains("= strlen("), "{arch:?}: {c}");
+            assert!(c.contains("char *"), "{arch:?}: {c}");
+        }
+    }
+
+    #[test]
+    fn nothing_follows_a_call_that_never_returns() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            // One without a name goes by its address, as in Ghidra.
+            let returning = longest_calling(arch, "", false);
+            assert!(returning.contains("= FUN_401000("), "{arch:?}: {returning}");
+            assert!(returning.contains("return "), "{arch:?}: {returning}");
+
+            let aborting = longest_calling(arch, "", true);
+            assert!(aborting.contains("does not return"), "{arch:?}: {aborting}");
+            assert!(aborting.contains("FUN_401000("), "{arch:?}: {aborting}");
+            assert!(!aborting.contains("= FUN_401000("), "{arch:?}: {aborting}");
+        }
+    }
+
     #[test]
     fn unreadable_code_is_an_error() {
         let mut image = Image {
             base: BASE,
             code: SAMPLE_X86,
             names: &[],
+            aborts: None,
         };
         let failed = decompile(&bundled(), Arch::X86_64, 0x90_0000, &mut image).unwrap_err();
         assert!(failed.contains("0x900000"), "{failed}");
