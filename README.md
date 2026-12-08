@@ -3,7 +3,11 @@
 An open-source, on-device debugger and runtime analysis tool for rooted
 Android. No PC, no USB cable: attach to a process, read and patch its
 memory, search it, read its code, set breakpoints and step through it, all
-from the phone itself.
+from the phone itself. A function can be read back as C: the Ghidra
+decompiler is built in and runs on the device.
+
+**[Download the latest APK](https://github.com/sahuseyro/DroidDbg/releases/latest)**
+· Android 8.0+, arm64 or x86_64, root required · GPL-3.0
 
 > **Status: early development.** The debug engine, daemon, command-line
 > client and the Android app exist and are tested on Linux, and the app
@@ -17,8 +21,8 @@ from the phone itself.
 | ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) | ![Hex keypad](docs/screenshots/session-memory-edit.png) |
 | **Call stack** | **Stack** | **Editing a register** | **Stopped by a watchpoint** |
 | ![Call stack](docs/screenshots/session-calls.png) | ![Stack](docs/screenshots/session-stack.png) | ![Editing a register](docs/screenshots/session-register-edit.png) | ![Stopped by a watchpoint](docs/screenshots/session-watchpoint.png) |
-| **Watched memory** | **Search** | **Getting root** | **Root not granted** |
-| ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
+| **Watched memory** | **Search** | **Starting an app suspended** | **Root not granted** |
+| ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Starting an app suspended](docs/screenshots/start-suspended.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
 | **Narrowing a number down** | **Strings** | **What refers to a string** | **Labels and comments** |
 | ![Narrowing a number down](docs/screenshots/session-search-number.png) | ![Strings](docs/screenshots/session-strings.png) | ![References](docs/screenshots/session-references.png) | ![Labels and comments](docs/screenshots/session-notes.png) |
 | **Patches** | **System calls** | **Code that names what it uses** | **A function read back as C** |
@@ -258,6 +262,16 @@ tools and shows how to point it at a phone.
 - [ ] Java/ART layer: method signatures, Java call stack, breakpoints by
       method name
 - [ ] Scripting
+
+## Known limits
+
+- Pseudocode sometimes shows a call with too few or too many arguments,
+  where the decompiler could not tell how many the called function takes.
+- An app started suspended has to be resumed within about ten seconds, or
+  Android ends it for not coming up.
+- 32-bit processes cannot be debugged.
+- Java code is shown as the machine code it was compiled to, with method,
+  class and string names; there is no Java-level stepping yet.
 
 ## Requirements
 
