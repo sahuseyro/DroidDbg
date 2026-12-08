@@ -11,6 +11,9 @@ whatever a tool can do, the app and the command-line client can do too.
 
 ## Setting it up
 
+An assistant can do the setup for a phone by itself: [AI.md](../AI.md) is
+written for it to follow.
+
 ### On the machine the assistant runs on
 
 Build it, and the daemon beside it:

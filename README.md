@@ -240,6 +240,9 @@ repository registers it in `.mcp.json`, so an assistant opened here can
 debug processes on the same machine. [docs/MCP.md](docs/MCP.md) lists the
 tools and shows how to point it at a phone.
 
+To have an assistant set it up by itself, tell it: "Read
+https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
+
 ## Roadmap
 
 - [x] Protocol, daemon, CLI

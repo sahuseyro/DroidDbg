@@ -153,5 +153,7 @@ jobs:
           name: DroidDbg ${{ env.VERSION }}
           files: dist/*
           generate_release_notes: true
-          prerelease: ${{ startsWith(env.VERSION, '0.') }}
+          # Not a prerelease, so that /releases/latest/download links work.
+          prerelease: false
+          make_latest: true
           fail_on_unmatched_files: true
