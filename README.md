@@ -104,6 +104,10 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
   not read on past a call that never returns. A system call is shown as the
   call it is, `sys_openat(dirfd, pathname, flags, mode)`, with its arguments
   and its answer
+- Calls a library makes of Java shown as what they are:
+  `(*env)->GetObjectField(env, obj, field)` with its arguments and their
+  types, in a function Java calls by name (`Java_...`), in `JNI_OnLoad`,
+  and wherever the environment comes from a function known to give it
 - Compiled Java read with its own names: in the code the Android runtime
   makes of an app's Java (`.odex`, `.oat`), a call is the method it calls,
   `java.lang.StringBuilder.append(...)`, a class is `Foo.class`, a Java

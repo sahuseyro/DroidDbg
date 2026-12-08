@@ -90,7 +90,12 @@ pub trait Target {
 
 /// How well-known functions of the C library are called, and the types
 /// they use: what lets a call be shown with the arguments it really has.
-const DECLARATIONS: &str = concat!(include_str!("declarations.h"), "\0");
+const DECLARATIONS: &str = concat!(
+    include_str!("declarations.h"),
+    "\n",
+    include_str!("jni.h"),
+    "\0"
+);
 
 /// Where the stand-ins for system calls are: an address no code lives at.
 const SYSCALLS: u64 = 0xffff_ffff_0000_0000;
@@ -753,6 +758,90 @@ mod tests {
             };
             assert!(c.contains(plain), "{arch:?}: {c}");
             assert!(!c.contains("0xffffffff"), "{arch:?}: {c}");
+        }
+    }
+
+    // What clang -O1 makes of
+    //
+    //   jint Java_demo_Main_count(JNIEnv *env, jobject thiz, jarray items) {
+    //     return (*env)->GetArrayLength(env, items) + 1;
+    //   }
+    #[test]
+    fn a_function_java_calls_is_handed_the_environment() {
+        #[rustfmt::skip]
+        let code: [(Arch, &'static [u8]); 2] = [
+            (Arch::X86_64, &[
+                0x50, 0x48, 0x8b, 0x07, 0x48, 0x89, 0xd6, 0xff, 0x90, 0x58, 0x05, 0x00, 0x00, 0xff, 0xc0, 0x59,
+                0xc3,
+            ]),
+            (Arch::Aarch64, &[
+                0xfe, 0x0f, 0x1f, 0xf8, 0x08, 0x00, 0x40, 0xf9, 0xe1, 0x03, 0x02, 0xaa, 0x08, 0xad, 0x42, 0xf9,
+                0x00, 0x01, 0x3f, 0xd6, 0x00, 0x04, 0x00, 0x11, 0xfe, 0x07, 0x41, 0xf8, 0xc0, 0x03, 0x5f, 0xd6,
+            ]),
+        ];
+        for (arch, code) in code {
+            let mut image = Image {
+                base: BASE,
+                code,
+                names: &[(BASE, "Java_demo_Main_count")],
+                aborts: None,
+            };
+            let c = decompile(&bundled(), arch, BASE, &mut image).unwrap();
+            assert!(
+                c.contains("Java_demo_Main_count(JNIEnv *env,"),
+                "{arch:?}: {c}"
+            );
+            assert!(c.contains("(*env)->GetArrayLength)(env,"), "{arch:?}: {c}");
+            assert!(c.contains("jarray param_3"), "{arch:?}: {c}");
+
+            // By any other name it is a function like any other.
+            image.names = &[(BASE, "count")];
+            let c = decompile(&bundled(), arch, BASE, &mut image).unwrap();
+            assert!(!c.contains("GetArrayLength"), "{arch:?}: {c}");
+            assert!(c.contains("+ 0x558)"), "{arch:?}: {c}");
+        }
+    }
+
+    // What clang -O1 makes of
+    //
+    //   jint count(jarray items) {
+    //     JNIEnv *env = current();
+    //     return (*env)->GetArrayLength(env, items) + 1;
+    //   }
+    //
+    // with a `current` that answers nothing right after it.
+    #[test]
+    fn the_environment_is_known_from_the_function_that_gives_it() {
+        #[rustfmt::skip]
+        let code: [(Arch, u64, &'static [u8]); 2] = [
+            (Arch::X86_64, 0x1c, &[
+                0x53, 0x48, 0x89, 0xfb, 0xe8, 0x13, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7, 0x48,
+                0x89, 0xde, 0xff, 0x91, 0x58, 0x05, 0x00, 0x00, 0xff, 0xc0, 0x5b, 0xc3, 0x31, 0xc0, 0xc3,
+            ]),
+            (Arch::Aarch64, 0x28, &[
+                0xfe, 0x4f, 0xbf, 0xa9, 0xf3, 0x03, 0x00, 0xaa, 0x08, 0x00, 0x00, 0x94, 0x08, 0x00, 0x40, 0xf9,
+                0xe1, 0x03, 0x13, 0xaa, 0x08, 0xad, 0x42, 0xf9, 0x00, 0x01, 0x3f, 0xd6, 0x00, 0x04, 0x00, 0x11,
+                0xfe, 0x4f, 0xc1, 0xa8, 0xc0, 0x03, 0x5f, 0xd6, 0xe0, 0x03, 0x1f, 0xaa, 0xc0, 0x03, 0x5f, 0xd6,
+            ]),
+        ];
+        for (arch, current, code) in code {
+            let names: &'static [(u64, &'static str)] = match arch {
+                Arch::X86_64 => &[(BASE + 0x1c, "facebook::jni::Environment::current")],
+                Arch::Aarch64 => &[(BASE + 0x28, "facebook::jni::Environment::current")],
+            };
+            assert_eq!(names[0].0, BASE + current);
+            let mut image = Image {
+                base: BASE,
+                code,
+                names,
+                aborts: None,
+            };
+            let c = decompile(&bundled(), arch, BASE, &mut image).unwrap();
+            assert!(
+                c.contains("= facebook::jni::Environment::current();"),
+                "{arch:?}: {c}"
+            );
+            assert!(c.contains(")->GetArrayLength)("), "{arch:?}: {c}");
         }
     }
 

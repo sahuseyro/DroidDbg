@@ -145,7 +145,7 @@ impl Live<'_, '_> {
         }
         self.process.region_at(value)?;
         if let Some(name) = self.symbol_at(value) {
-            return Some(format!("&{name}"));
+            return Some(format!("&{}", in_code(&name)));
         }
         match self.art.thing(value) {
             Some(Thing::Class(name)) => return Some(format!("{name}.class")),
@@ -169,7 +169,7 @@ impl Live<'_, '_> {
 
     /// Replaces the addresses written out in `text` by what is there.
     fn annotate(&mut self, text: &str) -> String {
-        let text = self.name_globals(text);
+        let text = self.name_globals(&plain_field_calls(text));
         let text = &name_java_calls(&text, |method| self.art.method(method));
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
@@ -212,9 +212,76 @@ impl Live<'_, '_> {
             Some(offset) if offset < THREAD_LEN && !self.thread.is_empty() => {
                 Some(format!("thread_0x{offset:x}"))
             }
-            _ => self.symbol_at(addr),
+            _ => self.symbol_at(addr).map(|name| in_code(&name)),
         })
     }
+}
+
+/// The name of a variable as it is written in the code of a function. One
+/// a function keeps for itself is known in full by the function, its
+/// parameters and its own name, `f(int)::count`: in code it goes by its own
+/// name alone, as it did where it was written. What guards its first
+/// setting, `guard variable for f(int)::count`, is `guard_count`.
+fn in_code(name: &str) -> String {
+    const GUARD: &str = "guard variable for ";
+    const UNNAMED: &str = "(anonymous namespace)";
+    let (guard, name) = match name.strip_prefix(GUARD) {
+        Some(guarded) => ("guard_", guarded),
+        None => ("", name),
+    };
+    let own = [") const::", ")::"]
+        .iter()
+        .filter_map(|ends| {
+            let at = name.rfind(ends)?;
+            let own = &name[at + ends.len()..];
+            let of_function = !name[..=at].ends_with(UNNAMED) && !own.contains(['(', ')', ' ']);
+            (of_function && !own.is_empty()).then_some(own)
+        })
+        .min_by_key(|own| own.len());
+    format!("{guard}{}", own.unwrap_or(name))
+}
+
+/// Writes a call through a field of what a pointer leads to as C does when
+/// it is not being exact: `(*(*env)->FindClass)(env,name)`, as the
+/// decompiler has it, reads `(*env)->FindClass(env,name)`.
+fn plain_field_calls(text: &str) -> String {
+    const OPEN: &str = "(*(*";
+    let word = |from: &str| {
+        from.bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count()
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find(OPEN) {
+        let (before, call) = rest.split_at(found);
+        out.push_str(before);
+        let plain = (|| {
+            let pointer = &call[OPEN.len()..];
+            let len = word(pointer);
+            let field = pointer[len..].strip_prefix(")->")?;
+            let named = word(field);
+            let after = field[named..].strip_prefix(")(")?;
+            (len > 0 && named > 0).then(|| {
+                (
+                    format!("(*{})->{}(", &pointer[..len], &field[..named]),
+                    after,
+                )
+            })
+        })();
+        match plain {
+            Some((call, after)) => {
+                out.push_str(&call);
+                rest = after;
+            }
+            None => {
+                out.push_str(OPEN);
+                rest = &call[OPEN.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Names the calls compiled Java makes of a method the runtime describes
@@ -707,7 +774,46 @@ pub fn decompile(
 
 #[cfg(test)]
 mod tests {
-    use super::{name_globals, name_java_calls, without_noise};
+    use super::{in_code, name_globals, name_java_calls, plain_field_calls, without_noise};
+
+    #[test]
+    fn a_variable_of_a_function_goes_by_its_own_name() {
+        let held =
+            "fb::detail::getHolder<fb::detail::JObject>(fb::detail::JObject const*)::holderField";
+        assert_eq!(in_code(held), "holderField");
+        assert_eq!(
+            in_code(&format!("guard variable for {held}")),
+            "guard_holderField"
+        );
+        assert_eq!(
+            in_code("guard variable for fb::detail::K::get() const::cached"),
+            "guard_cached"
+        );
+        // These belong to no function.
+        for name in [
+            "fb::detail::(anonymous namespace)::hidden",
+            "std::__ndk1::cout",
+            "environ",
+            "fb::run()::{lambda()#1}::operator()",
+        ] {
+            assert_eq!(in_code(name), name);
+        }
+    }
+
+    #[test]
+    fn a_call_through_a_field_is_written_plainly() {
+        let text = "  pvVar4 = (*(*env)->GetObjectField)(env,param_4,param_5);\n  \
+                    (*(*ppJStack_8)->FindClass)(ppJStack_8,name);\n  \
+                    (*(*(code **)(*plVar1 + 0x10)))(plVar1);\n  \
+                    x = (*(*a)->b) + 1;";
+        assert_eq!(
+            plain_field_calls(text),
+            "  pvVar4 = (*env)->GetObjectField(env,param_4,param_5);\n  \
+             (*ppJStack_8)->FindClass(ppJStack_8,name);\n  \
+             (*(*(code **)(*plVar1 + 0x10)))(plVar1);\n  \
+             x = (*(*a)->b) + 1;"
+        );
+    }
 
     #[test]
     fn a_call_of_a_java_method_goes_by_its_name() {

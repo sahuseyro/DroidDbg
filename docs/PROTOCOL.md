@@ -204,6 +204,15 @@ variable by its symbol or as `DAT_` and its address.
 A function that ends by jumping to the start of another calls it and
 returns what it answers.
 
+A call into the Java runtime through its table of functions is written
+with the function's name, `(*env)->FindClass(env,name)`, wherever the
+decompiler knows a value for the Java environment: the first thing handed
+to a function named `Java_...`, what `JNI_OnLoad` gets from the machine it
+is handed, and the answer of a function known for it, such as fbjni's
+`facebook::jni::Environment::current`. A C++ name is written without the
+type its function answers with, and a variable a function keeps for itself
+by its own name alone, `count` for `f(int)::count`.
+
 In code the Android runtime compiled from Java (a file ending in `.odex`
 or `.oat`), what the runtime has already looked up is read as what it is:
 a call through a method's description is a call of

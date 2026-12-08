@@ -156,7 +156,9 @@ struct Declarations {
 };
 
 // Sorts the lines of `text`, one C declaration each, into `Declarations`.
-// A function's line starts with `extern` and names it before the first `(`.
+// A function's line starts with `extern` and names it before the first `(`,
+// a C++ function with what it belongs to in front. A `struct` runs from the
+// line that opens it to the one that closes it.
 const Declarations &declarations(const char *text) {
   static Declarations parsed;
   static std::once_flag once;
@@ -166,17 +168,29 @@ const Declarations &declarations(const char *text) {
     while (std::getline(lines, line)) {
       if (line.compare(0, 8, "typedef ") == 0) {
         parsed.types.push_back(line);
+      } else if (line.compare(0, 7, "struct ") == 0) {
+        std::string whole = line;
+        while (line.compare(0, 1, "}") != 0 && std::getline(lines, line)) whole += "\n" + line;
+        parsed.types.push_back(whole);
       } else if (line.compare(0, 7, "extern ") == 0) {
         size_t end = line.find('(');
         if (end == std::string::npos) continue;
         size_t start = end;
-        while (start > 0 && (isalnum(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '_')) --start;
+        auto in_name = [](unsigned char c) { return isalnum(c) || c == '_' || c == ':'; };
+        while (start > 0 && in_name(line[start - 1])) --start;
         parsed.functions[line.substr(start, end - start)] = line;
       }
     }
   });
   return parsed;
 }
+
+// What a function declared in C++ is called in a declaration handed to the
+// decompiler, which reads C: the declaration is for one function alone.
+const char *const DECLARED_AS = "declared";
+
+// Whether `name` is one only a C++ function can have.
+bool named_in_cpp(const std::string &name) { return name.find("::") != std::string::npos; }
 
 // Tells the decompiler one declaration. One it cannot use is left out:
 // the function it is about is then read without it, as any other.
@@ -339,7 +353,9 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
     const bool kernel = is_syscall(addr.getOffset());
     auto found = known.functions.find(text);
     // A name alone does not make it the C function declared under it.
-    if (!kernel && named_in_c && !named_in_c(ctx, addr.getOffset())) found = known.functions.end();
+    // One declared with what it belongs to in C++ is known by all of that.
+    const bool cpp = found != known.functions.end() && named_in_cpp(text);
+    if (!kernel && !cpp && named_in_c && !named_in_c(ctx, addr.getOffset())) found = known.functions.end();
     if (kernel) {
       // What the kernel does goes by a name of its own: the C function
       // that asks for it is most often called the same. Where no
@@ -349,7 +365,20 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
       if (own != known.functions.end()) found = own;
     }
     Funcdata *made = global->addFunction(addr, text)->getFunction();
-    if (found != known.functions.end()) {
+    if (cpp) {
+      std::string line = found->second;
+      size_t end = line.find('(');
+      line.replace(end - text.size(), text.size(), DECLARED_AS);
+      try {
+        std::istringstream s(line);
+        PrototypePieces pieces;
+        parse_protopieces(pieces, s, &arch);
+        pieces.name = text;
+        made->getFuncProto().setPieces(pieces);
+      } catch (const LowlevelError &) {
+      } catch (const DecoderError &) {
+      }
+    } else if (found != known.functions.end()) {
       std::string line = found->second;
       if (kernel) {
         size_t end = line.find('(');
@@ -446,6 +475,29 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   Action *action = arch.allacts.getCurrent();
   action->reset(*fd);
   action->perform(*fd);
+
+  // A function Java calls by its name is handed the environment first,
+  // whatever else it takes: read again knowing that, the calls it makes of
+  // the runtime through it go by their names.
+  FuncProto &proto = fd->getFuncProto();
+  const VarnodeData &first_taken = arch.translate->getRegister(arm ? "x0" : "RDI");
+  if (fd->getName().compare(0, 5, "Java_") == 0 && !proto.isInputLocked() && proto.numParams() > 0 &&
+      proto.getParam(0)->getAddress() == first_taken.getAddr()) {
+    try {
+      std::istringstream s("JNIEnv *env");
+      PrototypePieces pieces;
+      proto.getPieces(pieces);
+      pieces.intypes[0] = parse_type(s, pieces.innames[0], &arch);
+      proto.setPieces(pieces);
+      // What it answers with is still for the decompiler to tell.
+      proto.setOutputLock(false);
+      arch.clearAnalysis(fd);
+      action->reset(*fd);
+      action->perform(*fd);
+    } catch (const LowlevelError &) {
+    } catch (const DecoderError &) {
+    }
+  }
 
   // Make known what it calls, then decompile again with that knowledge.
   // What is learnt changes what the function is taken to be made of, so

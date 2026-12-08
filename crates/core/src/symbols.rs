@@ -355,14 +355,17 @@ impl Module {
     }
 }
 
-/// C++ and Rust names as a person would write them, without parameters.
+/// C++ and Rust names as a person would write them, without parameters
+/// and without the type answered with, which a template's name carries.
 pub fn demangle(name: &str) -> String {
     if let Ok(rust) = rustc_demangle::try_demangle(name) {
         return format!("{rust:#}");
     }
     if name.starts_with("_Z") {
         if let Ok(symbol) = cpp_demangle::Symbol::new(name) {
-            let options = cpp_demangle::DemangleOptions::new().no_params();
+            let options = cpp_demangle::DemangleOptions::new()
+                .no_params()
+                .no_return_type();
             if let Ok(text) = symbol.demangle_with_options(&options) {
                 return text;
             }
@@ -803,5 +806,10 @@ mod tests {
             "core::fmt::write"
         );
         assert_eq!(demangle("malloc"), "malloc");
+        // A template's name says what it answers with; that is left out.
+        assert_eq!(
+            demangle("_ZN2fb6detail9getHolderINS0_7JObjectEEENS0_3refIT_EEPKS4_"),
+            "fb::detail::getHolder<fb::detail::JObject>"
+        );
     }
 }
