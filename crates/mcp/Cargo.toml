@@ -1,0 +1,20 @@
+[package]
+name = "droiddbg-mcp"
+description = "Model Context Protocol server that lets an AI assistant drive the DroidDbg daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "droiddbg-mcp"
+path = "src/main.rs"
+
+[dependencies]
+droiddbg-proto.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+droiddbgd = { path = "../daemon" }
+libc.workspace = true

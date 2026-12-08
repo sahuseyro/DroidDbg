@@ -18,11 +18,13 @@ import io.github.sahuseyro.droiddbg.proto.Instruction
 import io.github.sahuseyro.droiddbg.proto.MapRegion
 import io.github.sahuseyro.droiddbg.proto.Registers
 import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.proto.StackFrame
 import io.github.sahuseyro.droiddbg.proto.StopInfo
 import io.github.sahuseyro.droiddbg.proto.StopReason
 import io.github.sahuseyro.droiddbg.proto.SymbolInfo
 import io.github.sahuseyro.droiddbg.proto.SymbolRef
 import io.github.sahuseyro.droiddbg.proto.ThreadInfo
+import io.github.sahuseyro.droiddbg.proto.Watchpoint
 import io.github.sahuseyro.droiddbg.ui.AddressBook
 import io.github.sahuseyro.droiddbg.ui.Location
 import io.github.sahuseyro.droiddbg.ui.Module
@@ -34,10 +36,20 @@ import io.github.sahuseyro.droiddbg.ui.parseAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 enum class SessionTab(val label: String) {
-    Maps("Map"), Code("Code"), Memory("Memory"), Registers("Registers"), Search("Search")
+    Maps("Map"), Code("Code"), Memory("Memory"), Registers("Thread"), Search("Search")
 }
+
+/** What the thread tab shows of the selected thread. */
+enum class ThreadView(val label: String) {
+    Registers("Registers"), Calls("Call stack"), Stack("Stack")
+}
+
+/** One 8-byte slot of a thread's stack. */
+data class StackWord(val addr: ULong, val value: ULong)
 
 /** One line of the disassembly listing: an instruction and its bytes. */
 class CodeLine(val insn: Instruction, val bytes: ByteArray) {
@@ -187,6 +199,19 @@ class SessionViewModel(
     /** Single steps taken since the target last stopped another way. */
     var stepsSinceStop by mutableIntStateOf(0)
         private set
+    var threadView by mutableStateOf(ThreadView.Registers)
+    /** The calls that led the selected thread here, innermost first. */
+    var frames by mutableStateOf<List<StackFrame>>(emptyList())
+        private set
+    /** The selected thread's stack, from the stack pointer up. */
+    var stackWords by mutableStateOf<List<StackWord>>(emptyList())
+        private set
+    /** The register being edited, and the text typed for its new value. */
+    var editedRegister by mutableStateOf<String?>(null)
+        private set
+    var registerInput by mutableStateOf("")
+    var watchpoints by mutableStateOf<List<Watchpoint>>(emptyList())
+        private set
 
     private val attached get() = target == TargetState.Running || target == TargetState.Stopped
 
@@ -215,11 +240,20 @@ class SessionViewModel(
                 stopCount++
                 target = TargetState.Exited
                 exitStatus = event.status
-                threads = emptyList()
-                registers = null
-                breakpoints = emptyList()
+                forgetThreads()
             }
         }
+    }
+
+    /** Drops everything that only an attached target has. */
+    private fun forgetThreads() {
+        threads = emptyList()
+        registers = null
+        breakpoints = emptyList()
+        watchpoints = emptyList()
+        frames = emptyList()
+        stackWords = emptyList()
+        editedRegister = null
     }
 
     /** Runs [block], turning protocol failures into state and a notice. */
@@ -255,8 +289,8 @@ class SessionViewModel(
         exitStatus = null
         selectedTid = threads.firstOrNull { it.tid == pid }?.tid ?: threads.firstOrNull()?.tid
         changedRegisters = emptySet()
-        registers = null
-        breakpoints = emptyList()
+        forgetThreads()
+        threads = client.request<Reply.Threads>(Command.Threads(pid)).threads
         stepsSinceStop = 0
         afterStop()
     }
@@ -265,9 +299,7 @@ class SessionViewModel(
         client.request<Reply.Done>(Command.Detach(pid))
         target = TargetState.Detached
         lastStop = null
-        threads = emptyList()
-        registers = null
-        breakpoints = emptyList()
+        forgetThreads()
     }
 
     fun pause() = command {
@@ -334,9 +366,90 @@ class SessionViewModel(
 
     /** Brings everything that shows target state up to date after a stop. */
     private suspend fun afterStop() {
+        editedRegister = null
         loadRegisters()
         refreshMemory()
         registers?.pc?.let { showCode(it) }
+        loadStack()
+    }
+
+    /** Reads the selected thread's call stack and the top of its stack. */
+    private suspend fun loadStack() {
+        val tid = selectedTid ?: return
+        val sp = registers?.sp ?: return
+        // Both are extras: a thread whose stack cannot be read still has registers.
+        frames = try {
+            client.request<Reply.Frames>(Command.Backtrace(pid, tid)).frames
+        } catch (e: DaemonException) {
+            emptyList()
+        }
+        stackWords = try {
+            val bytes = client.call(Command.ReadMem(pid, sp, STACK_WORDS * 8)).payload
+            val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            List(bytes.size / 8) { i -> StackWord(sp + (i * 8).toULong(), buffer.getLong(i * 8).toULong()) }
+        } catch (e: DaemonException) {
+            emptyList()
+        }
+        name(stackWords.map { it.value }.filter { locate(it)?.region?.executable == true })
+    }
+
+    /** Opens the editor for a register, filled with its current value. */
+    fun editRegister(name: String?) {
+        editedRegister = name
+        registerInput = registers?.values?.firstOrNull { it.name == name }?.value?.toString(16) ?: ""
+    }
+
+    /** Writes what was typed into the register being edited. */
+    fun submitRegister() {
+        val name = editedRegister ?: return
+        val tid = selectedTid ?: return
+        val value = parseAddress(registerInput)
+        if (value == null) {
+            notice = "\"${registerInput.trim()}\" is not a hex number."
+            return
+        }
+        command {
+            val fresh = client.request<Reply.Regs>(Command.SetReg(pid, tid, name, value)).regs
+            val movedPc = fresh.pc != registers?.pc
+            registers = fresh
+            changedRegisters = setOf(name)
+            registerSerial++
+            editedRegister = null
+            name(listOf(fresh.pc))
+            if (movedPc) showCode(fresh.pc)
+            loadStack()
+        }
+    }
+
+    /** The watchpoint that starts at [addr], if there is one. */
+    fun watchpointAt(addr: ULong): Watchpoint? = watchpoints.firstOrNull { it.addr == addr }
+
+    /**
+     * Sets a watchpoint for writes at [addr], or removes the one there. It
+     * covers as many bytes, up to eight, as the address is aligned for,
+     * which is what the processor's debug registers can watch.
+     */
+    fun toggleWatchpoint(addr: ULong) {
+        if (!attached) {
+            notice = "Attach to the process to use watchpoints."
+            return
+        }
+        viewModelScope.launch {
+            guarded {
+                val existing = watchpointAt(addr)
+                val change = if (existing != null) {
+                    Command.RemoveWatchpoint(pid, addr)
+                } else {
+                    val len = listOf(8, 4, 2).firstOrNull { addr % it.toULong() == 0uL } ?: 1
+                    Command.SetWatchpoint(pid, addr, len)
+                }
+                watchpoints = client.request<Reply.Watchpoints>(change).watchpoints
+                if (existing == null) {
+                    val set = watchpointAt(addr)
+                    notice = "Watching ${set?.len ?: 0} bytes at ${addr.hex()}. The process stops when they are written."
+                }
+            }
+        }
     }
 
     fun toggleBreakpoint(addr: ULong) {
@@ -358,7 +471,17 @@ class SessionViewModel(
         selectedTid = tid
         registers = null
         changedRegisters = emptySet()
-        if (target == TargetState.Stopped) viewModelScope.launch { guarded { loadRegisters() } }
+        frames = emptyList()
+        stackWords = emptyList()
+        editedRegister = null
+        if (target == TargetState.Stopped) {
+            viewModelScope.launch {
+                guarded {
+                    loadRegisters()
+                    loadStack()
+                }
+            }
+        }
     }
 
     private suspend fun refreshThreads() {
@@ -652,7 +775,12 @@ class SessionViewModel(
                 null
             }
             loadingPages.remove(base)
-            if (page != null && epoch == memoryEpoch) {
+            if (epoch != memoryEpoch) {
+                // Memory was refreshed while this was on its way. The rows
+                // showing the page asked again and were turned away because
+                // it was still loading, so fetch what is there now.
+                ensurePage(base)
+            } else if (page != null) {
                 pages[base] = page
                 pageOrder.addLast(base)
                 while (pageOrder.size > MAX_CACHED_PAGES) pages.remove(pageOrder.removeFirst())
@@ -713,9 +841,7 @@ class SessionViewModel(
         if (!attached) return
         target = TargetState.Detached
         lastStop = null
-        threads = emptyList()
-        registers = null
-        breakpoints = emptyList()
+        forgetThreads()
         // On the app scope: the view model's own may already be cancelled.
         appScope.launch { runCatching { client.call(Command.Detach(pid)) } }
     }
@@ -732,6 +858,8 @@ class SessionViewModel(
         private const val CODE_CHUNK = 160
         private const val MAX_CODE_LINES = 1600
         private const val MAX_SYMBOLS = 200
+        /** How much of the stack is shown, in 8-byte words. */
+        private const val STACK_WORDS = 96
         private val UNMAPPED_WINDOW: ULong = 0x10000u
     }
 }

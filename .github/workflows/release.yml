@@ -131,7 +131,7 @@ jobs:
         run: ./gradlew assembleRelease
 
       - name: Build the command-line binaries
-        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droiddbgd -p droiddbg-cli
+        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droiddbgd -p droiddbg-cli -p droiddbg-mcp
 
       - name: Collect release files
         run: |
@@ -141,6 +141,7 @@ jobs:
             abi="${pair%%:*}" triple="${pair#*:}"
             cp "target/$triple/release/droiddbgd" "dist/droiddbgd-$abi"
             cp "target/$triple/release/droiddbg" "dist/droiddbg-$abi"
+            cp "target/$triple/release/droiddbg-mcp" "dist/droiddbg-mcp-$abi"
           done
           (cd dist && sha256sum * > SHA256SUMS)
           rm -f "$RUNNER_TEMP/release.jks"

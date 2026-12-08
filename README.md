@@ -15,8 +15,10 @@ from the phone itself.
 | ![Code at a breakpoint](docs/screenshots/session-code.png) | ![A named function](docs/screenshots/session-function.png) | ![Finding functions](docs/screenshots/session-symbols.png) | ![Registers](docs/screenshots/session-threads.png) |
 | **Processes** | **Memory map** | **Hex editor** | **Editing bytes** |
 | ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) | ![Hex keypad](docs/screenshots/session-memory-edit.png) |
-| **Search** | **Getting root** | **Root not granted** | |
-| ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) | |
+| **Call stack** | **Stack** | **Editing a register** | **Stopped by a watchpoint** |
+| ![Call stack](docs/screenshots/session-calls.png) | ![Stack](docs/screenshots/session-stack.png) | ![Editing a register](docs/screenshots/session-register-edit.png) | ![Stopped by a watchpoint](docs/screenshots/session-watchpoint.png) |
+| **Watched memory** | **Search** | **Getting root** | **Root not granted** |
+| ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -38,7 +40,11 @@ every line of source open.
 │  runs as normal user │   framed JSON + bytes  │  runs as root         │
 └──────────────────────┘                        │  ptrace, /proc/pid/mem│
 ┌──────────────────────┐      Unix socket       └───────────────────────┘
-│  droiddbg CLI (Rust) │ ◄──── same protocol ────────────┘
+│  droiddbg CLI (Rust) │ ◄──── same protocol ────────────┤
+└──────────────────────┘                                 │
+┌──────────────────────┐   pipes or Unix socket          │
+│  droiddbg-mcp (Rust) │ ◄──── same protocol ────────────┘
+│  tools for an AI     │
 └──────────────────────┘
 ```
 
@@ -53,6 +59,7 @@ and the daemon exits the moment the app does.
 | `crates/core` | `/proc` readers, memory access, pattern search, disassembly, ELF symbols, the ptrace engine |
 | `crates/daemon` | `droiddbgd`, the root daemon |
 | `crates/cli` | `droiddbg`, a command-line client |
+| `crates/mcp` | `droiddbg-mcp`, which lets an AI assistant drive the debugger ([docs/MCP.md](docs/MCP.md)) |
 | `android/` | The app: Kotlin, Jetpack Compose, no native code of its own |
 
 Only the daemon needs root. In socket mode it authenticates every
@@ -71,6 +78,8 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Function names from the ELF symbol tables of every mapped library,
   including ones loaded straight from an APK; C++ and Rust names demangled
 - Software breakpoints, step over, step out and run to an address
+- Hardware watchpoints: stop when chosen bytes are written or read
+- Call stack by frame pointers, and register editing
 - Stop events for fatal signals, exit events, automatic tracking of new threads
 - Clean detach when a client disconnects
 
@@ -91,7 +100,11 @@ In the app:
   open its bytes in the hex editor
 - Go to any address or search every loaded library for a function by name
 - Threads and registers, with pointers resolved to their module and the
-  registers a step changed highlighted
+  registers a step changed highlighted; tap a register to change it
+- Call stack of the selected thread; tap a frame to read its code
+- Stack view with return addresses marked and pointers named
+- Watchpoints set from the hex editor's inspector; when one is hit the code
+  view shows the instruction that touched the bytes
 - Attach, pause, step into, over and out, run and detach from any tab
 
 ## Installing
@@ -99,7 +112,8 @@ In the app:
 Download `DroidDbg-<version>.apk` from the
 [Releases](https://github.com/sahuseyro/DroidDbg/releases) page and install
 it on a rooted arm64 or x86_64 device running Android 8.0 or newer. The
-daemon and the command-line client are attached to each release as well.
+daemon, the command-line client and the MCP server are attached to each
+release as well.
 
 ## Building
 
@@ -154,6 +168,15 @@ cd /data/local/tmp
 The same commands work on a desktop Linux machine, which is how the engine
 is developed and tested.
 
+## With an AI assistant
+
+`droiddbg-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server: an assistant that supports MCP can list processes, read memory, set
+breakpoints and watchpoints, step and read the call stack through it. This
+repository registers it in `.mcp.json`, so an assistant opened here can
+debug processes on the same machine. [docs/MCP.md](docs/MCP.md) lists the
+tools and shows how to point it at a phone.
+
 ## Roadmap
 
 - [x] Protocol, daemon, CLI
@@ -163,7 +186,8 @@ is developed and tested.
 - [x] Disassembly and ELF symbol resolution
 - [x] Software breakpoints, step over, step out, run to address
 - [ ] Verification on more devices and root managers
-- [ ] Stack view, call stack, register editing, hardware watchpoints
+- [x] Stack view, call stack, register editing, hardware watchpoints
+- [x] MCP server for AI assistants
 - [ ] Strings and references, patch list, labels and comments
 - [ ] Search refinement (changed / unchanged / increased)
 - [ ] Configurable signal handling

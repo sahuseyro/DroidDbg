@@ -8,11 +8,14 @@ use droiddbg_core::debug::Session;
 use droiddbg_core::disasm::{self, Arch};
 use droiddbg_core::scan::{scan, ScanOptions};
 use droiddbg_core::symbols::Symbols;
-use droiddbg_core::{mem, procfs, regs};
+use droiddbg_core::{mem, procfs, regs, unwind};
 use droiddbg_proto::{
     read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction, ProtoError,
-    Reply, Request, Response, ServerMessage, PROTOCOL_VERSION,
+    Reply, Request, Response, ServerMessage, StackFrame, Watchpoint, PROTOCOL_VERSION,
 };
+
+/// Most frames one backtrace returns.
+const MAX_FRAMES: usize = 256;
 
 /// Largest single memory read; clients page through bigger ranges.
 const MAX_READ: u32 = 16 * 1024 * 1024;
@@ -197,6 +200,40 @@ impl Conn {
         Ok((Reply::Instructions { instructions }, payload))
     }
 
+    fn backtrace(&mut self, pid: i32, tid: i32, max: u32) -> Result<(Reply, Vec<u8>), Fail> {
+        let regs = self.session(pid)?.regs(tid)?;
+        let regions = procfs::maps(pid)?;
+        let memory = mem::ProcMem::open(pid, false)?;
+        let mut process = self.symbols.process(pid)?;
+
+        let read = |addr: u64, buf: &mut [u8]| memory.read(addr, buf).ok() == Some(buf.len());
+        let is_code = |addr: u64| {
+            regions
+                .iter()
+                .any(|r| r.executable() && (r.start..r.end).contains(&addr))
+        };
+        let highest = regions.iter().map(|r| r.end).max().unwrap_or(u64::MAX);
+        let target = unwind::Target {
+            read: &read,
+            is_code: &is_code,
+            function_start: process.name(regs.pc).map(|s| regs.pc - s.offset),
+            address_mask: match Arch::NATIVE {
+                Arch::Aarch64 => unwind::address_mask(highest),
+                Arch::X86_64 => u64::MAX,
+            },
+        };
+        let max = (max as usize).clamp(1, MAX_FRAMES);
+        let frames = unwind::backtrace(Arch::NATIVE, &regs, &target, max)
+            .into_iter()
+            .map(|frame| StackFrame {
+                pc: frame.pc,
+                sp: frame.sp,
+                symbol: process.name(frame.pc),
+            })
+            .collect();
+        Ok((Reply::Frames { frames }, Vec::new()))
+    }
+
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
@@ -289,6 +326,31 @@ impl Conn {
             Command::Regs { pid, tid } => plain(Reply::Regs {
                 regs: self.session(pid)?.regs(tid)?,
             }),
+            Command::SetReg {
+                pid,
+                tid,
+                name,
+                value,
+            } => plain(Reply::Regs {
+                regs: self.session(pid)?.set_reg(tid, &name, value)?,
+            }),
+            Command::Backtrace { pid, tid, max } => self.backtrace(pid, tid, max),
+            Command::SetWatchpoint {
+                pid,
+                addr,
+                len,
+                access,
+            } => plain(Reply::Watchpoints {
+                watchpoints: self
+                    .session(pid)?
+                    .set_watchpoint(Watchpoint { addr, len, access })?,
+            }),
+            Command::RemoveWatchpoint { pid, addr } => plain(Reply::Watchpoints {
+                watchpoints: self.session(pid)?.remove_watchpoint(addr)?,
+            }),
+            Command::Watchpoints { pid } => plain(Reply::Watchpoints {
+                watchpoints: self.session(pid)?.watchpoints()?,
+            }),
             Command::Interrupt { pid } => {
                 self.session(pid)?.interrupt()?;
                 plain(Reply::Done {})
@@ -352,6 +414,11 @@ fn target_pid(cmd: &Command) -> Option<i32> {
     match *cmd {
         Command::Threads { pid }
         | Command::Regs { pid, .. }
+        | Command::SetReg { pid, .. }
+        | Command::Backtrace { pid, .. }
+        | Command::SetWatchpoint { pid, .. }
+        | Command::RemoveWatchpoint { pid, .. }
+        | Command::Watchpoints { pid }
         | Command::Interrupt { pid }
         | Command::Continue { pid }
         | Command::Step { pid, .. }

@@ -10,6 +10,8 @@ pub mod procfs;
 pub mod regs;
 pub mod scan;
 pub mod symbols;
+pub mod unwind;
+pub mod watch;
 
 use std::io;
 

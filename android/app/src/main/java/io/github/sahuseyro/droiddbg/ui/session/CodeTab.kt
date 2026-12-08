@@ -74,6 +74,7 @@ import io.github.sahuseyro.droiddbg.ui.Settle
 import io.github.sahuseyro.droiddbg.ui.TextInput
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.pressable
+import io.github.sahuseyro.droiddbg.ui.twoTone
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -162,7 +163,7 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
         }
 
         AnimatedVisibility(
-            visible = vm.breakpoints.isNotEmpty(),
+            visible = vm.breakpoints.isNotEmpty() || vm.watchpoints.isNotEmpty(),
             enter = fadeIn(tween(200)) + expandVertically(tween(260, easing = Settle)),
             exit = fadeOut(tween(120)) + shrinkVertically(tween(200)),
         ) {
@@ -207,6 +208,27 @@ private fun BreakpointStrip(vm: SessionViewModel) {
                     vm.names[addr]?.label ?: vm.locate(addr)?.label ?: addr.hex(),
                     style = Dbg.DataSmall,
                     color = Dbg.Text,
+                    maxLines = 1,
+                )
+            }
+        }
+        // Watchpoints stop the program too; theirs is a place in memory.
+        items(vm.watchpoints, key = { "w${it.addr}" }) { watch ->
+            val shape = RoundedCornerShape(15.dp)
+            Row(
+                Modifier
+                    .height(30.dp)
+                    .clip(shape)
+                    .border(1.dp, Dbg.Line, shape)
+                    .pressable { vm.goTo(watch.addr) }
+                    .padding(start = 10.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(Dbg.Address))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    twoTone(vm.locate(watch.addr)?.label ?: watch.addr.hex(), "  ${watch.len} B"),
+                    style = Dbg.DataSmall,
                     maxLines = 1,
                 )
             }

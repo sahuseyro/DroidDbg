@@ -143,6 +143,7 @@ private fun SessionViewModel.look(): Pair<String, Color> = when (target) {
             null, StopReason.Interrupt -> "Paused" to Dbg.CopperLight
             StopReason.Trap -> "Stepped" to Dbg.CopperLight
             StopReason.Breakpoint -> "Breakpoint" to Dbg.CodeText
+            StopReason.Watchpoint -> "Watchpoint" to Dbg.Address
             StopReason.Signal -> signalName(stop.signal) to Dbg.Danger
         }
     }

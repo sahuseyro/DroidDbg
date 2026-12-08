@@ -363,6 +363,103 @@ fn code_view_and_breakpoints_over_the_wire() {
 }
 
 #[test]
+fn stack_registers_and_watchpoints_over_the_wire() {
+    use droiddbg_proto::{WatchAccess, Watchpoint};
+
+    let mut client = Client::connect(&start_daemon("stack")).unwrap();
+    let target = Target::spawn();
+    let pid = target.pid();
+    client.call(Command::Attach { pid }, &[]).unwrap();
+    let Reply::Regs { regs } = client
+        .call(Command::Regs { pid, tid: pid }, &[])
+        .unwrap()
+        .msg
+    else {
+        panic!("not registers");
+    };
+
+    // The innermost frame is where the thread is, and no frame is below
+    // the stack pointer.
+    let Reply::Frames { frames } = client
+        .call(
+            Command::Backtrace {
+                pid,
+                tid: pid,
+                max: 32,
+            },
+            &[],
+        )
+        .unwrap()
+        .msg
+    else {
+        panic!("not frames");
+    };
+    assert_eq!(frames[0].pc, regs.pc);
+    assert_eq!(frames[0].sp, regs.sp);
+    assert!(frames.iter().all(|f| f.sp >= regs.sp));
+
+    let name = regs.values[0].name.clone();
+    let Reply::Regs { regs: changed } = client
+        .call(
+            Command::SetReg {
+                pid,
+                tid: pid,
+                name,
+                value: 77,
+            },
+            &[],
+        )
+        .unwrap()
+        .msg
+    else {
+        panic!("not registers");
+    };
+    assert_eq!(changed.values[0].value, 77);
+
+    let watch = Watchpoint {
+        addr: regs.sp & !7,
+        len: 8,
+        access: WatchAccess::ReadWrite,
+    };
+    let set = client
+        .call(
+            Command::SetWatchpoint {
+                pid,
+                addr: watch.addr,
+                len: watch.len,
+                access: watch.access,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        set.msg,
+        Reply::Watchpoints {
+            watchpoints: vec![watch]
+        }
+    );
+    let removed = client
+        .call(
+            Command::RemoveWatchpoint {
+                pid,
+                addr: watch.addr,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        removed.msg,
+        Reply::Watchpoints {
+            watchpoints: vec![]
+        }
+    );
+    assert_eq!(
+        remote_code(client.call(Command::Watchpoints { pid: pid + 1 }, &[])),
+        ErrorCode::NotAttached
+    );
+}
+
+#[test]
 fn disconnect_releases_the_target() {
     let addr = start_daemon("release");
     let mut target = Target::spawn();

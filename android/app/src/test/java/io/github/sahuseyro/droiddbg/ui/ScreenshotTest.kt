@@ -24,6 +24,7 @@ import io.github.sahuseyro.droiddbg.ui.session.SessionScreen
 import io.github.sahuseyro.droiddbg.ui.session.SessionTab
 import io.github.sahuseyro.droiddbg.ui.session.SessionViewModel
 import io.github.sahuseyro.droiddbg.ui.session.TargetState
+import io.github.sahuseyro.droiddbg.ui.session.ThreadView
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import io.github.sahuseyro.droiddbg.ui.theme.DroidDbgTheme
 import kotlinx.coroutines.CoroutineScope
@@ -203,6 +204,92 @@ class ScreenshotTest {
         waitUntil(5_000) { vm.lastStop != null && !vm.busy }
         shoot("session-threads") { SessionScreen(vm, onBack = {}) }
         check(vm.target == TargetState.Stopped)
+    }
+
+    /** Attaches, then runs to the entry of a libc function the shell keeps calling. */
+    private fun stoppedInLibc(): SessionViewModel {
+        // A shell that starts programs spends its time in fork and wait,
+        // which gives a call stack with names in it.
+        target.destroyForcibly()
+        target = ProcessBuilder("sh", "-c", "while :; do /bin/true; done").start()
+        targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
+        Thread.sleep(150)
+        val vm = SessionViewModel(client, scope, targetPid, "sh", "sh -c while :; do /bin/true; done")
+        waitUntil(5_000) { vm.regions.isNotEmpty() }
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
+        vm.codeInput = "wait4"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        val wait = vm.symbolHits!!.first { it.name == "wait4" }.addr
+        vm.closeSymbolHits()
+        vm.codeInput = ""
+        vm.runTo(wait)
+        waitUntil(10_000) { vm.lastStop != null && vm.registers?.pc == wait && !vm.busy && vm.stackWords.isNotEmpty() }
+        return vm
+    }
+
+    @Test
+    fun callStack() {
+        val vm = stoppedInLibc()
+        vm.tab = SessionTab.Registers
+        vm.threadView = ThreadView.Calls
+        check(vm.frames.size > 2) { "expected callers, got ${vm.frames}" }
+        shoot("session-calls") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun stackWords() {
+        val vm = stoppedInLibc()
+        vm.tab = SessionTab.Registers
+        vm.threadView = ThreadView.Stack
+        shoot("session-stack") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun registerEditor() {
+        val vm = stoppedInLibc()
+        vm.tab = SessionTab.Registers
+        val scratch = vm.registers!!.values.first { it.name == "r15" || it.name == "x19" }
+        vm.editRegister(scratch.name)
+        vm.registerInput = "1f40"
+        vm.submitRegister()
+        waitUntil(5_000) { !vm.busy && vm.editedRegister == null }
+        check(vm.registers!!.values.first { it.name == scratch.name }.value == 0x1f40uL)
+        vm.editRegister(scratch.name)
+        shoot("session-register-edit") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** Watches the stack slot the next push or call writes, and runs into it. */
+    private fun stoppedAtWatchpoint(): Pair<SessionViewModel, ULong> {
+        val vm = stoppedInLibc()
+        val slot = (vm.registers!!.sp - 8uL) and 7uL.inv()
+        vm.toggleWatchpoint(slot)
+        waitUntil(5_000) { vm.watchpoints.isNotEmpty() }
+        vm.notice = null
+        vm.resume()
+        waitUntil(10_000) { vm.lastStop?.reason == StopReason.Watchpoint && !vm.busy && !vm.codeLoading }
+        check(vm.lastStop!!.addr == slot)
+        return vm to slot
+    }
+
+    @Test
+    fun watchpointHit() {
+        val (vm, _) = stoppedAtWatchpoint()
+        vm.tab = SessionTab.Code
+        shoot("session-watchpoint") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun watchedMemory() {
+        val (vm, slot) = stoppedAtWatchpoint()
+        vm.goTo(slot)
+        compose.setContent {
+            DroidDbgTheme { Box(Modifier.fillMaxSize().background(Dbg.Ink)) { SessionScreen(vm, onBack = {}) } }
+        }
+        waitUntil(20_000) { vm.pages.isNotEmpty() }
+        compose.waitForIdle()
+        compose.onRoot().captureRoboImage("build/screenshots/session-watch-memory.png")
     }
 
     @Test

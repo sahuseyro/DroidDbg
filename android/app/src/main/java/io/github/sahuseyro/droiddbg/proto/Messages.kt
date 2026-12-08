@@ -50,6 +50,28 @@ sealed interface Command {
     @Serializable @SerialName("regs")
     data class Regs(val pid: Int, val tid: Int) : Command
 
+    /** Changes one register of a stopped thread; answers with them all. */
+    @Serializable @SerialName("set_reg")
+    data class SetReg(val pid: Int, val tid: Int, val name: String, val value: ULong) : Command
+
+    @Serializable @SerialName("backtrace")
+    data class Backtrace(val pid: Int, val tid: Int, val max: Int = 64) : Command
+
+    /** [len] is 1, 2, 4 or 8, and [addr] a multiple of it. */
+    @Serializable @SerialName("set_watchpoint")
+    data class SetWatchpoint(
+        val pid: Int,
+        val addr: ULong,
+        val len: Int,
+        val access: WatchAccess = WatchAccess.Write,
+    ) : Command
+
+    @Serializable @SerialName("remove_watchpoint")
+    data class RemoveWatchpoint(val pid: Int, val addr: ULong) : Command
+
+    @Serializable @SerialName("watchpoints")
+    data class Watchpoints(val pid: Int) : Command
+
     @Serializable @SerialName("interrupt")
     data class Interrupt(val pid: Int) : Command
 
@@ -151,6 +173,13 @@ sealed interface Reply {
     @Serializable @SerialName("symbols")
     data class Symbols(val symbols: List<SymbolInfo>, val truncated: Boolean) : Reply
 
+    /** Innermost frame first. */
+    @Serializable @SerialName("frames")
+    data class Frames(val frames: List<StackFrame>) : Reply
+
+    @Serializable @SerialName("watchpoints")
+    data class Watchpoints(val watchpoints: List<Watchpoint>) : Reply
+
     @Serializable @SerialName("done")
     data object Done : Reply
 }
@@ -213,13 +242,35 @@ data class Registers(
 data class Register(val name: String, val value: ULong)
 
 @Serializable
-data class StopInfo(val tid: Int, val reason: StopReason, val signal: Int, val pc: ULong)
+data class StopInfo(
+    val tid: Int,
+    val reason: StopReason,
+    val signal: Int,
+    val pc: ULong,
+    /** For watchpoint stops, the address of the watchpoint. */
+    val addr: ULong? = null,
+)
+
+/** One call in a backtrace: [pc] is the return address, except in the innermost. */
+@Serializable
+data class StackFrame(val pc: ULong, val sp: ULong, val symbol: SymbolRef? = null)
+
+@Serializable
+data class Watchpoint(val addr: ULong, val len: Int, val access: WatchAccess)
+
+@Serializable
+enum class WatchAccess {
+    @SerialName("write") Write,
+    @SerialName("read_write") ReadWrite,
+}
 
 @Serializable
 enum class StopReason {
     @SerialName("interrupt") Interrupt,
     @SerialName("trap") Trap,
     @SerialName("breakpoint") Breakpoint,
+    /** Watched memory was accessed; the access has already happened. */
+    @SerialName("watchpoint") Watchpoint,
     @SerialName("signal") Signal,
 }
 

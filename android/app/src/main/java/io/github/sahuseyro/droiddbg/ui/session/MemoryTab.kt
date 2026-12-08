@@ -341,6 +341,16 @@ private fun Inspector(vm: SessionViewModel, cursor: ULong) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(cursor.hex(), style = Dbg.Data, color = Dbg.TextDim, modifier = Modifier.weight(1f))
+                // Stops the process when something writes here: the way to
+                // find the code that changes a value.
+                val watched = vm.watchpointAt(cursor) != null
+                Button(
+                    if (watched) "Unwatch" else "Watch",
+                    onClick = { vm.toggleWatchpoint(cursor) },
+                    height = 34.dp,
+                    style = ButtonStyle.Soft,
+                )
+                Spacer(Modifier.width(8.dp))
                 Button("Edit byte", onClick = { vm.editing = true }, height = 34.dp, style = ButtonStyle.Light)
             }
             Spacer(Modifier.height(6.dp))

@@ -1,6 +1,6 @@
 # DroidDbg wire protocol
 
-Version 2. The Rust definitions in `crates/proto` are the source of truth;
+Version 3. The Rust definitions in `crates/proto` are the source of truth;
 this document describes them for people writing other clients.
 
 ## Transport
@@ -51,6 +51,8 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `detach` | `pid` | | `done` |
 | `threads` | `pid` | | `threads` |
 | `regs` | `pid`, `tid` | | `regs` |
+| `set_reg` | `pid`, `tid`, `name`, `value` | | `regs` |
+| `backtrace` | `pid`, `tid`, `max` (64, at most 256) | | `frames` |
 | `interrupt` | `pid` | | `done` |
 | `continue` | `pid` | | `done` |
 | `step` | `pid`, `tid` | | `stopped` |
@@ -60,6 +62,9 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `set_breakpoint` | `pid`, `addr` | | `breakpoints` |
 | `remove_breakpoint` | `pid`, `addr` | | `breakpoints` |
 | `breakpoints` | `pid` | | `breakpoints` |
+| `set_watchpoint` | `pid`, `addr`, `len` (1, 2, 4 or 8), `access` (`write`) | | `watchpoints` |
+| `remove_watchpoint` | `pid`, `addr` | | `watchpoints` |
+| `watchpoints` | `pid` | | `watchpoints` |
 | `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024) | | `instructions`, their bytes in payload |
 | `symbolize` | `pid`, `addrs` (up to 4096) | | `names` |
 | `find_symbols` | `pid`, `query`, `max` (200) | | `symbols` |
@@ -149,9 +154,24 @@ reading its response.
   stepping over everything up to and including its return instruction.
   All three end early, with the usual event, if a breakpoint or a signal
   stops the target first, and `interrupt` cancels them.
+- Watchpoints use the processor's debug registers, so there are at most
+  four (fewer on some arm64 chips) and each covers 1, 2, 4 or 8 bytes at an
+  address that is a multiple of its length. `access` is `write` or
+  `read_write`. They belong to the whole process and cost nothing while the
+  target runs. The thread that touches the bytes stops with reason
+  `watchpoint`, `addr` set to the watchpoint's address and `pc` after the
+  instruction that made the access; a repeated string instruction stops
+  between repetitions, with `pc` still on it.
+- `set_reg` changes one register of a stopped thread, named as `regs`
+  names it, and replies with all of them. Setting `pc` moves execution.
+- `backtrace` walks the frame-pointer chain of a stopped thread. Each
+  frame has `pc` (the program counter for the first, the return address
+  for the others), `sp` and, where known, `symbol`. Code built without
+  frame pointers cuts the walk short or skips callers; on arm64, pointer
+  authentication bits are removed from return addresses.
 - Stop reasons: `interrupt` (requested), `trap` (step finished or trap
-  instruction), `breakpoint`, `signal` (a signal is pending and is
-  delivered on resume).
+  instruction), `breakpoint`, `watchpoint`, `signal` (a signal is pending
+  and is delivered on resume).
 - Only `SIGILL`, `SIGABRT`, `SIGBUS` and `SIGFPE` stop the target. Other
   signals are passed through, because Android runtimes use `SIGSEGV` and the
   real-time signals internally.

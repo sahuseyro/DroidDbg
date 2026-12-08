@@ -26,8 +26,8 @@ jobs:
         run: cargo test --workspace
       - name: Check Android targets
         run: |
-          cargo check --target aarch64-linux-android -p droiddbgd -p droiddbg-cli
-          cargo check --target x86_64-linux-android -p droiddbgd -p droiddbg-cli
+          cargo check --target aarch64-linux-android -p droiddbgd -p droiddbg-cli -p droiddbg-mcp
+          cargo check --target x86_64-linux-android -p droiddbgd -p droiddbg-cli -p droiddbg-mcp
 
   android:
     runs-on: ubuntu-latest

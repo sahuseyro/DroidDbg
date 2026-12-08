@@ -46,6 +46,11 @@ pub const WORDS: usize = LAYOUT.names.len();
 pub const PC: usize = LAYOUT.pc;
 pub const SP: usize = LAYOUT.sp;
 
+/// Which word holds the register called `name`.
+pub fn index(name: &str) -> Option<usize> {
+    LAYOUT.names.iter().position(|n| *n == name)
+}
+
 /// Builds the protocol register set from the raw kernel words.
 pub fn from_raw(raw: &[u64]) -> Registers {
     let values = LAYOUT

@@ -21,13 +21,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
-    Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason, ThreadInfo,
+    Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason, ThreadInfo, Watchpoint,
 };
 use libc::{c_int, c_long, pid_t};
 
 use crate::disasm::{self, Arch, Decoded};
 use crate::mem::ProcMem;
-use crate::{procfs, regs, Error, Result};
+use crate::{procfs, regs, watch, Error, Result};
 
 // Kernel ABI constants, defined here because the libc crate does not export
 // all of them for every target we build for.
@@ -88,6 +88,10 @@ type Reply<T> = Sender<Result<T>>;
 enum Cmd {
     Threads(Reply<Vec<ThreadInfo>>),
     Regs(i32, Reply<Registers>),
+    SetReg(i32, String, u64, Reply<Registers>),
+    SetWatchpoint(Watchpoint, Reply<Vec<Watchpoint>>),
+    RemoveWatchpoint(u64, Reply<Vec<Watchpoint>>),
+    Watchpoints(Reply<Vec<Watchpoint>>),
     Interrupt(Reply<()>),
     Continue(Reply<()>),
     Step(i32, Reply<StopInfo>),
@@ -121,6 +125,8 @@ impl Session {
                     pid,
                     threads: BTreeMap::new(),
                     breakpoints: BTreeMap::new(),
+                    watchpoints: Vec::new(),
+                    watch_version: 0,
                     trace: None,
                     sink,
                 };
@@ -163,6 +169,26 @@ impl Session {
     /// Registers of a stopped thread.
     pub fn regs(&self, tid: i32) -> Result<Registers> {
         self.call(|r| Cmd::Regs(tid, r))
+    }
+
+    /// Sets one register of a stopped thread, by the name [`regs`](Self::regs)
+    /// gives it, and returns the registers as they are afterwards.
+    pub fn set_reg(&self, tid: i32, name: &str, value: u64) -> Result<Registers> {
+        self.call(|r| Cmd::SetReg(tid, name.to_string(), value, r))
+    }
+
+    /// Stops the target when the watched bytes are accessed, in any thread.
+    /// Replaces a watchpoint already at that address. Returns all that are set.
+    pub fn set_watchpoint(&self, watchpoint: Watchpoint) -> Result<Vec<Watchpoint>> {
+        self.call(|r| Cmd::SetWatchpoint(watchpoint, r))
+    }
+
+    pub fn remove_watchpoint(&self, addr: u64) -> Result<Vec<Watchpoint>> {
+        self.call(|r| Cmd::RemoveWatchpoint(addr, r))
+    }
+
+    pub fn watchpoints(&self) -> Result<Vec<Watchpoint>> {
+        self.call(Cmd::Watchpoints)
     }
 
     /// Stops all threads; returns once they are stopped.
@@ -243,6 +269,22 @@ struct Tracee {
     stopped: bool,
     /// Signal that interrupted the thread and is delivered at next resume.
     pending_signal: c_int,
+    /// Which state of the watchpoint list its debug registers hold. A new
+    /// thread starts with none set, which is state zero.
+    watch_version: u32,
+    /// The watchpoint its last trap came from, until that is reported.
+    watch_hit: Option<u64>,
+}
+
+impl Tracee {
+    fn new(stopped: bool) -> Self {
+        Tracee {
+            stopped,
+            pending_signal: 0,
+            watch_version: 0,
+            watch_hit: None,
+        }
+    }
 }
 
 /// What a wait status meant for the thread it belongs to.
@@ -302,6 +344,10 @@ struct Engine {
     pid: i32,
     threads: BTreeMap<i32, Tracee>,
     breakpoints: BTreeMap<u64, Breakpoint>,
+    watchpoints: Vec<Watchpoint>,
+    /// Counts changes to `watchpoints`, so each thread's debug registers
+    /// can be told to be current or not.
+    watch_version: u32,
     trace: Option<Trace>,
     sink: EventSink,
 }
@@ -318,13 +364,7 @@ impl Engine {
                 }
                 match ptrace(PTRACE_SEIZE, tid, 0, PTRACE_O_TRACECLONE) {
                     Ok(_) => {
-                        self.threads.insert(
-                            tid,
-                            Tracee {
-                                stopped: false,
-                                pending_signal: 0,
-                            },
-                        );
+                        self.threads.insert(tid, Tracee::new(false));
                         added = true;
                     }
                     Err(e) if is_esrch(&e) => {}
@@ -397,6 +437,26 @@ impl Engine {
             }
             Cmd::Regs(tid, reply) => {
                 let _ = reply.send(self.regs(tid));
+            }
+            Cmd::SetReg(tid, name, value, reply) => {
+                let _ = reply.send(self.set_reg(tid, &name, value));
+            }
+            Cmd::SetWatchpoint(watchpoint, reply) => {
+                let result = self
+                    .set_watchpoint(watchpoint)
+                    .map(|()| self.watchpoints.clone());
+                let _ = reply.send(result);
+                return self.flow();
+            }
+            Cmd::RemoveWatchpoint(addr, reply) => {
+                let result = self
+                    .remove_watchpoint(addr)
+                    .map(|()| self.watchpoints.clone());
+                let _ = reply.send(result);
+                return self.flow();
+            }
+            Cmd::Watchpoints(reply) => {
+                let _ = reply.send(Ok(self.watchpoints.clone()));
             }
             Cmd::Interrupt(reply) => {
                 self.end_stepping();
@@ -541,12 +601,7 @@ impl Engine {
                         }
                     }
                     self.end_stepping();
-                    let stop = StopInfo {
-                        tid,
-                        reason,
-                        signal,
-                        pc: self.pc(tid),
-                    };
+                    let stop = self.stop_info(tid, reason, signal);
                     (self.sink)(Event::Stopped {
                         pid: self.pid,
                         stop,
@@ -575,22 +630,15 @@ impl Engine {
         }
         let signal = libc::WSTOPSIG(status);
         let event = (status >> 16) & 0xffff;
-        self.threads
-            .entry(tid)
-            .or_insert(Tracee {
-                stopped: true,
-                pending_signal: 0,
-            })
-            .stopped = true;
+        self.threads.entry(tid).or_insert(Tracee::new(true)).stopped = true;
 
         match event {
             PTRACE_EVENT_CLONE => {
                 let mut new_tid: libc::c_ulong = 0;
                 if ptrace(PTRACE_GETEVENTMSG, tid, 0, &mut new_tid as *mut _ as usize).is_ok() {
-                    self.threads.entry(new_tid as i32).or_insert(Tracee {
-                        stopped: false,
-                        pending_signal: 0,
-                    });
+                    self.threads
+                        .entry(new_tid as i32)
+                        .or_insert(Tracee::new(false));
                 }
                 Outcome::Cloned
             }
@@ -602,6 +650,8 @@ impl Engine {
             0 if signal == libc::SIGTRAP => Outcome::Stop {
                 reason: if self.landed_on_breakpoint(tid) {
                     StopReason::Breakpoint
+                } else if self.landed_on_watchpoint(tid) {
+                    StopReason::Watchpoint
                 } else {
                     StopReason::Trap
                 },
@@ -680,9 +730,11 @@ impl Engine {
     }
 
     fn resume(&mut self, tid: i32) {
+        self.sync_watchpoints(tid);
         if let Some(t) = self.threads.get_mut(&tid) {
             let signal = std::mem::take(&mut t.pending_signal);
             t.stopped = false;
+            t.watch_hit = None;
             // ESRCH here means the thread died; its exit is reaped by pump().
             let _ = ptrace(PTRACE_CONT, tid, 0, signal as usize);
         }
@@ -914,6 +966,147 @@ impl Engine {
         true
     }
 
+    /// Gives a stopped thread the current watchpoints, if it has older ones.
+    /// Threads start without any, so this is what covers new threads.
+    fn sync_watchpoints(&mut self, tid: i32) {
+        let version = self.watch_version;
+        let Some(tracee) = self.threads.get_mut(&tid) else {
+            return;
+        };
+        if tracee.watch_version != version {
+            tracee.watch_version = version;
+            let _ = watch::apply(tid, &self.watchpoints);
+        }
+    }
+
+    /// Writes the watchpoint list to every thread's debug registers.
+    fn apply_watchpoints(&mut self) -> Result<()> {
+        self.watch_version += 1;
+        let version = self.watch_version;
+        let mut failure = None;
+        self.with_target_paused(|engine| {
+            let tids: Vec<i32> = engine.threads.keys().copied().collect();
+            for tid in tids {
+                match watch::apply(tid, &engine.watchpoints) {
+                    Ok(()) => {
+                        if let Some(tracee) = engine.threads.get_mut(&tid) {
+                            tracee.watch_version = version;
+                        }
+                    }
+                    // The thread is gone; its exit is reaped elsewhere.
+                    Err(e) if is_esrch(&e) => {}
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+        })?;
+        match failure {
+            None => Ok(()),
+            Some(source) => Err(Error::Os {
+                op: "setting the watchpoint",
+                source,
+            }),
+        }
+    }
+
+    /// Replaces the watchpoint list, going back to the old one if the
+    /// processor does not take the new.
+    fn change_watchpoints(&mut self, list: Vec<Watchpoint>) -> Result<()> {
+        let before = std::mem::replace(&mut self.watchpoints, list);
+        self.apply_watchpoints().map_err(|e| {
+            self.watchpoints = before;
+            let _ = self.apply_watchpoints();
+            e
+        })
+    }
+
+    fn set_watchpoint(&mut self, watchpoint: Watchpoint) -> Result<()> {
+        watch::validate(&watchpoint).map_err(Error::BadRequest)?;
+        let mut list = self.watchpoints.clone();
+        list.retain(|w| w.addr != watchpoint.addr);
+        if list.len() >= watch::MAX_WATCHPOINTS {
+            return Err(Error::BadRequest(format!(
+                "at most {} watchpoints can be set",
+                watch::MAX_WATCHPOINTS
+            )));
+        }
+        list.push(watchpoint);
+        self.change_watchpoints(list)
+    }
+
+    fn remove_watchpoint(&mut self, addr: u64) -> Result<()> {
+        let mut list = self.watchpoints.clone();
+        list.retain(|w| w.addr != addr);
+        if list.len() == self.watchpoints.len() {
+            return Err(Error::BadRequest(format!("no watchpoint at {addr:#x}")));
+        }
+        self.change_watchpoints(list)
+    }
+
+    /// Whether the trap `tid` just reported came from a watchpoint.
+    fn landed_on_watchpoint(&mut self, tid: i32) -> bool {
+        if self.watchpoints.is_empty() {
+            return false;
+        }
+        let hit = watch::hit(tid, &self.watchpoints);
+        if let Some(tracee) = self.threads.get_mut(&tid) {
+            tracee.watch_hit = hit;
+        }
+        hit.is_some()
+    }
+
+    /// Completes a watchpoint stop on `tid` and returns the watchpoint's
+    /// address. Where the processor stops before the access, the thread is
+    /// stepped through it with its watchpoints off, so that a stop always
+    /// shows memory after the access, and resuming does not hit it again.
+    fn finish_watch(&mut self, tid: i32) -> Option<u64> {
+        let addr = self.threads.get_mut(&tid)?.watch_hit.take()?;
+        if watch::STOPS_BEFORE_ACCESS {
+            let _ = watch::apply(tid, &[]);
+            if let Some(tracee) = self.threads.get_mut(&tid) {
+                tracee.stopped = false;
+            }
+            if ptrace(PTRACE_SINGLESTEP, tid, 0, 0).is_ok()
+                && self
+                    .wait_for(tid, Some(Instant::now() + STEP_TIMEOUT))
+                    .is_none()
+            {
+                let _ = ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+                self.wait_for(tid, None);
+            }
+            if let Some(tracee) = self.threads.get_mut(&tid) {
+                tracee.watch_hit = None;
+            }
+            let _ = watch::apply(tid, &self.watchpoints);
+        }
+        Some(addr)
+    }
+
+    /// Where `tid` stands, as a stop to report.
+    fn stop_info(&mut self, tid: i32, reason: StopReason, signal: c_int) -> StopInfo {
+        let addr = match reason {
+            StopReason::Watchpoint => self.finish_watch(tid),
+            _ => None,
+        };
+        StopInfo {
+            tid,
+            reason,
+            signal,
+            pc: self.pc(tid),
+            addr,
+        }
+    }
+
+    fn set_reg(&mut self, tid: i32, name: &str, value: u64) -> Result<Registers> {
+        let index = regs::index(name)
+            .ok_or_else(|| Error::BadRequest(format!("there is no register called {name}")))?;
+        let mut raw = self.raw_regs(tid)?;
+        raw[index] = value;
+        self.write_regs(tid, &mut raw)?;
+        self.regs(tid)
+    }
+
     /// What the breakpoint `tid` is standing on means for it.
     fn hit(&mut self, tid: i32) -> Hit {
         let Ok(raw) = self.raw_regs(tid) else {
@@ -992,12 +1185,7 @@ impl Engine {
                     let Some(&other) = self.threads.keys().next() else {
                         return Flow::Finished;
                     };
-                    StopInfo {
-                        tid: other,
-                        reason: StopReason::Interrupt,
-                        signal: 0,
-                        pc: self.pc(other),
-                    }
+                    self.stop_info(other, StopReason::Interrupt, 0)
                 }
             };
             self.end_stepping();
@@ -1016,12 +1204,7 @@ impl Engine {
         let pc = raw[regs::PC];
         let Some((insn, run)) = self.instruction_at(pc) else {
             // Nothing readable here to step through.
-            return Ok(Some(StopInfo {
-                tid,
-                reason: StopReason::Trap,
-                signal: 0,
-                pc,
-            }));
+            return Ok(Some(self.stop_info(tid, StopReason::Trap, 0)));
         };
         match insn.kind {
             InstructionKind::Return => self.step(tid).map(Some),
@@ -1156,9 +1339,11 @@ impl Engine {
         // A leftover interrupt or a clone notification can report before the
         // step itself does; step again until the real result shows up.
         for _ in 0..8 {
+            self.sync_watchpoints(tid);
             let tracee = self.stopped_tracee(tid)?;
             let signal = std::mem::take(&mut tracee.pending_signal);
             tracee.stopped = false;
+            tracee.watch_hit = None;
             ptrace(request, tid, 0, signal as usize)
                 .map_err(|e| Error::from_io("single-step", tid, e))?;
 
@@ -1169,15 +1354,7 @@ impl Engine {
                     let _ = ptrace(PTRACE_INTERRUPT, tid, 0, 0);
                     match self.wait_for(tid, None) {
                         Some(Outcome::Gone(_)) | None => return Err(self.gone(tid)),
-                        Some(_) => {
-                            let pc = self.pc(tid);
-                            return Ok(StopInfo {
-                                tid,
-                                reason: StopReason::Interrupt,
-                                signal: 0,
-                                pc,
-                            });
-                        }
+                        Some(_) => return Ok(self.stop_info(tid, StopReason::Interrupt, 0)),
                     }
                 }
             };
@@ -1188,22 +1365,10 @@ impl Engine {
                     reason: StopReason::Interrupt,
                     ..
                 } => continue,
-                Outcome::Stop { reason, signal } => {
-                    return Ok(StopInfo {
-                        tid,
-                        reason,
-                        signal,
-                        pc: self.pc(tid),
-                    })
-                }
+                Outcome::Stop { reason, signal } => return Ok(self.stop_info(tid, reason, signal)),
             }
         }
-        Ok(StopInfo {
-            tid,
-            reason: StopReason::Interrupt,
-            signal: 0,
-            pc: self.pc(tid),
-        })
+        Ok(self.stop_info(tid, StopReason::Interrupt, 0))
     }
 
     /// Error for a thread that died under us; reports process exit if it

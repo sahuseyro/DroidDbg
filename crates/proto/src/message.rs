@@ -50,6 +50,37 @@ pub enum Command {
         pid: i32,
         tid: i32,
     },
+    /// Changes one register of a stopped thread and replies with them all.
+    SetReg {
+        pid: i32,
+        tid: i32,
+        name: String,
+        value: u64,
+    },
+    /// The chain of calls that led a stopped thread to where it is.
+    Backtrace {
+        pid: i32,
+        tid: i32,
+        #[serde(default = "default_max_frames")]
+        max: u32,
+    },
+    /// Stops the target when `len` bytes at `addr` are accessed. Replies
+    /// with the watchpoints now set.
+    SetWatchpoint {
+        pid: i32,
+        addr: u64,
+        /// 1, 2, 4 or 8; `addr` must be a multiple of it.
+        len: u8,
+        #[serde(default)]
+        access: WatchAccess,
+    },
+    RemoveWatchpoint {
+        pid: i32,
+        addr: u64,
+    },
+    Watchpoints {
+        pid: i32,
+    },
     /// Stop all threads. Replies once every thread is stopped.
     Interrupt {
         pid: i32,
@@ -125,6 +156,10 @@ fn default_max_symbols() -> u32 {
     100
 }
 
+fn default_max_frames() -> u32 {
+    64
+}
+
 /// Daemon → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -198,6 +233,13 @@ pub enum Reply {
     Symbols {
         symbols: Vec<SymbolInfo>,
         truncated: bool,
+    },
+    /// Innermost frame first.
+    Frames {
+        frames: Vec<StackFrame>,
+    },
+    Watchpoints {
+        watchpoints: Vec<Watchpoint>,
     },
     Done {},
 }
@@ -302,6 +344,38 @@ pub struct StopInfo {
     /// Signal number for `Signal` stops, otherwise 0.
     pub signal: i32,
     pub pc: u64,
+    /// For `Watchpoint` stops, the address of the watchpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<u64>,
+}
+
+/// One call in a backtrace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackFrame {
+    /// Where the frame is executing: the program counter for the innermost
+    /// frame, the return address for the others.
+    pub pc: u64,
+    /// The stack pointer the frame had when it made its call.
+    pub sp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watchpoint {
+    pub addr: u64,
+    pub len: u8,
+    pub access: WatchAccess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchAccess {
+    /// Stop when the bytes are written.
+    #[default]
+    Write,
+    /// Stop when they are read or written.
+    ReadWrite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +387,9 @@ pub enum StopReason {
     Trap,
     /// A breakpoint was reached; `pc` is its address.
     Breakpoint,
+    /// Watched memory was accessed; the access has already happened and
+    /// `pc` is past the instruction that made it.
+    Watchpoint,
     /// A signal is about to be delivered; it is passed on at the next resume.
     Signal,
 }

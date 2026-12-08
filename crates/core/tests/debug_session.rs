@@ -327,3 +327,106 @@ fn step_out_stops_in_the_caller() {
     session.interrupt().unwrap();
     assert!(session.threads().unwrap()[0].stopped);
 }
+
+#[test]
+fn registers_can_be_changed() {
+    let target = Target::spawn();
+    let pid = target.pid();
+    let session = Session::attach(pid, no_events()).expect("attach");
+
+    let before = session.regs(pid).unwrap();
+    let scratch = &before.values[0];
+    let after = session.set_reg(pid, &scratch.name, 0x1234_5678).unwrap();
+    assert_eq!(after.values[0].value, 0x1234_5678);
+    assert_eq!(session.regs(pid).unwrap(), after);
+    // Everything else is as it was.
+    assert_eq!(after.values[1..], before.values[1..]);
+
+    // Moving the pc moves the thread: the next step starts from there.
+    let (call, insn) = step_to(&session, pid, InstructionKind::Call);
+    let moved = session.set_reg(pid, pc_name(), call).unwrap();
+    assert_eq!(moved.pc, call);
+    assert_eq!(session.step(pid).unwrap().pc, insn.target.unwrap_or(call));
+
+    assert!(matches!(
+        session.set_reg(pid, "no_such_register", 0),
+        Err(Error::BadRequest(_))
+    ));
+}
+
+fn pc_name() -> &'static str {
+    match Arch::NATIVE {
+        Arch::Aarch64 => "pc",
+        Arch::X86_64 => "rip",
+    }
+}
+
+// A call writes its return address to the stack only on x86; an aarch64
+// call keeps it in a register.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn watchpoint_stops_on_a_write() {
+    use droiddbg_proto::{WatchAccess, Watchpoint};
+
+    let target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    // The call about to run pushes its return address just below the
+    // stack pointer.
+    let (call, insn) = step_to(&session, pid, InstructionKind::Call);
+    let slot = session.regs(pid).unwrap().sp - 8;
+    let watch = Watchpoint {
+        addr: slot,
+        len: 8,
+        access: WatchAccess::Write,
+    };
+    assert_eq!(session.set_watchpoint(watch).unwrap(), [watch]);
+
+    session.cont().unwrap();
+    let stop = next_stop(&rx);
+    assert_eq!(stop.reason, StopReason::Watchpoint);
+    assert_eq!(stop.addr, Some(slot));
+    // The write has happened: the return address is there.
+    let written = read_memory(pid, slot, 8).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(written.try_into().unwrap()),
+        call + insn.len as u64
+    );
+    assert!(session.threads().unwrap().iter().all(|t| t.stopped));
+
+    // A single step into a watched write reports it too.
+    let _ = step_to(&session, pid, InstructionKind::Return);
+    session.step(pid).unwrap();
+    let (_, _) = step_to(&session, pid, InstructionKind::Call);
+    let slot = session.regs(pid).unwrap().sp - 8;
+    session.remove_watchpoint(watch.addr).unwrap();
+    let watch = Watchpoint {
+        addr: slot,
+        ..watch
+    };
+    session.set_watchpoint(watch).unwrap();
+    let stop = session.step(pid).unwrap();
+    assert_eq!(stop.reason, StopReason::Watchpoint);
+    assert_eq!(stop.addr, Some(slot));
+
+    // Removed, it no longer stops anything.
+    assert!(session.remove_watchpoint(slot).unwrap().is_empty());
+    session.cont().unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // What the debug registers cannot express is refused.
+    for bad in [
+        Watchpoint { len: 3, ..watch },
+        Watchpoint {
+            addr: slot + 1,
+            ..watch
+        },
+    ] {
+        assert!(matches!(
+            session.set_watchpoint(bad),
+            Err(Error::BadRequest(_))
+        ));
+    }
+}
