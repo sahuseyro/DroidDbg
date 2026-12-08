@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use droiddbg_proto::{
-    Command, ExitStatus, Instruction, MapRegion, Reply, StopInfo, StopReason, SymbolRef,
-    WatchAccess,
+    Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Reply, ScanFilter, StopInfo,
+    StopReason, SymbolRef, SyscallRecord, ValueKind, WatchAccess,
 };
 use serde_json::{json, Value};
 
@@ -179,6 +179,73 @@ const TOOLS: &[Tool] = &[
         about: "Remove a watchpoint.",
         params: &[PID, ("address", "string", "Address of the watchpoint", true)],
     },
+    Tool {
+        name: "strings",
+        about: "List the text found in memory: UTF-8 and UTF-16 strings. Give module to search a loaded file, or address and length for a range. Use query to keep only strings containing some text. Needs no attach.",
+        params: &[
+            PID,
+            ("module", "string", "Search the regions whose path contains this, for example \"libgame.so\" or \"[heap]\"", false),
+            ("address", "string", "Start of the range to search, instead of module", false),
+            ("length", "integer", "Bytes to search from address, default 65536", false),
+            ("query", "string", "Only strings containing this, ignoring case", false),
+            ("min_length", "integer", "Shortest string to report, default 5", false),
+            ("max", "integer", "Most strings to return, default 100", false),
+        ],
+    },
+    Tool {
+        name: "find_references",
+        about: "Find what refers to an address: code that calls it, jumps to it or takes its address, and memory that holds it as a pointer. Use it on a function to find its callers, or on a string's address to find the code that uses the string. Needs no attach.",
+        params: &[PID, ("address", "string", ADDRESS, true), ("max", "integer", "Most references to return, default 100", false)],
+    },
+    Tool {
+        name: "patches",
+        about: "List the memory changes made with write_memory that are still in place, with the original bytes and the bytes there now.",
+        params: &[PID],
+    },
+    Tool {
+        name: "revert_patch",
+        about: "Undo a write_memory: put the original bytes back. Without an address, undoes all of them.",
+        params: &[PID, ("address", "string", "Any address inside the patch", false)],
+    },
+    Tool {
+        name: "value_search",
+        about: "Start a search for a number in writable memory, such as a score or a health value, and remember every place it was found. Follow with value_refine after the value has changed in the program to narrow the places down to the right one. Needs no attach.",
+        params: &[
+            PID,
+            ("value", "string", "The number to look for", true),
+            ("type", "string", "i8, i16, i32 (default), i64, f32 or f64", false),
+            ("max", "integer", "Most places to list, default 20", false),
+        ],
+    },
+    Tool {
+        name: "value_refine",
+        about: "Narrow down the search value_search started: keep only the places whose value now passes the filter. Repeat until few are left.",
+        params: &[
+            PID,
+            ("filter", "string", "equal (to value), changed, unchanged, increased or decreased, compared with the previous look; any only shows the current values", true),
+            ("value", "string", "The number to compare with, for equal", false),
+            ("max", "integer", "Most places to list, default 20", false),
+        ],
+    },
+    Tool {
+        name: "trace_syscalls",
+        about: "Turn the system call log of an attached process on or off. While it is on every system call the process makes is recorded with its arguments, result and the file path it names; read the record with syscall_log. The process runs slower while logged.",
+        params: &[
+            PID,
+            ("enabled", "boolean", "true to start logging, false to stop", true),
+            ("only", "string", "Record only these calls, separated by commas, for example \"openat,connect,read\"", false),
+        ],
+    },
+    Tool {
+        name: "syscall_log",
+        about: "Show the system calls recorded since the last look, oldest first, as name(arguments) = result. Trailing zero arguments are left out; a negative result is an error. Requires trace_syscalls.",
+        params: &[
+            PID,
+            ("wait_ms", "integer", "Collect for this long before answering, default 300", false),
+            ("max", "integer", "Most calls to show, default 100; the newest are kept", false),
+            ("filter", "string", "Only calls whose line contains this, such as a name or part of a path", false),
+        ],
+    },
 ];
 
 /// The tool list in the shape `tools/list` returns.
@@ -292,6 +359,129 @@ fn reason_text(stop: &StopInfo) -> String {
     }
 }
 
+/// The width and kind of a value type such as `i32`.
+fn value_type(name: &str) -> Result<(usize, ValueKind), String> {
+    Ok(match name {
+        "i8" => (1, ValueKind::Int),
+        "i16" => (2, ValueKind::Int),
+        "i32" => (4, ValueKind::Int),
+        "i64" => (8, ValueKind::Int),
+        "f32" => (4, ValueKind::Float),
+        "f64" => (8, ValueKind::Float),
+        other => {
+            return Err(format!(
+                "type must be i8, i16, i32, i64, f32 or f64, not {other}"
+            ))
+        }
+    })
+}
+
+/// A number the assistant gave, as the bytes memory holds it in.
+fn value_bytes(args: &Value, width: usize, kind: ValueKind) -> Result<Vec<u8>, String> {
+    let given = match args.get("value") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return Err("value is required".into()),
+    };
+    let bad = || format!("value is not a number: {given}");
+    if kind == ValueKind::Float {
+        let number: f64 = given.parse().map_err(|_| bad())?;
+        return Ok(match width {
+            4 => (number as f32).to_le_bytes().to_vec(),
+            _ => number.to_le_bytes().to_vec(),
+        });
+    }
+    let number: i128 = match given.strip_prefix('-') {
+        Some(rest) => -(parse_number(rest).ok_or_else(bad)? as i128),
+        None => parse_number(&given).ok_or_else(bad)? as i128,
+    };
+    let bits = 8 * width as u32;
+    if number < -(1i128 << (bits - 1)) || number >= (1i128 << bits) {
+        return Err(format!("{given} does not fit in {width} bytes"));
+    }
+    Ok((number as i64).to_le_bytes()[..width].to_vec())
+}
+
+fn value_text(bytes: &[u8], float: bool) -> String {
+    match (float, bytes.len()) {
+        (true, 4) => f32::from_le_bytes(bytes.try_into().expect("4 bytes")).to_string(),
+        (true, 8) => f64::from_le_bytes(bytes.try_into().expect("8 bytes")).to_string(),
+        _ => {
+            let mut wide = [0u8; 8];
+            wide[..bytes.len()].copy_from_slice(bytes);
+            let shift = 64 - 8 * bytes.len() as u32;
+            ((i64::from_le_bytes(wide) << shift) >> shift).to_string()
+        }
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A system call's result the way strace prints it.
+fn result_text(ret: i64) -> String {
+    let name = match -ret {
+        1 => "EPERM",
+        2 => "ENOENT",
+        3 => "ESRCH",
+        4 => "EINTR",
+        5 => "EIO",
+        9 => "EBADF",
+        10 => "ECHILD",
+        11 => "EAGAIN",
+        12 => "ENOMEM",
+        13 => "EACCES",
+        14 => "EFAULT",
+        16 => "EBUSY",
+        17 => "EEXIST",
+        19 => "ENODEV",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        22 => "EINVAL",
+        24 => "EMFILE",
+        25 => "ENOTTY",
+        28 => "ENOSPC",
+        32 => "EPIPE",
+        38 => "ENOSYS",
+        95 => "EOPNOTSUPP",
+        110 => "ETIMEDOUT",
+        111 => "ECONNREFUSED",
+        115 => "EINPROGRESS",
+        // The kernel's own codes for a call that a signal cut short and
+        // that starts again by itself.
+        512..=516 => "interrupted, restarts",
+        _ => "",
+    };
+    match ret {
+        -4095..=-1 if !name.is_empty() => format!("-1 {name}"),
+        -4095..=-1 => format!("-1 errno {}", -ret),
+        0..=0xffff => ret.to_string(),
+        _ => format!("{ret:#x}"),
+    }
+}
+
+fn call_text(call: &SyscallRecord) -> String {
+    // The daemon sends as many arguments as the call takes.
+    let args: Vec<String> = call
+        .args
+        .iter()
+        .map(|&a| if a > 0xffff { hex(a) } else { a.to_string() })
+        .collect();
+    let mut out = format!("[{}] {}({})", call.tid, call.name, args.join(", "));
+    if let Some(ret) = call.ret {
+        let _ = write!(out, " = {}", result_text(ret));
+    }
+    if let Some(path) = &call.path {
+        let _ = write!(out, "  \"{path}\"");
+    }
+    out
+}
+
 fn exit_text(status: ExitStatus) -> String {
     match status {
         ExitStatus::Code(code) => format!("exited with code {code}"),
@@ -339,6 +529,14 @@ impl Server {
             "wait_for_stop" => self.wait_for_stop(args),
             "set_breakpoint" | "remove_breakpoint" => self.breakpoint(name, args),
             "set_watchpoint" | "remove_watchpoint" => self.watchpoint(name, args),
+            "strings" => self.strings(args),
+            "find_references" => self.find_references(args),
+            "patches" => self.patches(args),
+            "revert_patch" => self.revert_patch(args),
+            "value_search" => self.value_search(args),
+            "value_refine" => self.value_refine(args),
+            "trace_syscalls" => self.trace_syscalls(args),
+            "syscall_log" => self.syscall_log(args),
             other => Err(format!("there is no tool called {other}")),
         }
     }
@@ -1080,5 +1278,373 @@ impl Server {
             hex(addr),
             watchpoints.len()
         ))
+    }
+
+    fn strings(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let max = number(args, "max")?.unwrap_or(100).clamp(1, 2000) as usize;
+        let min_len = number(args, "min_length")?.unwrap_or(5).clamp(2, 256) as u32;
+        let query = text(args, "query").unwrap_or("").to_string();
+        // The ranges to search, each with the name it goes by.
+        let ranges: Vec<(u64, u64, String)> = match (text(args, "module"), args.get("address")) {
+            (Some(module), _) => {
+                let Reply::Maps { regions } = self.ask(Command::Maps { pid })? else {
+                    return Err("unexpected reply".into());
+                };
+                let chosen: Vec<_> = regions
+                    .into_iter()
+                    .filter(|r| r.readable() && r.path.contains(module))
+                    .map(|r| (r.start, r.len(), r.path))
+                    .collect();
+                if chosen.is_empty() {
+                    return Err(format!(
+                        "no readable region has {module} in its path; see memory_map"
+                    ));
+                }
+                chosen
+            }
+            (None, Some(value)) if !value.is_null() => {
+                let addr = self.address(pid, Some(value))?;
+                let len = number(args, "length")?.unwrap_or(65536).max(1);
+                vec![(addr, len, String::new())]
+            }
+            _ => return Err("give module, or address and length".into()),
+        };
+        let mut out = String::new();
+        let mut found = 0usize;
+        let mut more = false;
+        for (addr, len, _) in ranges {
+            if found >= max {
+                more = true;
+                break;
+            }
+            let cmd = Command::Strings {
+                pid,
+                addr,
+                len: len.min(1 << 30),
+                min_len,
+                query: query.clone(),
+                max: (max - found) as u32,
+            };
+            let Reply::Strings { strings, truncated } = self.ask(cmd)? else {
+                return Err("unexpected reply".into());
+            };
+            more |= truncated;
+            found += strings.len();
+            for s in strings {
+                let kind = if s.wide { "utf16" } else { "     " };
+                let _ = writeln!(out, "{}  {kind}  {:?}", hex(s.addr), s.text);
+            }
+        }
+        Ok(format!(
+            "{found} string{}{}\n{out}",
+            if found == 1 { "" } else { "s" },
+            if more {
+                " (there are more; use query or raise max)"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    fn find_references(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let addr = self.address(pid, args.get("address"))?;
+        let max = number(args, "max")?.unwrap_or(100).clamp(1, 2000) as u32;
+        let Reply::Refs { refs, truncated } = self.ask(Command::FindRefs { pid, addr, max })?
+        else {
+            return Err("unexpected reply".into());
+        };
+        let addrs: Vec<u64> = refs.iter().map(|r| r.addr).collect();
+        let places = self.locate(pid, &addrs)?;
+        let target = self.locate(pid, &[addr])?.remove(0).unwrap_or_default();
+        let mut out = format!(
+            "{} reference{} to {} {target}{}\n",
+            refs.len(),
+            if refs.len() == 1 { "" } else { "s" },
+            hex(addr),
+            if truncated { " (there are more)" } else { "" }
+        );
+        for (reference, place) in refs.iter().zip(places) {
+            let kind = match reference.kind {
+                RefKind::Call => "call",
+                RefKind::Jump => "jump",
+                RefKind::Branch => "branch",
+                RefKind::Address => "address",
+                RefKind::Pointer => "pointer",
+            };
+            let _ = writeln!(
+                out,
+                "{}  {kind:<7}  {}",
+                hex(reference.addr),
+                place.unwrap_or_default()
+            );
+        }
+        if refs.is_empty() {
+            out.push_str(
+                "(nothing refers to it directly; code may reach it through a register or a table)\n",
+            );
+        }
+        Ok(out)
+    }
+
+    fn patch_list(&mut self, pid: i32, patches: &[Patch], bytes: &[u8]) -> Outcome {
+        let addrs: Vec<u64> = patches.iter().map(|p| p.addr).collect();
+        let places = self.locate(pid, &addrs)?;
+        let mut out = format!(
+            "{} patch{} in place\n",
+            patches.len(),
+            if patches.len() == 1 { "" } else { "es" }
+        );
+        let mut offset = 0usize;
+        for (patch, place) in patches.iter().zip(places) {
+            let len = patch.len as usize;
+            let original = bytes.get(offset..offset + len).unwrap_or(&[]);
+            let current = bytes.get(offset + len..offset + 2 * len).unwrap_or(&[]);
+            offset += 2 * len;
+            let shown = len.min(32);
+            let _ = writeln!(
+                out,
+                "{}  {len} byte{}  {}\n    was {}{}\n    now {}{}",
+                hex(patch.addr),
+                if len == 1 { "" } else { "s" },
+                place.unwrap_or_default(),
+                hex_bytes(&original[..shown.min(original.len())]),
+                if len > shown { " ..." } else { "" },
+                hex_bytes(&current[..shown.min(current.len())]),
+                if len > shown { " ..." } else { "" },
+            );
+        }
+        Ok(out)
+    }
+
+    fn patches(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let (reply, bytes) = self.link()?.call(Command::Patches { pid }, &[])?;
+        let Reply::Patches { patches } = reply else {
+            return Err("unexpected reply".into());
+        };
+        self.patch_list(pid, &patches, &bytes)
+    }
+
+    fn revert_patch(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let addr = match args.get("address") {
+            Some(value) if !value.is_null() => Some(self.address(pid, Some(value))?),
+            _ => None,
+        };
+        let (reply, bytes) = self.link()?.call(Command::RevertPatch { pid, addr }, &[])?;
+        let Reply::Patches { patches } = reply else {
+            return Err("unexpected reply".into());
+        };
+        let list = self.patch_list(pid, &patches, &bytes)?;
+        Ok(match addr {
+            Some(addr) => format!("The original bytes are back at {}. {list}", hex(addr)),
+            None => format!("Every patch is undone. {list}"),
+        })
+    }
+
+    /// Where a value search stands, from the daemon's reply about it.
+    fn search_report(&mut self, pid: i32, reply: Reply, values: &[u8]) -> Outcome {
+        let Reply::ScanSet {
+            count,
+            addrs,
+            width,
+            truncated,
+        } = reply
+        else {
+            return Err("unexpected reply".into());
+        };
+        let float = self
+            .link()?
+            .targets
+            .get(&pid)
+            .is_some_and(|t| t.float_search);
+        let places = self.locate(pid, &addrs)?;
+        let mut out = format!(
+            "{count} place{}{}\n",
+            if count == 1 { "" } else { "s" },
+            if truncated {
+                " (the first search found more than it could keep; refine before trusting the count)"
+            } else {
+                ""
+            }
+        );
+        let width = width as usize;
+        for (index, (addr, place)) in addrs.iter().zip(places).enumerate() {
+            let value = values
+                .get(index * width..(index + 1) * width)
+                .map(|bytes| value_text(bytes, float))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{}  = {value:<12}  {}",
+                hex(*addr),
+                place.unwrap_or_default()
+            );
+        }
+        if count as usize > addrs.len() {
+            let _ = writeln!(out, "({} more not listed)", count as usize - addrs.len());
+        }
+        match count {
+            0 => out.push_str("Nothing is left; start again with value_search.\n"),
+            1 => out.push_str(
+                "One place left: write_memory changes it, set_watchpoint finds the code that does.\n",
+            ),
+            _ => out.push_str(
+                "Change the value in the program, then call value_refine to narrow these down.\n",
+            ),
+        }
+        Ok(out)
+    }
+
+    fn value_search(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let (width, kind) = value_type(text(args, "type").unwrap_or("i32"))?;
+        let value = value_bytes(args, width, kind)?;
+        let max = number(args, "max")?.unwrap_or(20).clamp(1, 500) as u32;
+        let cmd = Command::ScanNew {
+            pid,
+            kind,
+            writable_only: true,
+            max,
+        };
+        let (reply, values) = self.link()?.call(cmd, &value)?;
+        self.link()?.targets.entry(pid).or_default().float_search = kind == ValueKind::Float;
+        self.search_report(pid, reply, &values)
+    }
+
+    fn value_refine(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let filter = match text(args, "filter").ok_or("filter is required")? {
+            "equal" => ScanFilter::Equal,
+            "changed" => ScanFilter::Changed,
+            "unchanged" => ScanFilter::Unchanged,
+            "increased" => ScanFilter::Increased,
+            "decreased" => ScanFilter::Decreased,
+            "any" => ScanFilter::Any,
+            other => {
+                return Err(format!(
+                "filter must be equal, changed, unchanged, increased, decreased or any, not {other}"
+            ))
+            }
+        };
+        let max = number(args, "max")?.unwrap_or(20).clamp(1, 500) as u32;
+        let value = if filter == ScanFilter::Equal {
+            // The width is the search's; ask where it stands to learn it.
+            let cmd = Command::ScanRefine {
+                pid,
+                filter: ScanFilter::Any,
+                max: 1,
+            };
+            let Reply::ScanSet { width, .. } = self.ask(cmd)? else {
+                return Err("unexpected reply".into());
+            };
+            let float = self
+                .link()?
+                .targets
+                .get(&pid)
+                .is_some_and(|t| t.float_search);
+            let kind = if float {
+                ValueKind::Float
+            } else {
+                ValueKind::Int
+            };
+            value_bytes(args, width as usize, kind)?
+        } else {
+            Vec::new()
+        };
+        let (reply, values) = self
+            .link()?
+            .call(Command::ScanRefine { pid, filter, max }, &value)?;
+        self.search_report(pid, reply, &values)
+    }
+
+    fn trace_syscalls(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let enabled = args
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or("enabled must be true or false")?;
+        let only: Vec<String> = text(args, "only")
+            .unwrap_or("")
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let cmd = Command::TraceSyscalls {
+            pid,
+            enabled,
+            only: only.clone(),
+        };
+        self.ask(cmd)?;
+        if !enabled {
+            return Ok(format!(
+                "System calls of {pid} are no longer logged. What was recorded is still in syscall_log."
+            ));
+        }
+        let target = self.link()?.targets.entry(pid).or_default();
+        target.calls.clear();
+        target.calls_dropped = 0;
+        let running = target.stop.is_none();
+        Ok(format!(
+            "Logging {} of {pid}. {}Read them with syscall_log.",
+            if only.is_empty() {
+                "every system call".to_string()
+            } else {
+                only.join(", ")
+            },
+            if running {
+                ""
+            } else {
+                "The process is stopped and makes none until it is resumed. "
+            }
+        ))
+    }
+
+    fn syscall_log(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let wait = number(args, "wait_ms")?.unwrap_or(300).min(30_000);
+        let max = number(args, "max")?.unwrap_or(100).clamp(1, 2000) as usize;
+        let filter = text(args, "filter").map(str::to_lowercase);
+        self.link()?.listen(Duration::from_millis(wait));
+        let target = self.link()?.targets.entry(pid).or_default();
+        let dropped = std::mem::take(&mut target.calls_dropped);
+        let lines: Vec<String> = std::mem::take(&mut target.calls)
+            .iter()
+            .map(call_text)
+            .filter(|line| {
+                filter
+                    .as_ref()
+                    .map_or(true, |f| line.to_lowercase().contains(f))
+            })
+            .collect();
+        let skipped = lines.len().saturating_sub(max);
+        let mut out = format!(
+            "{} system call{}",
+            lines.len(),
+            if lines.len() == 1 { "" } else { "s" }
+        );
+        if skipped > 0 {
+            let _ = write!(out, ", the last {max} shown");
+        }
+        if dropped > 0 {
+            let _ = write!(out, " ({dropped} older ones were not kept)");
+        }
+        out.push('\n');
+        for line in &lines[skipped..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if lines.is_empty() {
+            out.push_str(
+                "(none: the process may be stopped, blocked, or not logged; see trace_syscalls and status)\n",
+            );
+        }
+        // A stop or an exit that came in meanwhile is worth knowing about.
+        if let Some(text) = self.report(pid)? {
+            let _ = write!(out, "\n{text}");
+        }
+        Ok(out)
     }
 }

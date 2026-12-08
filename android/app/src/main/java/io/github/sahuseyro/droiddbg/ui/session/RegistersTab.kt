@@ -38,7 +38,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import io.github.sahuseyro.droiddbg.proto.Register
+import io.github.sahuseyro.droiddbg.proto.SyscallRecord
+import io.github.sahuseyro.droiddbg.ui.isSyscallError
+import io.github.sahuseyro.droiddbg.ui.syscallArgs
+import io.github.sahuseyro.droiddbg.ui.syscallResult
 import io.github.sahuseyro.droiddbg.proto.Registers
 import io.github.sahuseyro.droiddbg.ui.Button
 import io.github.sahuseyro.droiddbg.ui.ButtonStyle
@@ -75,11 +81,35 @@ fun RegistersTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
 
         TargetState.Exited -> EmptyState("Process exited", "There are no threads left to inspect.", modifier)
 
-        TargetState.Running -> EmptyState(
-            "Running",
-            "Registers change too fast to read while the process runs. Pause it to look.",
-            modifier.padding(bottom = DockClearance),
-        ) { Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = !vm.busy) }
+        // A running program has no registers to show, but its system calls
+        // can be followed as they happen.
+        TargetState.Running -> if (vm.tracing || vm.calls.isNotEmpty()) {
+            Column(modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Running", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
+                        Text("Pause it to read its registers.", style = Dbg.Caption)
+                    }
+                    Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = !vm.busy, height = 40.dp)
+                }
+                SyscallLog(vm)
+            }
+        } else {
+            EmptyState(
+                "Running",
+                "Registers change too fast to read while the process runs. Pause it to look, " +
+                    "or follow the system calls it makes as it runs.",
+                modifier.padding(bottom = DockClearance),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = !vm.busy)
+                    Button("Log system calls", onClick = { vm.traceCalls(true) }, style = ButtonStyle.Soft, enabled = !vm.busy)
+                }
+            }
+        }
 
         TargetState.Stopped -> Stopped(vm, modifier)
     }
@@ -121,7 +151,7 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
         }
 
         Row(
-            Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            Modifier.horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ThreadView.entries.forEach { view ->
@@ -138,7 +168,116 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
             ThreadView.Registers -> RegisterGrid(vm, registers)
             ThreadView.Calls -> CallStack(vm)
             ThreadView.Stack -> StackWords(vm, registers)
+            ThreadView.Syscalls -> SyscallLog(vm)
         }
+    }
+}
+
+/**
+ * The system calls the program makes, newest first: what it asked the
+ * kernel for, the file it named and what came back.
+ */
+@Composable
+private fun SyscallLog(vm: SessionViewModel) {
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextInput(
+                value = vm.syscallFilter,
+                onValueChange = { vm.syscallFilter = it },
+                placeholder = "every call, or openat read …",
+                label = "Only",
+                mono = true,
+                imeAction = ImeAction.Done,
+                onSubmit = { vm.traceCalls(true) },
+                height = 44.dp,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                if (vm.tracing) "Stop" else "Log",
+                onClick = { vm.traceCalls(!vm.tracing) },
+                style = if (vm.tracing) ButtonStyle.Light else ButtonStyle.Accent,
+                enabled = !vm.busy,
+                height = 44.dp,
+            )
+        }
+        val calls = vm.calls
+        if (calls.isEmpty()) {
+            EmptyState(
+                if (vm.tracing) "Waiting for a call" else "System calls",
+                if (vm.tracing) {
+                    "Nothing yet. The log fills as the program runs: resume it, or step over a call."
+                } else {
+                    "Every file the program opens, every byte it reads or sends goes through a system call. " +
+                        "Log them, then let the program run."
+                },
+                Modifier.padding(bottom = DockClearance),
+            )
+            return@Column
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp).height(36.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (vm.callCount == 1L) "1 call" else "${vm.callCount} calls",
+                style = Dbg.DataSmall,
+                color = if (vm.tracing) Dbg.CopperLight else Dbg.TextDim,
+            )
+            if (vm.callCount > calls.size) {
+                Spacer(Modifier.width(8.dp))
+                Text("newest ${calls.size} kept", style = Dbg.DataTiny)
+            }
+            Spacer(Modifier.weight(1f))
+            Button("Clear", onClick = vm::clearCalls, style = ButtonStyle.Soft, height = 30.dp)
+            Spacer(Modifier.width(8.dp))
+        }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = DockClearance)) {
+            items(calls.size) { index ->
+                SyscallRow(calls[calls.size - 1 - index], several = vm.threads.size > 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyscallRow(call: SyscallRecord, several: Boolean) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(call.name, style = Dbg.DataSmall, fontWeight = FontWeight.Medium, color = Dbg.Text, maxLines = 1)
+                if (several) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(call.tid.toString(), style = Dbg.DataTiny, color = Dbg.TextFaint)
+                }
+            }
+            // The file it names says more than the pointer to that name.
+            Text(
+                call.path ?: syscallArgs(call.args).ifEmpty { "no arguments" },
+                style = Dbg.DataTiny,
+                color = if (call.path != null) Dbg.Heap else Dbg.TextDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        val ret = call.ret
+        Text(
+            if (ret == null) "…" else syscallResult(ret),
+            style = Dbg.DataSmall,
+            color = when {
+                ret == null -> Dbg.TextFaint
+                isSyscallError(ret) -> Dbg.Code
+                else -> Dbg.CopperLight
+            },
+            maxLines = 1,
+        )
     }
 }
 

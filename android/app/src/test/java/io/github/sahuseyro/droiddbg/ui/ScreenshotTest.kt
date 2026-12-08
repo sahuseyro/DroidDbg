@@ -14,7 +14,10 @@ import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.InstructionKind
 import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.proto.ScanFilter
 import io.github.sahuseyro.droiddbg.proto.StopReason
+import io.github.sahuseyro.droiddbg.ui.session.NoteField
+import io.github.sahuseyro.droiddbg.ui.session.SearchMode
 import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessFilter
@@ -189,12 +192,202 @@ class ScreenshotTest {
     fun searchResults() {
         val vm = session()
         vm.tab = SessionTab.Search
-        vm.searchKind = PatternKind.Text
+        vm.searchMode = SearchMode.Text
         vm.searchInput = "while"
         vm.searchWritableOnly = false
         vm.search()
         waitUntil(10_000) { vm.searchHits != null }
         shoot("session-search") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** Swaps the target for a program that holds a number and raises it when told to. */
+    private fun counter(flag: File): SessionViewModel {
+        target.destroyForcibly()
+        val program = "import ctypes, os, time\n" +
+            "score = ctypes.c_int(133742)\n" +
+            "while True:\n" +
+            "    if os.path.exists('${flag.path}'):\n" +
+            "        score.value += 58\n" +
+            "        os.remove('${flag.path}')\n" +
+            "    time.sleep(0.01)\n"
+        target = ProcessBuilder("python3", "-c", program).start()
+        targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
+        Thread.sleep(400)
+        val vm = SessionViewModel(client, scope, targetPid, "game", "python3 game.py")
+        waitUntil(5_000) { vm.regions.isNotEmpty() }
+        return vm
+    }
+
+    /** Finds a number, lets it change and keeps only the places that followed it. */
+    private fun refinedNumber(): SessionViewModel {
+        val flag = File.createTempFile("droiddbg", ".flag").apply { delete() }
+        val vm = counter(flag)
+        vm.tab = SessionTab.Search
+        vm.searchMode = SearchMode.Number
+        vm.searchInput = "133742"
+        vm.search()
+        waitUntil(20_000) { vm.valueSearch != null && !vm.searching }
+        check(vm.valueSearch!!.count >= 1) { "the number was not found" }
+        flag.writeText("")
+        waitUntil(5_000) { !flag.exists() }
+        Thread.sleep(50)
+        vm.refineValues(ScanFilter.Increased)
+        waitUntil(20_000) { vm.valueSearch?.rounds == 2 && !vm.searching }
+        val left = vm.valueSearch!!
+        check(left.count >= 1 && left.hits.any { it.value == "133800" }) { "lost the number: $left" }
+        return vm
+    }
+
+    @Test
+    fun numberSearch() {
+        val vm = refinedNumber()
+        shoot("session-search-number") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-320dpi")
+    fun numberSearchOnANarrowScreen() {
+        // A number found in many places, so the ways to narrow it are offered.
+        val vm = counter(File.createTempFile("droiddbg", ".flag").apply { delete() })
+        vm.tab = SessionTab.Search
+        vm.searchMode = SearchMode.Number
+        vm.searchInput = "1"
+        vm.search()
+        waitUntil(20_000) { vm.valueSearch != null && !vm.searching }
+        check(vm.valueSearch!!.count > 1)
+        shoot("check-narrow-number") {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1.15f)) {
+                SessionScreen(vm, onBack = {})
+            }
+        }
+    }
+
+    private fun listedStrings(): SessionViewModel {
+        val vm = session()
+        vm.tab = SessionTab.Search
+        vm.searchMode = SearchMode.Strings
+        vm.stringsModule = "dash"
+        vm.searchInput = "Bad"
+        vm.search()
+        waitUntil(20_000) { vm.strings != null && !vm.searching }
+        check(vm.strings!!.any { it.text.contains("Bad substitution") }) { "strings: ${vm.strings}" }
+        return vm
+    }
+
+    @Test
+    fun stringList() {
+        val vm = listedStrings()
+        shoot("session-strings") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** From a string to the code that uses it. */
+    @Test
+    fun referencesToAString() {
+        val vm = listedStrings()
+        vm.findReferences(vm.strings!!.first { it.text.contains("Bad substitution") }.addr)
+        waitUntil(30_000) { vm.references != null && !vm.referencesLoading }
+        check(vm.references!!.refs.isNotEmpty()) { "nothing refers to the string" }
+        check(vm.tab == SessionTab.Code)
+        shoot("session-references") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun patchList() {
+        val vm = session()
+        vm.openShell()
+        vm.editing = true
+        listOf(0x9, 0x0, 0x9, 0x0, 0xc, 0x3).forEach { nibble ->
+            val before = vm.edited.size
+            vm.typeNibble(nibble)
+            if (vm.pendingNibble == null) waitUntil(5_000) { vm.edited.size > before }
+        }
+        vm.editing = false
+        vm.openPatches()
+        waitUntil(5_000) { vm.patches != null }
+        check(vm.patches!!.sumOf { it.current.size } == 3) { "patches: ${vm.patches}" }
+        shoot("session-patches") { SessionScreen(vm, onBack = {}) }
+        vm.revertPatch(null)
+        waitUntil(5_000) { vm.patches?.isEmpty() == true && vm.edited.isEmpty() }
+    }
+
+    /** A shell that keeps opening a file, logged and then paused. */
+    private fun loggedCalls(): SessionViewModel {
+        target.destroyForcibly()
+        target = ProcessBuilder("sh", "-c", "while :; do read line < /proc/sys/kernel/ostype; done").start()
+        targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
+        Thread.sleep(150)
+        val vm = SessionViewModel(client, scope, targetPid, "sh", "sh -c while :; do read line < /proc/sys/kernel/ostype; done")
+        waitUntil(5_000) { vm.regions.isNotEmpty() }
+        vm.tab = SessionTab.Registers
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
+        vm.traceCalls(true)
+        waitUntil(5_000) { vm.tracing }
+        vm.resume()
+        // Pausing is refused while the resume is still being answered.
+        waitUntil(10_000) { vm.calls.size > 40 && !vm.busy }
+        vm.pause()
+        waitUntil(10_000) { vm.target == TargetState.Stopped && vm.registers != null && !vm.busy }
+        vm.traceCalls(false)
+        waitUntil(5_000) { !vm.tracing }
+        check(vm.calls.any { it.name == "openat" && it.path == "/proc/sys/kernel/ostype" }) { "calls: ${vm.calls.take(8)}" }
+        vm.threadView = ThreadView.Syscalls
+        return vm
+    }
+
+    @Test
+    fun systemCalls() {
+        val vm = loggedCalls()
+        shoot("session-syscalls") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-320dpi")
+    fun systemCallsOnANarrowScreen() {
+        val vm = loggedCalls()
+        shoot("check-narrow-syscalls") {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1.15f)) {
+                SessionScreen(vm, onBack = {})
+            }
+        }
+    }
+
+    /** A listing with the user's own names and remarks in it. */
+    @Test
+    fun labelsAndComments() {
+        val (vm, _) = annotated()
+        shoot("session-notes") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun noteEditor() {
+        val (vm, line) = annotated()
+        vm.editNote(line, NoteField.Label)
+        shoot("check-note-editor") { SessionScreen(vm, onBack = {}) }
+    }
+
+    private fun annotated(): Pair<SessionViewModel, ULong> {
+        val vm = session()
+        vm.tab = SessionTab.Code
+        vm.codeInput = "malloc"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        val malloc = vm.symbolHits!!.first().addr
+        vm.openCode(malloc)
+        waitUntil(5_000) { vm.code.isNotEmpty() && !vm.codeLoading }
+        vm.codeInput = ""
+        val branch = vm.code.first { it.addr > malloc && it.insn.kind == InstructionKind.Branch && it.insn.target != null }
+        vm.editNote(branch.insn.target, NoteField.Label)
+        vm.noteInput = "slow path"
+        vm.submitNote()
+        vm.editNote(branch.addr, NoteField.Comment)
+        vm.noteInput = "taken when the size is too large for a bin"
+        vm.submitNote()
+        check(vm.labelAt(branch.insn.target!!) == "slow_path")
+        vm.codeSelected = branch.addr
+        return vm to branch.addr
     }
 
     @Test

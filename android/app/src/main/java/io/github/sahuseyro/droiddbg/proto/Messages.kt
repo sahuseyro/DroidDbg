@@ -118,6 +118,49 @@ sealed interface Command {
 
     @Serializable @SerialName("find_symbols")
     data class FindSymbols(val pid: Int, val query: String, val max: Int = 100) : Command
+
+    /** Text in [len] bytes at [addr]; [query] keeps only strings containing it. */
+    @Serializable @SerialName("strings")
+    data class Strings(
+        val pid: Int,
+        val addr: ULong,
+        val len: ULong,
+        @SerialName("min_len") val minLen: Int = 4,
+        val query: String = "",
+        val max: Int = 1000,
+    ) : Command
+
+    /** Code and memory that refer to [addr]. */
+    @Serializable @SerialName("find_refs")
+    data class FindRefs(val pid: Int, val addr: ULong, val max: Int = 500) : Command
+
+    /** The reply payload holds each patch's original bytes, then its current ones. */
+    @Serializable @SerialName("patches")
+    data class Patches(val pid: Int) : Command
+
+    /** Undoes the patch containing [addr], or all of them. Answers like [Patches]. */
+    @Serializable @SerialName("revert_patch")
+    data class RevertPatch(val pid: Int, val addr: ULong? = null) : Command
+
+    /** Starts a value search for the number in the request payload. */
+    @Serializable @SerialName("scan_new")
+    data class ScanNew(
+        val pid: Int,
+        val kind: ValueKind = ValueKind.Int,
+        @SerialName("writable_only") val writableOnly: Boolean = true,
+        val max: Int = 200,
+    ) : Command
+
+    /** Keeps the places whose value passes [filter]; `equal` compares with the payload. */
+    @Serializable @SerialName("scan_refine")
+    data class ScanRefine(val pid: Int, val filter: ScanFilter, val max: Int = 200) : Command
+
+    @Serializable @SerialName("scan_clear")
+    data class ScanClear(val pid: Int) : Command
+
+    /** Turns the system call log on or off; [only] names the calls to report. */
+    @Serializable @SerialName("trace_syscalls")
+    data class TraceSyscalls(val pid: Int, val enabled: Boolean, val only: List<String> = emptyList()) : Command
 }
 
 @Serializable
@@ -180,6 +223,22 @@ sealed interface Reply {
     @Serializable @SerialName("watchpoints")
     data class Watchpoints(val watchpoints: List<Watchpoint>) : Reply
 
+    @Serializable @SerialName("strings")
+    data class Strings(val strings: List<FoundString>, val truncated: Boolean) : Reply
+
+    @Serializable @SerialName("refs")
+    data class Refs(val refs: List<Reference>, val truncated: Boolean) : Reply
+
+    @Serializable @SerialName("patches")
+    data class Patches(val patches: List<Patch>) : Reply
+
+    /**
+     * Where a value search stands: [count] places, the first of them in
+     * [addrs], and in the payload the value at each, [width] bytes apiece.
+     */
+    @Serializable @SerialName("scan_set")
+    data class ScanSet(val count: Long, val addrs: List<ULong>, val width: Int, val truncated: Boolean) : Reply
+
     @Serializable @SerialName("done")
     data object Done : Reply
 }
@@ -196,6 +255,57 @@ sealed interface Event {
     /** The process is gone and its debug session is closed. */
     @Serializable @SerialName("exited")
     data class Exited(override val pid: Int, val status: ExitStatus) : Event
+
+    /** System calls finished since the last such event, oldest first. */
+    @Serializable @SerialName("syscalls")
+    data class Syscalls(override val pid: Int, val calls: List<SyscallRecord>) : Event
+}
+
+/** One system call; [ret] is absent for calls that do not return. */
+@Serializable
+data class SyscallRecord(
+    val tid: Int,
+    val nr: Long,
+    val name: String,
+    val args: List<ULong>,
+    val ret: Long? = null,
+    val path: String? = null,
+)
+
+@Serializable
+data class FoundString(val addr: ULong, val text: String, val wide: Boolean = false)
+
+@Serializable
+data class Reference(val addr: ULong, val kind: RefKind, val symbol: SymbolRef? = null)
+
+@Serializable
+enum class RefKind(val label: String) {
+    @SerialName("call") Call("call"),
+    @SerialName("jump") Jump("jump"),
+    @SerialName("branch") Branch("branch"),
+    /** Code that computes the address or reads what is stored there. */
+    @SerialName("address") Address("uses"),
+    /** Memory holding the address as a pointer. */
+    @SerialName("pointer") Pointer("pointer"),
+}
+
+@Serializable
+data class Patch(val addr: ULong, val len: Int)
+
+@Serializable
+enum class ValueKind {
+    @SerialName("int") Int,
+    @SerialName("float") Float,
+}
+
+@Serializable
+enum class ScanFilter(val label: String) {
+    @SerialName("equal") Equal("Equal"),
+    @SerialName("changed") Changed("Changed"),
+    @SerialName("unchanged") Unchanged("Same"),
+    @SerialName("increased") Increased("Higher"),
+    @SerialName("decreased") Decreased("Lower"),
+    @SerialName("any") Any("Any"),
 }
 
 @Serializable

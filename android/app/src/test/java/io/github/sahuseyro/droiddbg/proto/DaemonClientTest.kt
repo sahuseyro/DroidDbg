@@ -65,7 +65,7 @@ class DaemonClientTest {
     @Test
     fun handshakeAndProcessList() = test {
         val hello = client.request<Reply.Hello>(Command.Hello)
-        assertEquals(3, hello.protocol)
+        assertEquals(4, hello.protocol)
         assertEquals(daemon.pidCompat(), hello.pid)
 
         val me = ownPid()

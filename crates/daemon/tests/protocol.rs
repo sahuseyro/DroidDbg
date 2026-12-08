@@ -139,6 +139,333 @@ fn inspection_requests() {
     );
 }
 
+#[inline(never)]
+fn called_from_the_test(x: u64) -> u64 {
+    std::hint::black_box(x).wrapping_mul(31)
+}
+
+#[test]
+fn strings_references_patches_and_value_search() {
+    use droiddbg_proto::{RefKind, ScanFilter, ValueKind};
+
+    let mut client = Client::connect(&start_daemon("analysis")).unwrap();
+    let pid = std::process::id() as i32;
+
+    // Strings: plain and wide text in a buffer of our own, filtered by a query.
+    let mut text = vec![0u8; 4096];
+    text[100..118].copy_from_slice(b"droiddbg-test-flag");
+    for (i, c) in b"WideSecret".iter().enumerate() {
+        text[300 + 2 * i] = *c;
+    }
+    let base = text.as_ptr() as u64;
+    let strings = |client: &mut Client, query: &str| match client
+        .call(
+            Command::Strings {
+                pid,
+                addr: base,
+                len: text.len() as u64,
+                min_len: 6,
+                query: query.into(),
+                max: 100,
+            },
+            &[],
+        )
+        .unwrap()
+        .msg
+    {
+        Reply::Strings { strings, truncated } => {
+            assert!(!truncated);
+            strings
+        }
+        other => panic!("{other:?}"),
+    };
+    let all = strings(&mut client, "");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(
+        (all[0].addr, all[0].text.as_str(), all[0].wide),
+        (base + 100, "droiddbg-test-flag", false)
+    );
+    assert_eq!(
+        (all[1].addr, all[1].text.as_str(), all[1].wide),
+        (base + 300, "WideSecret", true)
+    );
+    let some = strings(&mut client, "SECRET");
+    assert_eq!(some.len(), 1);
+    assert_eq!(some[0].addr, base + 300);
+
+    // References: the call below, and a pointer kept in memory.
+    assert_eq!(called_from_the_test(2), 62);
+    let function = called_from_the_test as *const () as u64;
+    let holder = Box::new(std::hint::black_box(function));
+    match client
+        .call(
+            Command::FindRefs {
+                pid,
+                addr: function,
+                max: 500,
+            },
+            &[],
+        )
+        .unwrap()
+        .msg
+    {
+        Reply::Refs { refs, truncated } => {
+            assert!(!truncated);
+            let call = refs
+                .iter()
+                .find(|r| r.kind == RefKind::Call)
+                .unwrap_or_else(|| panic!("no call among {refs:x?}"));
+            let from = call.symbol.as_ref().expect("the caller has a name");
+            assert!(from.name.contains("strings_references_patches"), "{from:?}");
+            let at = &*holder as *const u64 as u64;
+            assert!(refs
+                .iter()
+                .any(|r| r.kind == RefKind::Pointer && r.addr == at));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Patches: two writes that touch are one patch, and reverting restores.
+    let mut data = *b"0123456789abcdef";
+    let addr = data.as_mut_ptr() as u64;
+    client
+        .call(
+            Command::WriteMem {
+                pid,
+                addr: addr + 2,
+            },
+            b"XY",
+        )
+        .unwrap();
+    client
+        .call(
+            Command::WriteMem {
+                pid,
+                addr: addr + 4,
+            },
+            b"Z",
+        )
+        .unwrap();
+    client
+        .call(
+            Command::WriteMem {
+                pid,
+                addr: addr + 12,
+            },
+            b"!!",
+        )
+        .unwrap();
+    let listed = client.call(Command::Patches { pid }, &[]).unwrap();
+    match &listed.msg {
+        Reply::Patches { patches } => {
+            let ours: Vec<_> = patches
+                .iter()
+                .filter(|p| (addr..addr + 16).contains(&p.addr))
+                .collect();
+            assert_eq!(ours.len(), 2, "{patches:?}");
+            assert_eq!((ours[0].addr, ours[0].len), (addr + 2, 3));
+            assert_eq!((ours[1].addr, ours[1].len), (addr + 12, 2));
+            // Each patch's original bytes, then what is there now.
+            let total: usize = patches.iter().map(|p| 2 * p.len as usize).sum();
+            assert_eq!(listed.payload.len(), total);
+            let skip: usize = patches
+                .iter()
+                .take_while(|p| p.addr != addr + 2)
+                .map(|p| 2 * p.len as usize)
+                .sum();
+            assert_eq!(&listed.payload[skip..skip + 6], b"234XYZ");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(&std::hint::black_box(data)[..6], b"01XYZ5");
+
+    match client
+        .call(
+            Command::RevertPatch {
+                pid,
+                addr: Some(addr + 3),
+            },
+            &[],
+        )
+        .unwrap()
+        .msg
+    {
+        Reply::Patches { patches } => {
+            assert!(patches.iter().all(|p| p.addr != addr + 2));
+            assert!(patches.iter().any(|p| p.addr == addr + 12));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(&std::hint::black_box(data), b"0123456789ab!!ef");
+    assert_eq!(
+        remote_code(client.call(
+            Command::RevertPatch {
+                pid,
+                addr: Some(addr + 3)
+            },
+            &[]
+        )),
+        ErrorCode::BadRequest
+    );
+    match client
+        .call(Command::RevertPatch { pid, addr: None }, &[])
+        .unwrap()
+        .msg
+    {
+        Reply::Patches { patches } => assert!(patches.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(&std::hint::black_box(data), b"0123456789abcdef");
+
+    // Value search: find a number, change it, and narrow the search down.
+    assert_eq!(
+        remote_code(client.call(
+            Command::ScanRefine {
+                pid,
+                filter: ScanFilter::Changed,
+                max: 10
+            },
+            &[]
+        )),
+        ErrorCode::BadRequest
+    );
+    let mut cells = vec![0u32; 1024];
+    for i in [7, 300, 900] {
+        cells[i] = 0x0dd1_5eed;
+    }
+    let cell = |i: usize| cells.as_ptr() as u64 + 4 * i as u64;
+    let (first, second) = (cell(7), cell(300));
+    match client
+        .call(
+            Command::ScanNew {
+                pid,
+                kind: ValueKind::Int,
+                writable_only: true,
+                max: 100,
+            },
+            &0x0dd1_5eedu32.to_le_bytes(),
+        )
+        .unwrap()
+        .msg
+    {
+        Reply::ScanSet {
+            count,
+            addrs,
+            width,
+            truncated,
+        } => {
+            assert!(count >= 3);
+            assert_eq!(width, 4);
+            assert!(!truncated);
+            assert!(addrs.contains(&first) && addrs.contains(&second));
+        }
+        other => panic!("{other:?}"),
+    }
+    std::hint::black_box(&mut cells)[300] += 10;
+    let narrowed = client
+        .call(
+            Command::ScanRefine {
+                pid,
+                filter: ScanFilter::Increased,
+                max: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    match narrowed.msg {
+        Reply::ScanSet { count, addrs, .. } => {
+            // The daemon runs inside this process, so a stale copy of the
+            // value in memory it has since reused may pass as well.
+            assert_eq!(count, addrs.len() as u64);
+            let at = addrs
+                .iter()
+                .position(|a| *a == second)
+                .unwrap_or_else(|| panic!("the changed cell is not among {addrs:x?}"));
+            assert!(!addrs.contains(&first));
+            assert_eq!(
+                narrowed.payload[4 * at..4 * at + 4],
+                0x0dd1_5ef7u32.to_le_bytes()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    client.call(Command::ScanClear { pid }, &[]).unwrap();
+    assert_eq!(
+        remote_code(client.call(
+            Command::ScanRefine {
+                pid,
+                filter: ScanFilter::Any,
+                max: 10
+            },
+            &[]
+        )),
+        ErrorCode::BadRequest
+    );
+}
+
+#[test]
+fn system_calls_over_the_wire() {
+    let mut client = Client::connect(&start_daemon("syscalls")).unwrap();
+    let child = Process::new("sh")
+        .args(["-c", "while :; do read line < /proc/version; done"])
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    thread::sleep(Duration::from_millis(100));
+    let target = Target(child);
+    let pid = target.pid();
+
+    assert_eq!(
+        remote_code(client.call(
+            Command::TraceSyscalls {
+                pid,
+                enabled: true,
+                only: Vec::new()
+            },
+            &[]
+        )),
+        ErrorCode::NotAttached
+    );
+    client.call(Command::Attach { pid }, &[]).unwrap();
+    client.call(Command::Continue { pid }, &[]).unwrap();
+    client
+        .call(
+            Command::TraceSyscalls {
+                pid,
+                enabled: true,
+                only: vec!["openat".into(), "open".into()],
+            },
+            &[],
+        )
+        .unwrap();
+    let mut seen = 0;
+    while seen < 10 {
+        match client.wait_event().unwrap() {
+            Event::Syscalls { pid: p, calls } => {
+                assert_eq!(p, pid);
+                for call in &calls {
+                    assert!(call.name.starts_with("open"), "{call:?}");
+                    assert_eq!(call.path.as_deref(), Some("/proc/version"));
+                    assert!(call.ret.is_some_and(|fd| fd >= 0));
+                }
+                seen += calls.len();
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    client
+        .call(
+            Command::TraceSyscalls {
+                pid,
+                enabled: false,
+                only: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    client.call(Command::Detach { pid }, &[]).unwrap();
+}
+
 #[test]
 fn debug_session_over_the_wire() {
     let mut client = Client::connect(&start_daemon("debug")).unwrap();

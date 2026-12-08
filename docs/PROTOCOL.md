@@ -1,6 +1,6 @@
 # DroidDbg wire protocol
 
-Version 3. The Rust definitions in `crates/proto` are the source of truth;
+Version 4. The Rust definitions in `crates/proto` are the source of truth;
 this document describes them for people writing other clients.
 
 ## Transport
@@ -68,11 +68,74 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024) | | `instructions`, their bytes in payload |
 | `symbolize` | `pid`, `addrs` (up to 4096) | | `names` |
 | `find_symbols` | `pid`, `query`, `max` (200) | | `symbols` |
+| `strings` | `pid`, `addr`, `len`, `min_len` (4), `query` (""), `max` (1000) | | `strings` |
+| `find_refs` | `pid`, `addr`, `max` (500) | | `refs` |
+| `patches` | `pid` | | `patches`, bytes in payload |
+| `revert_patch` | `pid`, `addr` (all when left out) | | `patches`, bytes in payload |
+| `scan_new` | `pid`, `kind` (`int`), `writable_only` (true), `max` (200) | the value | `scan_set`, values in payload |
+| `scan_refine` | `pid`, `filter`, `max` (200) | the value, for `equal` | `scan_set`, values in payload |
+| `scan_clear` | `pid` | | `done` |
+| `trace_syscalls` | `pid`, `enabled`, `only` ([]) | | `done` |
 
 `read_mem` returns fewer bytes than asked when the range runs into unmapped
 memory, and fails with `memory_fault` only if the first byte is unreadable.
-`read_mem`, `write_mem`, `scan`, `maps`, `disasm`, `symbolize` and
-`find_symbols` do not need an attached session.
+Only the debug session commands, from `attach` to `watchpoints`, and
+`trace_syscalls` need an attached session; everything else reads and writes
+memory without stopping the process.
+
+## Strings and references
+
+`strings` lists the printable text in `len` bytes at `addr`: runs of at
+least `min_len` characters, as UTF-8 and as UTF-16 (`"wide": true`).
+`query` keeps only the strings that contain it, ignoring case.
+
+`find_refs` reads the code of every mapped file and the process's data for
+what leads to `addr`. Each reference has the `addr` it is at, a `symbol`
+when one covers it, and a `kind`: `call`, `jump`, `branch`, `address` for
+code that computes the address or reads what is stored there, and `pointer`
+for memory that holds it as a 64-bit value.
+
+## Patches
+
+The daemon remembers what every `write_mem` on a connection replaced.
+`patches` lists the changes still in place as `{"addr", "len"}`, bytes that
+touch merged into one; the payload holds, for each in turn, its original
+bytes and then its current ones. `revert_patch` writes the original bytes
+back over the patch containing `addr`, or over all of them, and replies
+with what is left. A patch written back to its original bytes by hand is
+dropped from the list.
+
+## Value search
+
+`scan_new` remembers every place where the value in the payload is stored,
+aligned to its width; the payload's length (1, 2, 4 or 8) is the width, and
+`kind` says whether to compare as `int` or `float`. `scan_refine` then
+keeps the places whose value now passes `filter`: `changed`, `unchanged`,
+`increased`, `decreased` (all against the last look), `equal` (against the
+payload) or `any`, which only reads the values again.
+
+Both reply with `scan_set`: `count` places held, the first `max` of them in
+`addrs`, and their current values in the payload, `width` bytes each.
+`truncated` says the first search found more than the daemon keeps.
+
+## System calls
+
+`trace_syscalls` with `enabled` makes the session report every system call
+its threads make, or only those named in `only`. They arrive in `syscalls`
+events, batched:
+
+```json
+{"event": "syscalls", "pid": 1234, "calls": [
+  {"tid": 1234, "nr": 257, "name": "openat", "args": [4294967196, 140213, 0, 0],
+   "ret": 3, "path": "/proc/version"}]}
+```
+
+A call is reported when it returns. `ret` is what it returned, negative for
+an error number, and is left out for calls that never return. `path` is the
+file name the call was given, when it takes one. `args` holds as many
+arguments as the call takes, or six when the daemon does not know the call.
+A traced program runs noticeably slower; turn the log off to get the speed
+back.
 
 ## Code
 

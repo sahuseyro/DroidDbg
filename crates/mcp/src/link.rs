@@ -3,7 +3,7 @@
 //! A reader thread turns the daemon's frames into a channel, so that a
 //! wait for a stop can time out, which a blocking read could not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command as Process, Stdio};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
     read_frame, socket_addr, write_frame, Command, Event, ExitStatus, Frame, Reply, Request,
-    ServerMessage, StopInfo,
+    ServerMessage, StopInfo, SyscallRecord,
 };
 
 /// How to reach a daemon.
@@ -35,7 +35,16 @@ pub struct Target {
     pub exited: Option<ExitStatus>,
     /// The thread that commands act on unless told otherwise.
     pub tid: i32,
+    /// System calls logged and not shown yet, oldest first.
+    pub calls: VecDeque<SyscallRecord>,
+    /// How many were thrown away because nobody asked for them in time.
+    pub calls_dropped: u64,
+    /// Whether the values of the search under way are floating point.
+    pub float_search: bool,
 }
+
+/// The most system calls kept for a target between two looks at its log.
+const CALLS_KEPT: usize = 20_000;
 
 pub struct Link {
     writer: Box<dyn Write + Send>,
@@ -124,6 +133,30 @@ impl Link {
                 target.stop = None;
                 target.exited = Some(status);
                 target.unseen = true;
+            }
+            Event::Syscalls { pid, calls } => {
+                let target = self.targets.entry(pid).or_default();
+                target.calls.extend(calls);
+                while target.calls.len() > CALLS_KEPT {
+                    target.calls.pop_front();
+                    target.calls_dropped += 1;
+                }
+            }
+        }
+    }
+
+    /// Takes in what arrives within `time`, whatever it is.
+    pub fn listen(&mut self, time: Duration) {
+        let deadline = Instant::now() + time;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.incoming.recv_timeout(left) {
+                Ok(frame) => {
+                    if let ServerMessage::Event(event) = frame.msg {
+                        self.note(event);
+                    }
+                }
+                Err(_) => return,
             }
         }
     }

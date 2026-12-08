@@ -156,6 +156,120 @@ fn handshake_and_tool_list() {
 }
 
 #[test]
+fn strings_references_patches_values_and_system_calls() {
+    let mut mcp = Mcp::start("analysis");
+    // A shell that keeps opening a file, with a text of ours in its memory.
+    let child = Command::new("sh")
+        .args([
+            "-c",
+            "marker=droiddbg-mcp-marker; while :; do read line < /proc/version; done",
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    thread::sleep(Duration::from_millis(100));
+    let target = Target(child);
+    let pid = target.pid();
+
+    // The command line sits on the stack, where a string search finds it.
+    let strings = mcp.ok(
+        "strings",
+        json!({"pid": pid, "module": "[stack]", "query": "MCP-MARKER"}),
+    );
+    assert!(strings.contains("droiddbg-mcp-marker"), "{strings}");
+    assert!(!strings.starts_with("0 strings"), "{strings}");
+    let (text, failed) = mcp.tool("strings", json!({"pid": pid}));
+    assert!(failed && text.contains("module"), "{text}");
+    let (text, failed) = mcp.tool("strings", json!({"pid": pid, "module": "no-such-file"}));
+    assert!(failed && text.contains("memory_map"), "{text}");
+
+    let refs = mcp.ok("find_references", json!({"pid": pid, "address": "_exit"}));
+    assert!(refs.contains("to 0x") && refs.contains("!_exit"), "{refs}");
+    assert!(!refs.starts_with("0 references"), "{refs}");
+
+    // An unused corner of the stack to write to.
+    let map = mcp.ok("memory_map", json!({"pid": pid, "filter": "[stack]"}));
+    let start = map.lines().nth(1).unwrap().split('-').next().unwrap();
+    let base = u64::from_str_radix(start, 16).unwrap();
+    let slot = format!("{:#x}", base + 0x40);
+    mcp.ok(
+        "write_memory",
+        json!({"pid": pid, "address": slot, "hex": "57 1e ed 5e"}),
+    );
+    let patches = mcp.ok("patches", json!({"pid": pid}));
+    assert!(patches.starts_with("1 patch in place"), "{patches}");
+    assert!(
+        patches.contains("was 00 00 00 00") && patches.contains("now 57 1e ed 5e"),
+        "{patches}"
+    );
+
+    let found = mcp.ok(
+        "value_search",
+        json!({"pid": pid, "value": "0x5eed1e57", "max": 500}),
+    );
+    assert!(found.contains(&format!("{slot}  = 1592598103")), "{found}");
+    // The value goes up by one, and only that place passes.
+    mcp.ok(
+        "write_memory",
+        json!({"pid": pid, "address": slot, "hex": "58 1e ed 5e"}),
+    );
+    let narrowed = mcp.ok("value_refine", json!({"pid": pid, "filter": "increased"}));
+    assert!(narrowed.starts_with("1 place\n"), "{narrowed}");
+    assert!(narrowed.contains(&format!("{slot}  = 1592598104")));
+    let same = mcp.ok(
+        "value_refine",
+        json!({"pid": pid, "filter": "equal", "value": 1592598104}),
+    );
+    assert!(same.starts_with("1 place\n"), "{same}");
+    let (text, failed) = mcp.tool("value_refine", json!({"pid": pid, "filter": "bigger"}));
+    assert!(failed && text.contains("increased"), "{text}");
+
+    let reverted = mcp.ok("revert_patch", json!({"pid": pid, "address": slot}));
+    assert!(reverted.contains("0 patches in place"), "{reverted}");
+    assert!(mcp
+        .ok(
+            "read_memory",
+            json!({"pid": pid, "address": slot, "length": 4})
+        )
+        .contains("00 00 00 00"));
+
+    // System calls need an attach.
+    let (text, failed) = mcp.tool("trace_syscalls", json!({"pid": pid, "enabled": true}));
+    assert!(failed && text.contains("NotAttached"), "{text}");
+    mcp.ok("attach", json!({"pid": pid}));
+    let on = mcp.ok(
+        "trace_syscalls",
+        json!({"pid": pid, "enabled": true, "only": "openat, close"}),
+    );
+    assert!(
+        on.contains("openat, close") && on.contains("stopped"),
+        "{on}"
+    );
+    mcp.ok("resume", json!({"pid": pid}));
+    let log = mcp.ok("syscall_log", json!({"pid": pid, "wait_ms": 500}));
+    assert!(log.contains("openat("), "{log}");
+    assert!(log.contains("\"/proc/version\""), "{log}");
+    assert!(log.contains("close(") && log.contains(") = 0"), "{log}");
+    let filtered = mcp.ok(
+        "syscall_log",
+        json!({"pid": pid, "wait_ms": 300, "filter": "version", "max": 3}),
+    );
+    assert!(filtered.contains("the last 3 shown"), "{filtered}");
+    assert!(!filtered.contains("close("), "{filtered}");
+    let (text, failed) = mcp.tool(
+        "trace_syscalls",
+        json!({"pid": pid, "enabled": true, "only": "opn"}),
+    );
+    assert!(failed && text.contains("opn"), "{text}");
+
+    mcp.ok("trace_syscalls", json!({"pid": pid, "enabled": false}));
+    mcp.ok("syscall_log", json!({"pid": pid, "wait_ms": 100}));
+    let quiet = mcp.ok("syscall_log", json!({"pid": pid, "wait_ms": 200}));
+    assert!(quiet.starts_with("0 system calls"), "{quiet}");
+    mcp.ok("detach", json!({"pid": pid}));
+}
+
+#[test]
 fn a_debugging_session_through_tools() {
     let mut mcp = Mcp::start("session");
     let target = Target::spawn();

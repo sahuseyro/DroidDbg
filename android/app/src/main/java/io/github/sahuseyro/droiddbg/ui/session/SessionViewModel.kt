@@ -3,11 +3,27 @@ package io.github.sahuseyro.droiddbg.ui.session
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.sahuseyro.droiddbg.proto.Answer
+import io.github.sahuseyro.droiddbg.proto.FoundString
+import io.github.sahuseyro.droiddbg.proto.RefKind
+import io.github.sahuseyro.droiddbg.proto.Reference
+import io.github.sahuseyro.droiddbg.proto.ScanFilter
+import io.github.sahuseyro.droiddbg.proto.SyscallRecord
+import io.github.sahuseyro.droiddbg.proto.ValueKind
+import io.github.sahuseyro.droiddbg.ui.decodeValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.DaemonException
@@ -45,7 +61,49 @@ enum class SessionTab(val label: String) {
 
 /** What the thread tab shows of the selected thread. */
 enum class ThreadView(val label: String) {
-    Registers("Registers"), Calls("Call stack"), Stack("Stack")
+    Registers("Registers"), Calls("Calls"), Stack("Stack"), Syscalls("Syscalls")
+}
+
+/** What the search tab looks for. */
+enum class SearchMode(val label: String) {
+    /** An exact run of bytes. */
+    Hex("Hex"),
+    /** An exact text. */
+    Text("Text"),
+    /** A number, narrowed down as it changes. */
+    Number("Number"),
+    /** Every string in memory that contains the text. */
+    Strings("Strings"),
+}
+
+/** One place a number search still holds, with the value there now. */
+data class ValueHit(val addr: ULong, val value: String)
+
+/** Where a number search stands after [rounds] looks at memory. */
+data class ValueSearch(
+    val count: Long,
+    val hits: List<ValueHit>,
+    val truncated: Boolean,
+    val kind: PatternKind,
+    val rounds: Int,
+)
+
+/** What refers to [target]. */
+data class References(val target: ULong, val refs: List<Reference>, val truncated: Boolean)
+
+/** A change made to memory that is still in place. */
+class PatchEntry(val addr: ULong, val original: ByteArray, val current: ByteArray)
+
+/** A name and a remark the user gave an address. */
+@Serializable
+data class Note(val label: String = "", val comment: String = "") {
+    val isEmpty: Boolean get() = label.isEmpty() && comment.isEmpty()
+}
+
+/** Which half of a [Note] is being typed. */
+enum class NoteField(val title: String, val hint: String) {
+    Label("Label", "a short name"),
+    Comment("Comment", "what happens here"),
 }
 
 /** One 8-byte slot of a thread's stack. */
@@ -83,6 +141,8 @@ class SessionViewModel(
     val pid: Int,
     val title: String,
     val subtitle: String,
+    /** Where labels and comments are kept between visits; nowhere if null. */
+    private val notesFile: File? = null,
 ) : ViewModel() {
     var tab by mutableStateOf(SessionTab.Maps)
     var target by mutableStateOf(TargetState.Detached)
@@ -165,8 +225,47 @@ class SessionViewModel(
     /** Counts stops, so a reply can tell whether one overtook it. */
     private var stopCount = 0
 
+    /** What refers to an address, shown over the listing while it is set. */
+    var references by mutableStateOf<References?>(null)
+        private set
+    var referencesLoading by mutableStateOf(false)
+        private set
+
+    // Labels and comments, by where in its file an address is.
+    val notes = mutableStateMapOf<String, Note>()
+    /** The address whose note is being typed, and which half of it. */
+    var noteTarget by mutableStateOf<Pair<ULong, NoteField>?>(null)
+        private set
+    var noteInput by mutableStateOf("")
+
+    // Patches
+    /** The changes still in place, while their list is open. */
+    var patches by mutableStateOf<List<PatchEntry>?>(null)
+        private set
+
+    // System calls
+    var tracing by mutableStateOf(false)
+        private set
+    /** The names typed to narrow the log down, separated by spaces or commas. */
+    var syscallFilter by mutableStateOf("")
+    /** The newest calls, oldest first. */
+    val calls = mutableStateListOf<SyscallRecord>()
+    /** Calls logged since tracing began, including those no longer kept. */
+    var callCount by mutableLongStateOf(0L)
+        private set
+
     // Search
-    var searchKind by mutableStateOf(PatternKind.Hex)
+    var searchMode by mutableStateOf(SearchMode.Hex)
+    /** The type a number search is for. */
+    var numberKind by mutableStateOf(PatternKind.Int32)
+    var valueSearch by mutableStateOf<ValueSearch?>(null)
+        private set
+    /** Part of a file's name: the memory a string search covers. Empty is all. */
+    var stringsModule by mutableStateOf("")
+    var strings by mutableStateOf<List<FoundString>?>(null)
+        private set
+    var stringsTruncated by mutableStateOf(false)
+        private set
     var searchInput by mutableStateOf("")
     var searchWritableOnly by mutableStateOf(true)
     var searching by mutableStateOf(false)
@@ -219,6 +318,7 @@ class SessionViewModel(
         viewModelScope.launch {
             client.events.collect { event -> if (event.pid == pid) onEvent(event) }
         }
+        loadNotes()
         loadMaps()
     }
 
@@ -242,6 +342,11 @@ class SessionViewModel(
                 exitStatus = event.status
                 forgetThreads()
             }
+            is Event.Syscalls -> {
+                callCount += event.calls.size
+                calls.addAll(event.calls.takeLast(MAX_CALLS))
+                if (calls.size > MAX_CALLS) calls.removeRange(0, calls.size - MAX_CALLS)
+            }
         }
     }
 
@@ -254,6 +359,8 @@ class SessionViewModel(
         frames = emptyList()
         stackWords = emptyList()
         editedRegister = null
+        // The log ends with the session; what it recorded stays readable.
+        tracing = false
     }
 
     /** Runs [block], turning protocol failures into state and a notice. */
@@ -797,27 +904,25 @@ class SessionViewModel(
 
     // ---- Search ----
 
-    fun search() {
+    /** Runs a search of whatever kind the tab is set to. */
+    fun search() = when (searchMode) {
+        SearchMode.Hex -> scanFor(PatternKind.Hex)
+        SearchMode.Text -> scanFor(PatternKind.Text)
+        SearchMode.Number -> startValueSearch()
+        SearchMode.Strings -> findStrings()
+    }
+
+    /** Runs [block] as the one search under way, timing it and catching its failures. */
+    private fun searchJob(block: suspend () -> Unit) {
         if (searching) return
-        val pattern = encodePattern(searchKind, searchInput)
-        if (pattern == null) {
-            searchError = "Not a valid ${searchKind.label} value."
-            return
-        }
         searching = true
         searchError = null
         viewModelScope.launch {
             try {
                 if (regions.isEmpty()) useRegions(client.request<Reply.Maps>(Command.Maps(pid)).regions)
                 val started = SystemClock.elapsedRealtime()
-                val found = client.request<Reply.Matches>(
-                    Command.Scan(pid, writableOnly = searchWritableOnly, maxMatches = MAX_MATCHES),
-                    pattern,
-                )
+                block()
                 searchMillis = SystemClock.elapsedRealtime() - started
-                searchPattern = pattern
-                searchHits = found.addrs.map { SearchHit(it, regionAt(it)) }
-                searchTruncated = found.truncated
             } catch (e: DaemonException) {
                 searchError = e.message
             } catch (e: IOException) {
@@ -827,12 +932,290 @@ class SessionViewModel(
         }
     }
 
+    private fun scanFor(kind: PatternKind) {
+        val pattern = encodePattern(kind, searchInput)
+        if (pattern == null) {
+            searchError = if (kind == PatternKind.Hex) "Hex bytes come in pairs of digits, like de ad be ef." else "Type the text to look for."
+            return
+        }
+        searchJob {
+            val found = client.request<Reply.Matches>(
+                Command.Scan(pid, writableOnly = searchWritableOnly, maxMatches = MAX_MATCHES),
+                pattern,
+            )
+            searchPattern = pattern
+            searchHits = found.addrs.map { SearchHit(it, regionAt(it)) }
+            searchTruncated = found.truncated
+        }
+    }
+
+    // ---- Number search ----
+
+    private fun useScanSet(answer: Answer, kind: PatternKind, rounds: Int) {
+        val set = answer.reply as? Reply.ScanSet ?: throw IOException("unexpected reply ${answer.reply}")
+        val hits = set.addrs.mapIndexed { i, addr ->
+            val bytes = answer.payload.copyOfRange(i * set.width, minOf((i + 1) * set.width, answer.payload.size))
+            ValueHit(addr, decodeValue(kind, bytes))
+        }
+        valueSearch = ValueSearch(set.count, hits, set.truncated, kind, rounds)
+    }
+
+    /** Finds every place that holds the number typed, to be narrowed down from there. */
+    private fun startValueSearch() {
+        val kind = numberKind
+        val value = encodePattern(kind, searchInput)
+        if (value == null) {
+            searchError = "\"${searchInput.trim()}\" is not a valid ${kind.label} number."
+            return
+        }
+        searchJob {
+            val floating = kind == PatternKind.Float || kind == PatternKind.Double
+            val command = Command.ScanNew(
+                pid,
+                kind = if (floating) ValueKind.Float else ValueKind.Int,
+                writableOnly = searchWritableOnly,
+                max = MAX_VALUE_HITS,
+            )
+            useScanSet(client.call(command, value), kind, rounds = 1)
+        }
+    }
+
+    /**
+     * Looks at every place the number search holds again and keeps those
+     * whose value passes [filter]. `Equal` compares with the number typed.
+     */
+    fun refineValues(filter: ScanFilter) {
+        val current = valueSearch ?: return
+        val value = if (filter == ScanFilter.Equal) {
+            encodePattern(current.kind, searchInput) ?: run {
+                searchError = "Type the ${current.kind.label} number the value has now."
+                return
+            }
+        } else {
+            DaemonClient.EMPTY
+        }
+        searchJob {
+            useScanSet(client.call(Command.ScanRefine(pid, filter, MAX_VALUE_HITS), value), current.kind, current.rounds + 1)
+        }
+    }
+
+    fun clearValueSearch() {
+        valueSearch = null
+        searchError = null
+        viewModelScope.launch { runCatching { client.call(Command.ScanClear(pid)) } }
+    }
+
+    // ---- Strings ----
+
+    /** The regions a string search covers: those of the files named, or all. */
+    private fun stringRegions(): List<MapRegion> {
+        val needle = stringsModule.trim()
+        return regions.filter { it.readable && !it.path.startsWith("[v") && (needle.isEmpty() || it.path.contains(needle, ignoreCase = true)) }
+    }
+
+    /** Lists the strings in the chosen memory that contain the text typed. */
+    private fun findStrings() {
+        val query = searchInput.trim()
+        searchJob {
+            val covered = stringRegions()
+            if (covered.isEmpty()) throw DaemonException("bad_request", "No loaded file has \"${stringsModule.trim()}\" in its name.")
+            val found = ArrayList<FoundString>()
+            var more = false
+            for (region in covered) {
+                val room = MAX_STRINGS - found.size
+                if (room <= 0) {
+                    more = true
+                    break
+                }
+                val reply = try {
+                    client.request<Reply.Strings>(
+                        Command.Strings(pid, region.start, region.size, minLen = MIN_STRING, query = query, max = room),
+                    )
+                } catch (e: DaemonException) {
+                    // A region that went away since the map was read.
+                    continue
+                }
+                found += reply.strings
+                more = more || reply.truncated
+            }
+            strings = found
+            stringsTruncated = more
+        }
+    }
+
     /** The regions a search covers with the current settings, and their size. */
     val searchScope: Pair<Int, ULong>
         get() {
-            val covered = regions.filter { it.readable && (!searchWritableOnly || it.writable) }
+            val covered = if (searchMode == SearchMode.Strings) {
+                stringRegions()
+            } else {
+                regions.filter { it.readable && (!searchWritableOnly || it.writable) }
+            }
             return covered.size to covered.fold(0uL) { sum, r -> sum + r.size }
         }
+
+    /** How many results the current kind of search has, once it has run. */
+    val searchCount: Long?
+        get() = when (searchMode) {
+            SearchMode.Hex, SearchMode.Text -> searchHits?.size?.toLong()
+            SearchMode.Number -> valueSearch?.count
+            SearchMode.Strings -> strings?.size?.toLong()
+        }
+
+    // ---- References ----
+
+    /** Finds the code and memory that refer to [addr] and lists them over the listing. */
+    fun findReferences(addr: ULong) {
+        if (referencesLoading) return
+        referencesLoading = true
+        references = null
+        symbolHits = null
+        tab = SessionTab.Code
+        viewModelScope.launch {
+            guarded {
+                val found = client.request<Reply.Refs>(Command.FindRefs(pid, addr, MAX_REFS))
+                references = References(addr, found.refs, found.truncated)
+                name(listOf(addr))
+            }
+            referencesLoading = false
+        }
+    }
+
+    fun closeReferences() {
+        references = null
+    }
+
+    /** Opens a reference: code in the listing, a pointer in the hex view. */
+    fun openReference(reference: Reference) {
+        if (reference.kind == RefKind.Pointer) {
+            goTo(reference.addr)
+        } else {
+            references = null
+            openCode(reference.addr)
+        }
+    }
+
+    // ---- Patches ----
+
+    private fun usePatches(answer: Answer) {
+        val list = (answer.reply as? Reply.Patches)?.patches ?: throw IOException("unexpected reply ${answer.reply}")
+        var offset = 0
+        patches = list.map { patch ->
+            val bytes = { answer.payload.copyOfRange(minOf(offset, answer.payload.size), minOf(offset + patch.len, answer.payload.size)).also { offset += patch.len } }
+            PatchEntry(patch.addr, bytes(), bytes())
+        }
+    }
+
+    /** Opens the list of memory changes that are still in place. */
+    fun openPatches() {
+        viewModelScope.launch { guarded { usePatches(client.call(Command.Patches(pid))) } }
+    }
+
+    fun closePatches() {
+        patches = null
+    }
+
+    /** Puts the original bytes back over the patch at [addr], or over all of them. */
+    fun revertPatch(addr: ULong?) {
+        viewModelScope.launch {
+            guarded {
+                val before = patches.orEmpty()
+                usePatches(client.call(Command.RevertPatch(pid, addr)))
+                val left = patches.orEmpty().mapTo(HashSet()) { it.addr }
+                for (patch in before) {
+                    if (patch.addr in left) continue
+                    for (i in patch.original.indices) edited.remove(patch.addr + i.toULong())
+                }
+                refreshMemory()
+                if (code.isNotEmpty()) reloadCode()
+            }
+        }
+    }
+
+    // ---- System calls ----
+
+    /** Turns the system call log on, for the calls named in the filter, or off. */
+    fun traceCalls(on: Boolean) {
+        if (!attached) {
+            notice = "Attach to the process to log its system calls."
+            return
+        }
+        val only = syscallFilter.split(',', ' ').filter { it.isNotBlank() }
+        viewModelScope.launch {
+            guarded {
+                client.request<Reply.Done>(Command.TraceSyscalls(pid, on, if (on) only else emptyList()))
+                if (on && !tracing) {
+                    calls.clear()
+                    callCount = 0
+                }
+                tracing = on
+            }
+        }
+    }
+
+    fun clearCalls() {
+        calls.clear()
+        callCount = 0
+    }
+
+    // ---- Labels and comments ----
+
+    /**
+     * What an address is filed under: its place in its file, which stays
+     * the same from one run to the next, or the bare address in memory that
+     * belongs to no file.
+     */
+    private fun noteKey(addr: ULong): String {
+        val location = locate(addr)
+        return if (location != null && location.region.path.startsWith("/")) location.label else "@${addr.toString(16)}"
+    }
+
+    fun noteAt(addr: ULong): Note? = if (notes.isEmpty()) null else notes[noteKey(addr)]
+
+    /** The user's own name for [addr], if they gave it one. */
+    fun labelAt(addr: ULong): String? = noteAt(addr)?.label?.ifEmpty { null }
+
+    /** Opens the editor for one half of the note at [addr], or closes it. */
+    fun editNote(addr: ULong?, field: NoteField = NoteField.Label) {
+        noteTarget = addr?.let { it to field }
+        val note = addr?.let(::noteAt)
+        noteInput = (if (field == NoteField.Label) note?.label else note?.comment) ?: ""
+    }
+
+    /** Files what was typed; an empty text removes that half of the note. */
+    fun submitNote() {
+        val (addr, field) = noteTarget ?: return
+        val text = noteInput.trim()
+        val key = noteKey(addr)
+        val old = notes[key] ?: Note()
+        val fresh = if (field == NoteField.Label) old.copy(label = text.replace(' ', '_')) else old.copy(comment = text)
+        if (fresh.isEmpty) notes.remove(key) else notes[key] = fresh
+        noteTarget = null
+        saveNotes()
+    }
+
+    private fun loadNotes() {
+        val file = notesFile ?: return
+        viewModelScope.launch {
+            val stored = withContext(Dispatchers.IO) {
+                runCatching { Json.decodeFromString<Map<String, Note>>(file.readText()) }.getOrNull()
+            }
+            // Whatever was typed while the file was read is newer than it.
+            stored?.forEach { (key, note) -> if (key !in notes) notes[key] = note }
+        }
+    }
+
+    private fun saveNotes() {
+        val file = notesFile ?: return
+        // Only what has a place in a file means anything next time.
+        val kept = notes.filterKeys { !it.startsWith("@") }
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                file.parentFile?.mkdirs()
+                file.writeText(Json.encodeToString(kept))
+            }
+        }
+    }
 
     /**
      * Releases the target when the user leaves the session, so a process is
@@ -854,6 +1237,14 @@ class SessionViewModel(
         const val PAGE_MASK: ULong = 1023u
         private const val MAX_CACHED_PAGES = 512
         private const val MAX_MATCHES = 2000
+        /** How many places of a number search are listed. */
+        private const val MAX_VALUE_HITS = 300
+        private const val MAX_STRINGS = 2000
+        /** The shortest run of characters that counts as a string. */
+        private const val MIN_STRING = 5
+        private const val MAX_REFS = 500
+        /** How many system calls the log keeps. */
+        const val MAX_CALLS = 2000
         /** Instructions loaded before and from an address the listing opens at. */
         private const val CODE_BEFORE = 48
         private const val CODE_CHUNK = 160

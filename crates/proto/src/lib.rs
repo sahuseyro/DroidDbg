@@ -19,7 +19,7 @@ pub use frame::{read_frame, write_frame, Frame, MAX_JSON_LEN, MAX_PAYLOAD_LEN};
 pub use message::*;
 
 /// Bumped on every incompatible protocol change.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Default socket address. A leading `@` selects the abstract namespace.
 pub const DEFAULT_SOCKET: &str = "@droiddbg";

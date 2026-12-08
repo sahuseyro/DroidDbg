@@ -21,25 +21,31 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
-    Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason, ThreadInfo, Watchpoint,
+    Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason, SyscallRecord, ThreadInfo,
+    Watchpoint,
 };
 use libc::{c_int, c_long, pid_t};
 
 use crate::disasm::{self, Arch, Decoded};
 use crate::mem::ProcMem;
-use crate::{procfs, regs, watch, Error, Result};
+use crate::{procfs, regs, syscalls, watch, Error, Result};
 
 // Kernel ABI constants, defined here because the libc crate does not export
 // all of them for every target we build for.
 const PTRACE_CONT: c_int = 7;
 const PTRACE_SINGLESTEP: c_int = 9;
 const PTRACE_DETACH: c_int = 17;
+const PTRACE_SYSCALL: c_int = 24;
 const PTRACE_GETEVENTMSG: c_int = 0x4201;
 const PTRACE_GETREGSET: c_int = 0x4204;
 const PTRACE_SETREGSET: c_int = 0x4205;
 const PTRACE_SEIZE: c_int = 0x4206;
 const PTRACE_INTERRUPT: c_int = 0x4207;
+const PTRACE_O_TRACESYSGOOD: usize = 1;
 const PTRACE_O_TRACECLONE: usize = 1 << 3;
+/// The stop signal of a system call stop, which the option above tells
+/// apart from a real SIGTRAP.
+const SYSCALL_STOP: c_int = libc::SIGTRAP | 0x80;
 const PTRACE_EVENT_CLONE: c_int = 3;
 const PTRACE_EVENT_STOP: c_int = 128;
 const NT_PRSTATUS: usize = 1;
@@ -60,6 +66,20 @@ const TRACE_SLICE: Duration = Duration::from_millis(5);
 /// A single-step is normally over within microseconds, so its result is
 /// polled this many times before the engine starts sleeping between polls.
 const STEP_SPINS: u32 = 2000;
+/// While system calls are logged every call waits for the engine, so the
+/// target is polled this often, and less often once it has gone quiet.
+const POLL_SYSCALLS: Duration = Duration::from_micros(100);
+const POLL_SYSCALLS_QUIET: Duration = Duration::from_millis(2);
+/// Polls that found nothing before the engine sleeps between polls, and
+/// before the target counts as quiet.
+const QUIET_SPINS: u32 = 50;
+const QUIET_AFTER: u32 = 250;
+/// Logged calls are sent on in batches: when this many have gathered, or
+/// when the oldest has waited this long.
+const CALL_BATCH: usize = 256;
+const CALL_DELAY: Duration = Duration::from_millis(30);
+/// The longest path read out of a call's arguments.
+const PATH_BYTES: usize = 256;
 
 /// Signals that stop the target and are reported to the user. Everything
 /// else is passed straight through: Android runtimes use SIGSEGV and the
@@ -102,6 +122,7 @@ enum Cmd {
     RemoveBreakpoint(u64, Reply<Vec<u64>>),
     Breakpoints(Reply<Vec<u64>>),
     Patches(Reply<Vec<(u64, Vec<u8>)>>),
+    TraceSyscalls(bool, Vec<String>, Reply<()>),
     Detach(Reply<()>),
 }
 
@@ -128,6 +149,11 @@ impl Session {
                     watchpoints: Vec::new(),
                     watch_version: 0,
                     trace: None,
+                    syscalls: None,
+                    calls: Vec::new(),
+                    calls_since: Instant::now(),
+                    quiet: 0,
+                    mem: None,
                     sink,
                 };
                 let attached = engine.attach_all();
@@ -245,6 +271,13 @@ impl Session {
         self.call(Cmd::Patches)
     }
 
+    /// Turns the system call log on or off. While it is on, the calls the
+    /// target makes arrive through the event sink, those named in `only`
+    /// or, if that is empty, all of them.
+    pub fn trace_syscalls(&self, enabled: bool, only: Vec<String>) -> Result<()> {
+        self.call(|r| Cmd::TraceSyscalls(enabled, only, r))
+    }
+
     /// Detaches and lets the process run on.
     pub fn detach(mut self) -> Result<()> {
         let result = self.call(Cmd::Detach);
@@ -274,6 +307,10 @@ struct Tracee {
     watch_version: u32,
     /// The watchpoint its last trap came from, until that is reported.
     watch_hit: Option<u64>,
+    /// Set while the thread is inside a system call that is being logged:
+    /// the record its return completes, or `None` for a call that is not
+    /// reported, or was reported when made.
+    syscall: Option<Option<SyscallRecord>>,
 }
 
 impl Tracee {
@@ -283,6 +320,7 @@ impl Tracee {
             pending_signal: 0,
             watch_version: 0,
             watch_hit: None,
+            syscall: None,
         }
     }
 }
@@ -349,6 +387,15 @@ struct Engine {
     /// can be told to be current or not.
     watch_version: u32,
     trace: Option<Trace>,
+    /// Set while system calls are logged: the names to report, all if empty.
+    syscalls: Option<Vec<String>>,
+    /// Logged calls not sent on yet, and when the first of them was made.
+    calls: Vec<SyscallRecord>,
+    calls_since: Instant,
+    /// Polls in a row that found no event.
+    quiet: u32,
+    /// The target's memory, kept open for reading paths while logging.
+    mem: Option<ProcMem>,
     sink: EventSink,
 }
 
@@ -362,7 +409,8 @@ impl Engine {
                 if self.threads.contains_key(&tid) {
                     continue;
                 }
-                match ptrace(PTRACE_SEIZE, tid, 0, PTRACE_O_TRACECLONE) {
+                let options = PTRACE_O_TRACECLONE | PTRACE_O_TRACESYSGOOD;
+                match ptrace(PTRACE_SEIZE, tid, 0, options) {
                     Ok(_) => {
                         self.threads.insert(tid, Tracee::new(false));
                         added = true;
@@ -391,7 +439,10 @@ impl Engine {
             let tracing = matches!(self.trace, Some(Trace { in_call: false, .. }));
             let timeout = match (tracing, running) {
                 (true, _) => Duration::ZERO,
-                (false, true) => POLL_RUNNING,
+                (false, true) if self.syscalls.is_none() => POLL_RUNNING,
+                (false, true) if self.quiet < QUIET_SPINS => Duration::ZERO,
+                (false, true) if self.quiet < QUIET_AFTER => POLL_SYSCALLS,
+                (false, true) => POLL_SYSCALLS_QUIET,
                 (false, false) => POLL_STOPPED,
             };
             match rx.recv_timeout(timeout) {
@@ -409,7 +460,113 @@ impl Engine {
             if self.pump() == Flow::Finished || self.advance_trace() == Flow::Finished {
                 return;
             }
+            if self.calls.len() >= CALL_BATCH
+                || (!self.calls.is_empty() && self.calls_since.elapsed() >= CALL_DELAY)
+            {
+                self.flush_calls();
+            }
         }
+    }
+
+    fn flush_calls(&mut self) {
+        if !self.calls.is_empty() {
+            (self.sink)(Event::Syscalls {
+                pid: self.pid,
+                calls: std::mem::take(&mut self.calls),
+            });
+        }
+    }
+
+    /// Sends an event on, after the calls logged before it happened.
+    fn emit(&mut self, event: Event) {
+        self.flush_calls();
+        (self.sink)(event);
+    }
+
+    fn log_call(&mut self, call: SyscallRecord) {
+        if self.calls.is_empty() {
+            self.calls_since = Instant::now();
+        }
+        self.calls.push(call);
+    }
+
+    /// Takes in a system call stop of `tid`: going into a call notes what
+    /// it is, coming out of it completes the note and logs it.
+    fn note_syscall(&mut self, tid: i32) {
+        if self.syscalls.is_none() {
+            return;
+        }
+        let Ok(raw) = self.raw_regs(tid) else { return };
+        let frame = syscalls::frame(&raw);
+        let pending = self.threads.get_mut(&tid).and_then(|t| t.syscall.take());
+        if let Some(pending) = pending {
+            if let Some(mut call) = pending {
+                call.ret = Some(frame.ret);
+                self.log_call(call);
+            }
+            return;
+        }
+        // Logging can begin while a thread is inside a call; its way out
+        // is not a call being made.
+        if frame.entering == Some(false) {
+            return;
+        }
+        let name = syscalls::name(frame.nr);
+        let wanted = self
+            .syscalls
+            .as_ref()
+            .is_some_and(|only| only.is_empty() || only.contains(&name));
+        let call = wanted.then(|| SyscallRecord {
+            tid,
+            nr: frame.nr,
+            path: syscalls::path_argument(&name).and_then(|i| self.read_path(frame.args[i])),
+            name: name.clone(),
+            args: frame.args[..syscalls::arity(&name).unwrap_or(frame.args.len())].to_vec(),
+            ret: None,
+        });
+        let inside = if syscalls::never_returns(&name) {
+            if let Some(call) = call {
+                self.log_call(call);
+            }
+            None
+        } else {
+            call
+        };
+        if let Some(tracee) = self.threads.get_mut(&tid) {
+            tracee.syscall = Some(inside);
+        }
+    }
+
+    /// The zero-terminated text at `addr` in the target, if it can be read.
+    fn read_path(&mut self, addr: u64) -> Option<String> {
+        if self.mem.is_none() {
+            self.mem = ProcMem::open(self.pid, false).ok();
+        }
+        let mut buf = [0u8; PATH_BYTES];
+        let got = self.mem.as_ref()?.read(addr, &mut buf).ok()?;
+        let text = &buf[..got];
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        (end > 0).then(|| String::from_utf8_lossy(&text[..end]).into_owned())
+    }
+
+    fn trace_syscalls(&mut self, enabled: bool, only: Vec<String>) -> Result<()> {
+        if let Some(unknown) = only.iter().find(|n| syscalls::number(n).is_none()) {
+            return Err(Error::BadRequest(format!(
+                "no system call is named {unknown}"
+            )));
+        }
+        // Threads leave their stop the new way, so they are stopped for it.
+        self.with_target_paused(|engine| {
+            engine.syscalls = enabled.then_some(only);
+            if !enabled {
+                engine.mem = None;
+                for tracee in engine.threads.values_mut() {
+                    tracee.syscall = None;
+                }
+            }
+        })?;
+        self.flush_calls();
+        Ok(())
     }
 
     /// `Finished` once a command has seen the last thread go.
@@ -529,7 +686,13 @@ impl Engine {
                     .collect();
                 let _ = reply.send(Ok(patches));
             }
+            Cmd::TraceSyscalls(enabled, only, reply) => {
+                let result = self.trace_syscalls(enabled, only);
+                let _ = reply.send(result);
+                return self.flow();
+            }
             Cmd::Detach(reply) => {
+                self.flush_calls();
                 self.detach_all();
                 let _ = reply.send(Ok(()));
                 return Flow::Finished;
@@ -540,17 +703,24 @@ impl Engine {
 
     /// Collects pending events from a running target without blocking.
     fn pump(&mut self) -> Flow {
+        let mut seen = false;
         loop {
             let mut status = 0;
             // SAFETY: `status` is a valid out pointer.
             let tid = unsafe { libc::waitpid(-1, &mut status, WALL | WNOTHREAD | libc::WNOHANG) };
             if tid <= 0 {
+                self.quiet = if seen {
+                    0
+                } else {
+                    self.quiet.saturating_add(1)
+                };
                 return Flow::Run;
             }
+            seen = true;
             match self.record(tid, status) {
                 Outcome::Gone(exit) => {
                     if self.threads.is_empty() {
-                        (self.sink)(Event::Exited {
+                        self.emit(Event::Exited {
                             pid: self.pid,
                             status: exit,
                         });
@@ -571,7 +741,7 @@ impl Engine {
                 Outcome::Stop { reason, signal } => {
                     let _ = self.halt();
                     if self.threads.is_empty() {
-                        (self.sink)(Event::Exited {
+                        self.emit(Event::Exited {
                             pid: self.pid,
                             status: ExitStatus::Unknown,
                         });
@@ -602,7 +772,7 @@ impl Engine {
                     }
                     self.end_stepping();
                     let stop = self.stop_info(tid, reason, signal);
-                    (self.sink)(Event::Stopped {
+                    self.emit(Event::Stopped {
                         pid: self.pid,
                         stop,
                     });
@@ -647,6 +817,15 @@ impl Engine {
                 reason: StopReason::Interrupt,
                 signal: 0,
             },
+            // Nothing to show for itself: the thread goes on once the call
+            // is noted.
+            0 if signal == SYSCALL_STOP => {
+                self.note_syscall(tid);
+                Outcome::Stop {
+                    reason: StopReason::Interrupt,
+                    signal: 0,
+                }
+            }
             0 if signal == libc::SIGTRAP => Outcome::Stop {
                 reason: if self.landed_on_breakpoint(tid) {
                     StopReason::Breakpoint
@@ -735,8 +914,13 @@ impl Engine {
             let signal = std::mem::take(&mut t.pending_signal);
             t.stopped = false;
             t.watch_hit = None;
+            let request = if self.syscalls.is_some() {
+                PTRACE_SYSCALL
+            } else {
+                PTRACE_CONT
+            };
             // ESRCH here means the thread died; its exit is reaped by pump().
-            let _ = ptrace(PTRACE_CONT, tid, 0, signal as usize);
+            let _ = ptrace(request, tid, 0, signal as usize);
         }
     }
 
@@ -1189,7 +1373,7 @@ impl Engine {
                 }
             };
             self.end_stepping();
-            (self.sink)(Event::Stopped {
+            self.emit(Event::Stopped {
                 pid: self.pid,
                 stop,
             });
@@ -1344,6 +1528,9 @@ impl Engine {
             let signal = std::mem::take(&mut tracee.pending_signal);
             tracee.stopped = false;
             tracee.watch_hit = None;
+            // Left this way, a thread does not stop on its way out of a
+            // call it was in, so that call is never completed.
+            tracee.syscall = None;
             ptrace(request, tid, 0, signal as usize)
                 .map_err(|e| Error::from_io("single-step", tid, e))?;
 
@@ -1383,7 +1570,7 @@ impl Engine {
     /// was the last one.
     fn gone(&mut self, tid: i32) -> Error {
         if self.threads.is_empty() {
-            (self.sink)(Event::Exited {
+            self.emit(Event::Exited {
                 pid: self.pid,
                 status: ExitStatus::Unknown,
             });

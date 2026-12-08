@@ -164,6 +164,90 @@ fn step_delivers_a_handled_signal_instead_of_reporting_it() {
     session.detach().unwrap();
 }
 
+/// The calls reported within `wait`, in order.
+fn calls_for(rx: &mpsc::Receiver<Event>, wait: Duration) -> Vec<droiddbg_proto::SyscallRecord> {
+    let until = std::time::Instant::now() + wait;
+    let mut all = Vec::new();
+    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(Event::Syscalls { calls, .. }) => all.extend(calls),
+            Ok(other) => panic!("expected system calls, got {other:?}"),
+            Err(_) => break,
+        }
+    }
+    all
+}
+
+#[test]
+fn system_calls_are_logged_with_paths_and_results() {
+    // A shell that opens, reads and closes a file itself, over and over.
+    let child = Command::new("sh")
+        .args(["-c", "while :; do read line < /proc/version; done"])
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    std::thread::sleep(Duration::from_millis(100));
+    let target = Target(child);
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).unwrap();
+    session.cont().unwrap();
+
+    assert!(matches!(
+        session.trace_syscalls(true, vec!["no_such_call".into()]),
+        Err(Error::BadRequest(_))
+    ));
+
+    session.trace_syscalls(true, Vec::new()).unwrap();
+    let calls = calls_for(&rx, Duration::from_millis(500));
+    assert!(calls.len() > 20, "only {} calls", calls.len());
+    assert!(calls.iter().all(|c| c.tid == pid));
+    let opened = calls
+        .iter()
+        .find(|c| c.path.as_deref() == Some("/proc/version"))
+        .unwrap_or_else(|| panic!("no open of the file among {calls:?}"));
+    assert!(opened.name == "openat" || opened.name == "open");
+    let fd = opened.ret.expect("open returns");
+    assert!(fd >= 0, "{opened:?}");
+    // What was opened is read, with something coming back, and closed.
+    assert!(calls
+        .iter()
+        .any(|c| c.name == "read" && c.ret.is_some_and(|n| n > 0)));
+    assert!(calls.iter().any(|c| c.name == "close" && c.ret == Some(0)));
+    // Calls come in the order they were made: every open of the file is
+    // followed by a read before the next one.
+    let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+    let first = names.iter().position(|n| n.starts_with("open")).unwrap();
+    assert!(names[first..].contains(&"read"), "{names:?}");
+
+    // Only the calls asked for.
+    session.trace_syscalls(true, vec!["close".into()]).unwrap();
+    // Whatever was logged before the change has been sent by now.
+    let _ = calls_for(&rx, Duration::from_millis(50));
+    let closes = calls_for(&rx, Duration::from_millis(300));
+    assert!(!closes.is_empty());
+    assert!(closes.iter().all(|c| c.name == "close"), "{closes:?}");
+
+    // Stopping and stepping still work while calls are logged, and the
+    // target still gets its breakpoints.
+    session.interrupt().unwrap();
+    let _ = calls_for(&rx, Duration::from_millis(50));
+    for _ in 0..200 {
+        let stop = session.step(pid).unwrap();
+        assert!(
+            matches!(stop.reason, StopReason::Trap | StopReason::Interrupt),
+            "{stop:?}"
+        );
+    }
+    session.cont().unwrap();
+    assert!(!calls_for(&rx, Duration::from_millis(300)).is_empty());
+
+    session.trace_syscalls(false, Vec::new()).unwrap();
+    let _ = calls_for(&rx, Duration::from_millis(50));
+    assert!(calls_for(&rx, Duration::from_millis(200)).is_empty());
+    session.detach().unwrap();
+}
+
 #[test]
 fn attach_to_missing_process_fails() {
     assert!(matches!(
@@ -363,12 +447,26 @@ fn registers_can_be_changed() {
     assert_eq!(session.regs(pid).unwrap(), after);
     // Everything else is as it was.
     assert_eq!(after.values[1..], before.values[1..]);
+    // The shell was using that register: give it back what it held, or it
+    // goes on to compute with a number it never had.
+    let restored = session.set_reg(pid, &scratch.name, scratch.value).unwrap();
+    assert_eq!(restored, before);
 
     // Moving the pc moves the thread: the next step starts from there.
-    let (call, insn) = step_to(&session, pid, InstructionKind::Call);
+    // A call that names where it goes, so the test knows it too.
+    let (call, target) = loop {
+        let (call, insn) = step_to(&session, pid, InstructionKind::Call);
+        if let Some(target) = insn.target {
+            break (call, target);
+        }
+        session.step(pid).unwrap();
+    };
+    // Step away, come back by setting the pc, and the call is made again.
+    let away = session.step(pid).unwrap().pc;
+    assert_eq!(away, target);
     let moved = session.set_reg(pid, pc_name(), call).unwrap();
     assert_eq!(moved.pc, call);
-    assert_eq!(session.step(pid).unwrap().pc, insn.target.unwrap_or(call));
+    assert_eq!(session.step(pid).unwrap().pc, target);
 
     assert!(matches!(
         session.set_reg(pid, "no_such_register", 0),

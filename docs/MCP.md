@@ -85,6 +85,11 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `wait_for_stop` | Waits for a breakpoint, watchpoint or signal |
 | `set_breakpoint`, `remove_breakpoint` | Stops when an instruction is reached |
 | `set_watchpoint`, `remove_watchpoint` | Stops when memory is written or read |
+| `strings` | The text in a module or in all of memory, optionally filtered |
+| `find_references` | The calls, jumps, code and pointers that lead to an address |
+| `patches`, `revert_patch` | What `write_memory` changed, and the way back |
+| `value_search`, `value_refine` | Finds a number, then keeps the places that changed, stayed, rose or fell |
+| `trace_syscalls`, `syscall_log` | Logs the system calls the process makes, and reads the log |
 
 A session looks like this:
 
@@ -100,8 +105,11 @@ A session looks like this:
 - An attached process is stopped until it is resumed. An assistant that
   attaches to an app and then thinks for a minute leaves that app frozen,
   and Android may decide it is not responding.
-- `write_memory` and `set_register` change the running program. There is no
-  undo.
+- `write_memory` and `set_register` change the running program. Memory
+  written through the server can be put back with `revert_patch` for as long
+  as the server runs; a register cannot.
+- A process whose system calls are logged runs much slower. Turn the log
+  off when the question is answered.
 - The server gives the assistant exactly the reach of the daemon it is
   connected to. With a root daemon that is every process on the device, so
   connect it only to assistants you would hand a root shell.

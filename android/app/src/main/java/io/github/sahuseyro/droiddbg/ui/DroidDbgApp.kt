@@ -50,6 +50,7 @@ import io.github.sahuseyro.droiddbg.ui.theme.DroidDbgTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 @Composable
 fun DroidDbgApp() {
@@ -123,7 +124,7 @@ private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
             // Keyed by pid so each target gets its own state and its own detach.
             val session: SessionViewModel = viewModel(
                 key = "session-${shown.pid}",
-                factory = SessionFactory(state.client, appScope, shown),
+                factory = SessionFactory(state.client, appScope, shown, File(context.filesDir, "notes")),
             )
             val close = {
                 session.leave()
@@ -152,10 +153,17 @@ private class SessionFactory(
     private val client: DaemonClient,
     private val appScope: CoroutineScope,
     private val target: ProcessEntry,
+    private val notesDir: File,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T =
-        SessionViewModel(client, appScope, target.pid, target.title, target.subtitle) as T
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        // Labels and comments belong to the program, whatever pid it has
+        // this time: an app's package, or else the name it runs under.
+        val program = (target.packageName ?: target.name).replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return SessionViewModel(
+            client, appScope, target.pid, target.title, target.subtitle, File(notesDir, "$program.json"),
+        ) as T
+    }
 }
 
 private val iconCache = LruCache<String, ImageBitmap>(128)

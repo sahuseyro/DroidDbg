@@ -19,6 +19,10 @@ from the phone itself.
 | ![Call stack](docs/screenshots/session-calls.png) | ![Stack](docs/screenshots/session-stack.png) | ![Editing a register](docs/screenshots/session-register-edit.png) | ![Stopped by a watchpoint](docs/screenshots/session-watchpoint.png) |
 | **Watched memory** | **Search** | **Getting root** | **Root not granted** |
 | ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
+| **Narrowing a number down** | **Strings** | **What refers to a string** | **Labels and comments** |
+| ![Narrowing a number down](docs/screenshots/session-search-number.png) | ![Strings](docs/screenshots/session-strings.png) | ![References](docs/screenshots/session-references.png) | ![Labels and comments](docs/screenshots/session-notes.png) |
+| **Patches** | **System calls** | | |
+| ![Patches](docs/screenshots/session-patches.png) | ![System calls](docs/screenshots/session-syscalls.png) | | |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -81,6 +85,13 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Hardware watchpoints: stop when chosen bytes are written or read
 - Call stack by frame pointers, and register editing
 - Stop events for fatal signals, exit events, automatic tracking of new threads
+- Strings in memory (UTF-8 and UTF-16), and the code and pointers that
+  refer to an address
+- Number search that narrows down: keep the places whose value changed,
+  stayed, rose or fell since the last look
+- A list of every patch made to memory, with the original bytes to put back
+- System call log: each call a thread makes, the file it names and what
+  the kernel answered, for all calls or the ones you name
 - Clean detach when a client disconnects
 
 In the app:
@@ -105,6 +116,16 @@ In the app:
 - Stack view with return addresses marked and pointers named
 - Watchpoints set from the hex editor's inspector; when one is hit the code
   view shows the instruction that touched the bytes
+- Number search in rounds: search for a value, let it change in the
+  program, then keep what changed, stayed the same, went higher or lower
+- String list for a file or all of memory, each a tap from the code that
+  uses it
+- References to any instruction: the calls, jumps and pointers that lead
+  to it
+- Your own labels and comments in the listing, kept per app between runs
+- Patch list in the hex editor: what each change was and is, with revert
+  for one or all
+- System call log in the thread tab, live while the program runs
 - Attach, pause, step into, over and out, run and detach from any tab
 
 ## Installing
@@ -188,10 +209,11 @@ tools and shows how to point it at a phone.
 - [ ] Verification on more devices and root managers
 - [x] Stack view, call stack, register editing, hardware watchpoints
 - [x] MCP server for AI assistants
-- [ ] Strings and references, patch list, labels and comments
-- [ ] Search refinement (changed / unchanged / increased)
+- [x] Strings and references, patch list, labels and comments
+- [x] Search refinement (changed / unchanged / increased / decreased)
+- [x] System call tracing
+- [ ] Start an app suspended, before its first instruction
 - [ ] Configurable signal handling
-- [ ] System call tracing
 - [ ] Java/ART layer
 - [ ] Scripting
 

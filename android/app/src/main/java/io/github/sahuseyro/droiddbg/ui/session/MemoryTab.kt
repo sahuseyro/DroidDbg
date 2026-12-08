@@ -66,7 +66,9 @@ import io.github.sahuseyro.droiddbg.ui.TextInput
 import io.github.sahuseyro.droiddbg.ui.addressDigits
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.hexPadded
+import androidx.compose.ui.graphics.Color
 import io.github.sahuseyro.droiddbg.ui.permsColor
+import io.github.sahuseyro.droiddbg.ui.previewHex
 import io.github.sahuseyro.droiddbg.ui.pressable
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import java.nio.ByteBuffer
@@ -98,6 +100,22 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
             )
             Spacer(Modifier.width(8.dp))
             IconButton(Icons.Filled.Refresh, "Reload memory", onClick = vm::refreshMemory, size = 44.dp, background = Dbg.Surface, bordered = true)
+            // Offered once something has been written, to see it and take it back.
+            if (vm.edited.isNotEmpty() || vm.patches != null) {
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    "Patches",
+                    onClick = { if (vm.patches == null) vm.openPatches() else vm.closePatches() },
+                    style = if (vm.patches == null) ButtonStyle.Soft else ButtonStyle.Light,
+                    height = 44.dp,
+                )
+            }
+        }
+
+        val patches = vm.patches
+        if (patches != null) {
+            PatchList(vm, patches, Modifier.weight(1f))
+            return@Column
         }
 
         val range = vm.range
@@ -142,6 +160,75 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                 if (editing) Keypad(vm, cursor) else Inspector(vm, cursor)
             }
         }
+    }
+}
+
+/** Every change made to memory that is still in place, each with its way back. */
+@Composable
+private fun PatchList(vm: SessionViewModel, patches: List<PatchEntry>, modifier: Modifier) {
+    if (patches.isEmpty()) {
+        EmptyState("Nothing is patched", "Every byte is back to what the program had there.", modifier)
+        return
+    }
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val bytes = patches.sumOf { it.current.size }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (patches.size == 1) "1 patch" else "${patches.size} patches",
+                    style = Dbg.Small,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Dbg.Text,
+                )
+                Text(if (bytes == 1) "1 byte changed" else "$bytes bytes changed", style = Dbg.Caption)
+            }
+            Button("Revert all", onClick = { vm.revertPatch(null) }, style = ButtonStyle.Soft, enabled = !vm.busy, height = 36.dp)
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(count = patches.size, key = { patches[it].addr.toLong() }) { index ->
+                val patch = patches[index]
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            vm.closePatches()
+                            vm.goTo(patch.addr)
+                        }
+                        .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(patch.addr.hex(), style = Dbg.DataSmall, color = Dbg.Address)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                vm.locate(patch.addr)?.label ?: "not mapped",
+                                style = Dbg.DataTiny,
+                                color = Dbg.TextDim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        PatchBytes("was", patch.original, Dbg.TextDim)
+                        PatchBytes("now", patch.current, Dbg.CopperLight)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button("Revert", onClick = { vm.revertPatch(patch.addr) }, style = ButtonStyle.Soft, enabled = !vm.busy, height = 34.dp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PatchBytes(tag: String, bytes: ByteArray, color: Color) {
+    Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(tag, style = Dbg.DataTiny, color = Dbg.TextFaint, modifier = Modifier.width(30.dp))
+        Text(previewHex(bytes, 12), style = Dbg.DataSmall, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

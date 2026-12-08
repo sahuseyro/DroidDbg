@@ -146,6 +146,91 @@ pub enum Command {
         #[serde(default = "default_max_symbols")]
         max: u32,
     },
+    /// Text found in `len` bytes of memory at `addr`: runs of at least
+    /// `min_len` printable characters, as UTF-8 or as UTF-16.
+    Strings {
+        pid: i32,
+        addr: u64,
+        len: u64,
+        #[serde(default = "default_min_string")]
+        min_len: u32,
+        /// Keep only strings containing this, ignoring case.
+        #[serde(default)]
+        query: String,
+        #[serde(default = "default_max_matches")]
+        max: u32,
+    },
+    /// Everything that refers to `addr`: code that calls it, jumps to it or
+    /// takes its address, and memory that holds it as a pointer.
+    FindRefs {
+        pid: i32,
+        addr: u64,
+        #[serde(default = "default_max_refs")]
+        max: u32,
+    },
+    /// The memory this connection has changed with `write_mem`. The reply
+    /// payload holds, for each patch in turn, its original bytes and then
+    /// the bytes there now.
+    Patches {
+        pid: i32,
+    },
+    /// Writes the original bytes back over the patch containing `addr`, or
+    /// over all of them when `addr` is left out. Replies like `patches`.
+    RevertPatch {
+        pid: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<u64>,
+    },
+    /// Starts a value search: remembers every place where the value in the
+    /// frame payload is stored, aligned to its width, for `scan_refine` to
+    /// narrow down. The payload's length is the width: 1, 2, 4 or 8.
+    ScanNew {
+        pid: i32,
+        #[serde(default)]
+        kind: ValueKind,
+        #[serde(default = "default_true")]
+        writable_only: bool,
+        /// How many of the places found to list in the reply.
+        #[serde(default = "default_max_listed")]
+        max: u32,
+    },
+    /// Keeps, of the places the search still holds, those whose value now
+    /// passes `filter`. `equal` compares with the frame payload.
+    ScanRefine {
+        pid: i32,
+        filter: ScanFilter,
+        #[serde(default = "default_max_listed")]
+        max: u32,
+    },
+    /// Forgets the value search on `pid`.
+    ScanClear {
+        pid: i32,
+    },
+    /// Turns the system call log on or off. While it is on, `syscalls`
+    /// events report the calls the target makes; it runs slower for it.
+    TraceSyscalls {
+        pid: i32,
+        enabled: bool,
+        /// Report only these calls, by name. Empty reports all.
+        #[serde(default)]
+        only: Vec<String>,
+    },
+}
+
+fn default_min_string() -> u32 {
+    4
+}
+
+fn default_max_refs() -> u32 {
+    500
+}
+
+fn default_max_listed() -> u32 {
+    200
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_max_matches() -> u32 {
@@ -241,6 +326,30 @@ pub enum Reply {
     Watchpoints {
         watchpoints: Vec<Watchpoint>,
     },
+    Strings {
+        strings: Vec<FoundString>,
+        truncated: bool,
+    },
+    Refs {
+        refs: Vec<Reference>,
+        truncated: bool,
+    },
+    /// The frame payload holds each patch's original bytes followed by
+    /// its current bytes, in the order of `patches`.
+    Patches {
+        patches: Vec<Patch>,
+    },
+    /// Where a value search stands. The frame payload holds the current
+    /// value at each of `addrs`, `width` bytes apiece.
+    ScanSet {
+        /// How many places the search holds.
+        count: u64,
+        /// The first of them.
+        addrs: Vec<u64>,
+        width: u8,
+        /// The first search found more places than it keeps.
+        truncated: bool,
+    },
     Done {},
 }
 
@@ -251,6 +360,90 @@ pub enum Event {
     Stopped { pid: i32, stop: StopInfo },
     /// The process is gone and the debug session is closed.
     Exited { pid: i32, status: ExitStatus },
+    /// System calls the target finished since the last such event, oldest
+    /// first. Sent only while `trace_syscalls` is on.
+    Syscalls { pid: i32, calls: Vec<SyscallRecord> },
+}
+
+/// One system call, reported when it returns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyscallRecord {
+    pub tid: i32,
+    pub nr: u64,
+    /// The call's name, or `syscall_<nr>` for one this build does not know.
+    pub name: String,
+    /// As many arguments as the call takes, or all six registers for a
+    /// call whose count this build does not know.
+    pub args: Vec<u64>,
+    /// What it returned; a negative value is an error number. Left out for
+    /// calls that do not return, such as `exit_group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ret: Option<i64>,
+    /// A path the call was given, where it takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundString {
+    pub addr: u64,
+    pub text: String,
+    /// Stored as UTF-16, two bytes a character.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wide: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    /// Where the reference is: the instruction, or the pointer in memory.
+    pub addr: u64,
+    pub kind: RefKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefKind {
+    Call,
+    Jump,
+    /// A conditional jump.
+    Branch,
+    /// Code that computes the address or reads what is stored there.
+    Address,
+    /// Memory holding the address as a 64-bit pointer.
+    Pointer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    pub addr: u64,
+    pub len: u32,
+}
+
+/// How the values of a search are compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueKind {
+    /// A signed integer of the search's width.
+    #[default]
+    Int,
+    /// A 4-byte or 8-byte floating point number.
+    Float,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanFilter {
+    /// Equal to the value in the frame payload.
+    Equal,
+    /// Different from what it was at the previous search.
+    Changed,
+    Unchanged,
+    Increased,
+    Decreased,
+    /// Keep everything; only brings the values up to date.
+    Any,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

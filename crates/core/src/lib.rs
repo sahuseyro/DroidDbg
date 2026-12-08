@@ -6,10 +6,14 @@
 pub mod debug;
 pub mod disasm;
 pub mod mem;
+pub mod patch;
 pub mod procfs;
+pub mod refs;
 pub mod regs;
 pub mod scan;
+pub mod strings;
 pub mod symbols;
+pub mod syscalls;
 pub mod unwind;
 pub mod watch;
 

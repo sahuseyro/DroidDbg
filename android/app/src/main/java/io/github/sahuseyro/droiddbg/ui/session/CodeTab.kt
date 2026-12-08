@@ -55,6 +55,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.sahuseyro.droiddbg.proto.Instruction
 import io.github.sahuseyro.droiddbg.proto.InstructionKind
+import io.github.sahuseyro.droiddbg.proto.RefKind
 import io.github.sahuseyro.droiddbg.proto.SymbolInfo
 import io.github.sahuseyro.droiddbg.proto.SymbolRef
 import io.github.sahuseyro.droiddbg.ui.Button
@@ -101,16 +103,19 @@ private val Instruction.branches: Boolean
  * The instruction as it is listed: the mnemonic in its kind's colour, and a
  * branch target that has a name shown by that name instead of as a number.
  */
-private fun Instruction.listing(): AnnotatedString = buildAnnotatedString {
+private fun Instruction.listing(targetLabel: String? = null): AnnotatedString = buildAnnotatedString {
     val mnemonic = text.substringBefore(' ')
     var operands = text.substring(mnemonic.length).trim()
     val destination = targetSymbol
     var named: String? = null
-    if (destination != null && target != null && branches) {
+    if ((destination != null || targetLabel != null) && target != null && branches) {
         val number = target.hex()
         if (operands.endsWith(number)) {
             operands = operands.removeSuffix(number)
             named = when {
+                // The user's own name for the place comes before any other.
+                targetLabel != null -> targetLabel
+                destination == null -> number
                 // Within the same function only the direction and distance matter.
                 symbol != null && destination.name == symbol.name && destination.module == symbol.module ->
                     (if (target > addr) "↓ " else "↑ ") + "+0x" + destination.offset.toString(16)
@@ -123,8 +128,169 @@ private fun Instruction.listing(): AnnotatedString = buildAnnotatedString {
     withStyle(SpanStyle(color = if (kind == InstructionKind.Invalid) Dbg.TextGhost else Dbg.TextDim)) { append(operands) }
     if (named != null) {
         withStyle(SpanStyle(color = kind.color())) { append(named) }
-    } else if (destination != null && !branches) {
-        withStyle(SpanStyle(color = Dbg.TextFaint)) { append("  ; ${destination.label}") }
+    } else if ((destination != null || targetLabel != null) && !branches) {
+        withStyle(SpanStyle(color = Dbg.TextFaint)) { append("  ; ${targetLabel ?: destination?.label}") }
+    }
+}
+
+/** The name and the remark the user gave a line, above it in the listing. */
+@Composable
+private fun NoteLines(note: Note) {
+    Column(Modifier.fillMaxWidth().padding(start = GutterWidth, end = 16.dp, top = 4.dp)) {
+        if (note.label.isNotEmpty()) {
+            Text(
+                twoTone(note.label, ":", Dbg.CopperLight, Dbg.TextFaint),
+                style = CodeStyle,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (note.comment.isNotEmpty()) {
+            Text(
+                "; ${note.comment}",
+                style = CodeStyle,
+                fontStyle = FontStyle.Italic,
+                color = Dbg.TextDim,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Where a label or a comment for one address is typed. */
+@Composable
+private fun NoteEditor(vm: SessionViewModel, addr: ULong, field: NoteField) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 12.dp)
+            .clip(CardShape)
+            .background(Dbg.Surface)
+            .border(1.dp, Dbg.Line, CardShape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(field.title, style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                vm.locate(addr)?.label ?: addr.hex(),
+                style = Dbg.DataTiny,
+                color = Dbg.TextDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextInput(
+                value = vm.noteInput,
+                onValueChange = { vm.noteInput = it },
+                placeholder = field.hint,
+                mono = true,
+                imeAction = ImeAction.Done,
+                onSubmit = vm::submitNote,
+                height = 44.dp,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Button("Save", onClick = vm::submitNote, height = 44.dp)
+            Spacer(Modifier.width(4.dp))
+            IconButton(Icons.Filled.Close, "Cancel", onClick = { vm.editNote(null) }, size = 40.dp, background = Color.Transparent)
+        }
+        Text(
+            if (vm.noteAt(addr)?.let { if (field == NoteField.Label) it.label else it.comment }.isNullOrEmpty()) {
+                "Kept with this program and shown again the next time it is opened."
+            } else {
+                "Save it empty to remove it."
+            },
+            style = Dbg.Caption,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+}
+
+/** Everything that refers to one address: tap a line to go there. */
+@Composable
+private fun ReferenceResults(vm: SessionViewModel, found: References, modifier: Modifier) {
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).height(52.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    when (found.refs.size) {
+                        0 -> "Nothing refers to it"
+                        1 -> "1 reference"
+                        else -> "${found.refs.size}${if (found.truncated) "+" else ""} references"
+                    },
+                    style = Dbg.Small,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Dbg.Text,
+                )
+                Text(
+                    "to " + (vm.labelAt(found.target) ?: vm.names[found.target]?.label ?: vm.locate(found.target)?.label ?: found.target.hex()),
+                    style = Dbg.DataTiny,
+                    color = Dbg.TextDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(Icons.Filled.Close, "Back to the listing", onClick = vm::closeReferences, size = 36.dp, background = Color.Transparent)
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
+        if (found.refs.isEmpty()) {
+            EmptyState(
+                "No reference found",
+                "No loaded code calls or computes this address, and no pointer to it is stored in memory. " +
+                    "Code can still reach it through a register.",
+            )
+            return
+        }
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(found.refs, key = { it.addr.toLong() }) { reference ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { vm.openReference(reference) }
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        reference.kind.label,
+                        style = Dbg.DataSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = when (reference.kind) {
+                            RefKind.Call -> Dbg.CopperLight
+                            RefKind.Jump, RefKind.Branch -> Dbg.Stack
+                            RefKind.Address -> Dbg.Heap
+                            RefKind.Pointer -> Dbg.Address
+                        },
+                        modifier = Modifier.width(62.dp),
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            vm.labelAt(reference.addr) ?: reference.symbol?.label ?: vm.locate(reference.addr)?.label ?: "unmapped",
+                            style = CodeStyle,
+                            color = Dbg.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            reference.symbol?.module ?: vm.locate(reference.addr)?.name ?: "",
+                            style = Dbg.Caption,
+                            color = Dbg.TextFaint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(reference.addr.hex(), style = Dbg.DataTiny, color = Dbg.Address)
+                }
+            }
+        }
     }
 }
 
@@ -135,7 +301,11 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
 
     val pc = vm.registers?.pc?.takeIf { vm.target == TargetState.Stopped }
     Column(modifier.fillMaxSize().padding(bottom = DockClearance)) {
-        Row(
+        // A label or comment is typed up here, where the keyboard cannot cover it.
+        val note = vm.noteTarget
+        if (note != null) {
+            NoteEditor(vm, note.first, note.second)
+        } else Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -171,7 +341,13 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
         }
 
         val hits = vm.symbolHits
+        val references = vm.references
         when {
+            references != null -> ReferenceResults(vm, references, Modifier.weight(1f))
+            vm.referencesLoading -> EmptyState(
+                "Looking for references",
+                "Reading the code of every loaded file for what calls, jumps to or points at the address.",
+            )
             hits != null -> SymbolResults(vm, hits, Modifier.weight(1f))
             vm.symbolSearching -> EmptyState("Searching symbols", "Reading the symbol tables of every loaded library. The first search takes longest.")
             vm.code.isEmpty() && vm.codeLoading -> EmptyState("Reading code", "")
@@ -205,7 +381,7 @@ private fun BreakpointStrip(vm: SessionViewModel) {
                 Box(Modifier.size(8.dp).clip(CircleShape).background(Dbg.Code))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    vm.names[addr]?.label ?: vm.locate(addr)?.label ?: addr.hex(),
+                    vm.labelAt(addr) ?: vm.names[addr]?.label ?: vm.locate(addr)?.label ?: addr.hex(),
                     style = Dbg.DataSmall,
                     color = Dbg.Text,
                     maxLines = 1,
@@ -274,8 +450,11 @@ private fun Listing(vm: SessionViewModel, pc: ULong?, modifier: Modifier) {
                 Column {
                     val symbol = line.insn.symbol
                     if (symbol != null && symbol.offset == 0uL) FunctionLabel(symbol)
+                    val note = vm.noteAt(line.addr)
+                    if (note != null) NoteLines(note)
                     CodeRow(
                         line = line,
+                        targetLabel = line.insn.target?.let(vm::labelAt),
                         atPc = line.addr == pc,
                         breakpoint = line.addr in vm.breakpoints,
                         selected = line.addr == vm.codeSelected,
@@ -356,6 +535,7 @@ private fun FunctionLabel(symbol: SymbolRef) {
 @Composable
 private fun CodeRow(
     line: CodeLine,
+    targetLabel: String?,
     atPc: Boolean,
     breakpoint: Boolean,
     selected: Boolean,
@@ -387,7 +567,7 @@ private fun CodeRow(
         Text(addressText(line.addr), style = Dbg.DataSmall, maxLines = 1)
         Spacer(Modifier.width(12.dp))
         Text(
-            remember(line) { line.insn.listing() },
+            remember(line, targetLabel) { line.insn.listing(targetLabel) },
             style = CodeStyle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -492,6 +672,30 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 style = ButtonStyle.Soft,
                 height = 36.dp,
                 modifier = Modifier.weight(0.8f),
+            )
+        }
+        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                "Refs",
+                onClick = { vm.findReferences(line.addr) },
+                style = ButtonStyle.Soft,
+                enabled = !vm.referencesLoading,
+                height = 36.dp,
+                modifier = Modifier.weight(0.8f),
+            )
+            Button(
+                "Label",
+                onClick = { vm.editNote(line.addr, NoteField.Label) },
+                style = ButtonStyle.Soft,
+                height = 36.dp,
+                modifier = Modifier.weight(0.9f),
+            )
+            Button(
+                "Comment",
+                onClick = { vm.editNote(line.addr, NoteField.Comment) },
+                style = ButtonStyle.Soft,
+                height = 36.dp,
+                modifier = Modifier.weight(1.3f),
             )
         }
     }

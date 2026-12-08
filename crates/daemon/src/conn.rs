@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use droiddbg_core::debug::Session;
 use droiddbg_core::disasm::{self, Arch};
-use droiddbg_core::scan::{scan, ScanOptions};
+use droiddbg_core::patch::PatchSet;
+use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::Symbols;
-use droiddbg_core::{mem, procfs, regs, unwind};
+use droiddbg_core::{mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
     read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction, ProtoError,
-    Reply, Request, Response, ServerMessage, StackFrame, Watchpoint, PROTOCOL_VERSION,
+    Reference, Reply, Request, Response, ServerMessage, StackFrame, Watchpoint, PROTOCOL_VERSION,
 };
 
 /// Most frames one backtrace returns.
@@ -23,6 +24,8 @@ const MAX_READ: u32 = 16 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u32 = 1024;
 /// Most addresses one request names, and most symbols one search returns.
 const MAX_NAMES: usize = 4096;
+/// Most strings, references or search results one reply lists.
+const MAX_LISTED: u32 = 10_000;
 
 struct Fail(ErrorCode, String);
 
@@ -44,6 +47,10 @@ struct Conn {
     writer: Writer,
     sessions: HashMap<i32, Session>,
     symbols: Symbols,
+    /// What this client has written into each process, to list and undo.
+    patches: HashMap<i32, PatchSet>,
+    /// The value search in progress on each process.
+    searches: HashMap<i32, ValueSearch>,
 }
 
 /// Serves one client until `reader` reaches end of stream.
@@ -52,6 +59,8 @@ pub fn run(mut reader: impl Read, writer: Box<dyn Write + Send>) {
         writer: Arc::new(Mutex::new(writer)),
         sessions: HashMap::new(),
         symbols: Symbols::default(),
+        patches: HashMap::new(),
+        searches: HashMap::new(),
     };
 
     loop {
@@ -229,6 +238,57 @@ impl Conn {
         Ok((Reply::Frames { frames }, Vec::new()))
     }
 
+    /// The patches on `pid` that still stand, with their bytes as payload.
+    fn list_patches(&mut self, pid: i32) -> Result<(Reply, Vec<u8>), Fail> {
+        let Some(set) = self.patches.get_mut(&pid) else {
+            return Ok((
+                Reply::Patches {
+                    patches: Vec::new(),
+                },
+                Vec::new(),
+            ));
+        };
+        let listed = match set.list(pid) {
+            Ok(listed) => listed,
+            // The process is gone, and its patches with it.
+            Err(droiddbg_core::Error::NoSuchProcess(_)) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        if set.is_empty() {
+            self.patches.remove(&pid);
+        }
+        let mut payload = Vec::new();
+        let patches = listed
+            .into_iter()
+            .map(|(patch, original, current)| {
+                payload.extend_from_slice(&original);
+                payload.extend_from_slice(&current);
+                patch
+            })
+            .collect();
+        Ok((Reply::Patches { patches }, payload))
+    }
+
+    /// Where the value search on `pid` stands, listing its first `max` places.
+    fn search_state(&self, pid: i32, max: u32) -> Result<(Reply, Vec<u8>), Fail> {
+        let search = self.searches.get(&pid).ok_or_else(|| {
+            Fail(
+                ErrorCode::BadRequest,
+                format!("no value search on {pid}; start one with scan_new"),
+            )
+        })?;
+        let listed = search.len().min(max.min(MAX_LISTED) as usize);
+        Ok((
+            Reply::ScanSet {
+                count: search.len() as u64,
+                addrs: search.addrs[..listed].to_vec(),
+                width: search.width as u8,
+                truncated: search.truncated,
+            },
+            search.values[..listed * search.width].to_vec(),
+        ))
+    }
+
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
@@ -273,8 +333,18 @@ impl Conn {
                 if payload.is_empty() {
                     return Err(Fail(ErrorCode::BadRequest, "nothing to write".into()));
                 }
-                let len = mem::write_memory(pid, addr, payload)? as u32;
-                plain(Reply::Written { len })
+                // What is there now is what a revert brings back. Memory
+                // that cannot be read can still be written, just not undone.
+                let old = self.read_code(pid, addr, payload.len()).ok();
+                let len = mem::write_memory(pid, addr, payload)?;
+                if let Some(old) = old {
+                    let changed = len.min(old.len());
+                    self.patches
+                        .entry(pid)
+                        .or_default()
+                        .record(addr, &old[..changed]);
+                }
+                plain(Reply::Written { len: len as u32 })
             }
             Command::Scan {
                 pid,
@@ -401,6 +471,84 @@ impl Conn {
                 let (symbols, truncated) = self.symbols.process(pid)?.find(&query, max);
                 plain(Reply::Symbols { symbols, truncated })
             }
+            Command::Strings {
+                pid,
+                addr,
+                len,
+                min_len,
+                query,
+                max,
+            } => {
+                let opts = strings::Options {
+                    min_len: min_len as usize,
+                    query: &query,
+                    max: max.clamp(1, MAX_LISTED) as usize,
+                };
+                let (strings, truncated) = strings::find(pid, addr, len, &opts)?;
+                plain(Reply::Strings { strings, truncated })
+            }
+            Command::FindRefs { pid, addr, max } => {
+                let (found, truncated) = refs::find(pid, addr, max.clamp(1, MAX_LISTED) as usize)?;
+                let mut process = self.symbols.process(pid)?;
+                let refs = found
+                    .into_iter()
+                    .map(|(addr, kind)| Reference {
+                        addr,
+                        kind,
+                        symbol: process.name(addr),
+                    })
+                    .collect();
+                plain(Reply::Refs { refs, truncated })
+            }
+            Command::Patches { pid } => self.list_patches(pid),
+            Command::RevertPatch { pid, addr } => {
+                if let Some(set) = self.patches.get_mut(&pid) {
+                    let undone = set.revert(pid, addr)?;
+                    if undone == 0 && addr.is_some() {
+                        return Err(Fail(
+                            ErrorCode::BadRequest,
+                            format!("no patch at {:#x}", addr.unwrap_or(0)),
+                        ));
+                    }
+                } else if let Some(addr) = addr {
+                    return Err(Fail(
+                        ErrorCode::BadRequest,
+                        format!("no patch at {addr:#x}"),
+                    ));
+                }
+                self.list_patches(pid)
+            }
+            Command::ScanNew {
+                pid,
+                kind,
+                writable_only,
+                max,
+            } => {
+                // The old search's memory is given back before the new
+                // one takes its own.
+                self.searches.remove(&pid);
+                let search = ValueSearch::start(pid, payload, kind, writable_only)?;
+                self.searches.insert(pid, search);
+                self.search_state(pid, max)
+            }
+            Command::ScanRefine { pid, filter, max } => {
+                let search = self.searches.get_mut(&pid).ok_or_else(|| {
+                    Fail(
+                        ErrorCode::BadRequest,
+                        format!("no value search on {pid}; start one with scan_new"),
+                    )
+                })?;
+                search.refine(pid, filter, payload)?;
+                self.search_state(pid, max)
+            }
+            Command::ScanClear { pid } => {
+                self.searches.remove(&pid);
+                plain(Reply::Done {})
+            }
+            Command::TraceSyscalls { pid, enabled, only } => {
+                self.session(pid)?.trace_syscalls(enabled, only)?;
+                plain(Reply::Done {})
+            }
         }
     }
 }
@@ -422,6 +570,7 @@ fn target_pid(cmd: &Command) -> Option<i32> {
         | Command::RunTo { pid, .. }
         | Command::SetBreakpoint { pid, .. }
         | Command::RemoveBreakpoint { pid, .. }
+        | Command::TraceSyscalls { pid, .. }
         | Command::Breakpoints { pid } => Some(pid),
         _ => None,
     }

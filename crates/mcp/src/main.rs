@@ -42,7 +42,10 @@ DroidDbg is a debugger for native code in running processes on Linux and rooted 
 Typical use: list_processes to find the pid; memory_map, find_symbols, disassemble, read_memory \
 and search_memory to look around without disturbing the process; attach to stop it; then \
 set_breakpoint or set_watchpoint and resume with wait_ms to catch code as it runs; registers, \
-backtrace, stack and step to see what it does; detach when done. Attaching stops the process, \
+backtrace, stack and step to see what it does; detach when done. strings and find_references \
+lead from a text to the code that uses it; value_search and value_refine find where a number \
+is kept; trace_syscalls and syscall_log show the files and sockets a process touches; patches \
+and revert_patch undo memory writes. Attaching stops the process, \
 so do not leave it attached longer than needed. Addresses are hexadecimal, and function names \
 are accepted wherever an address is.";
 
