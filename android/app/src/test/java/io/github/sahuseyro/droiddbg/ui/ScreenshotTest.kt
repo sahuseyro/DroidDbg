@@ -1,0 +1,180 @@
+package io.github.sahuseyro.droiddbg.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onRoot
+import com.github.takahirom.roborazzi.captureRoboImage
+import io.github.sahuseyro.droiddbg.daemon.DaemonState
+import io.github.sahuseyro.droiddbg.daemon.FailReason
+import io.github.sahuseyro.droiddbg.proto.Command
+import io.github.sahuseyro.droiddbg.proto.DaemonClient
+import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
+import io.github.sahuseyro.droiddbg.ui.processes.ProcessFilter
+import io.github.sahuseyro.droiddbg.ui.processes.ProcessListScreen
+import io.github.sahuseyro.droiddbg.ui.processes.ProcessListState
+import io.github.sahuseyro.droiddbg.ui.session.SessionScreen
+import io.github.sahuseyro.droiddbg.ui.session.SessionTab
+import io.github.sahuseyro.droiddbg.ui.session.SessionViewModel
+import io.github.sahuseyro.droiddbg.ui.session.TargetState
+import io.github.sahuseyro.droiddbg.ui.theme.Dbg
+import io.github.sahuseyro.droiddbg.ui.theme.DroidDbgTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import android.os.Looper
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+
+/**
+ * Renders every screen with data from a real daemon and a real target
+ * process, so the pictures show what the app actually displays.
+ *
+ * `./gradlew recordRoborazziDebug` writes them to `build/screenshots`.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
+class ScreenshotTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var daemon: Process
+    private lateinit var client: DaemonClient
+    private lateinit var target: Process
+    private var targetPid = 0
+
+    @Before
+    fun start() {
+        val binary = File(System.getProperty("droiddbg.daemon") ?: "")
+        assumeTrue("host daemon not built: $binary", binary.canExecute())
+        daemon = ProcessBuilder(binary.path, "--stdio").redirectError(File("/dev/null")).start()
+        client = DaemonClient(daemon.inputStream, daemon.outputStream, scope)
+        target = ProcessBuilder("sh", "-c", "while :; do :; done").start()
+        targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
+        Thread.sleep(100)
+    }
+
+    @After
+    fun stop() {
+        if (::target.isInitialized) target.destroyForcibly()
+        if (::client.isInitialized) client.close()
+        if (::daemon.isInitialized) daemon.destroyForcibly()
+        scope.cancel()
+    }
+
+    private fun shoot(name: String, content: @Composable () -> Unit) {
+        compose.setContent {
+            DroidDbgTheme { Box(Modifier.fillMaxSize().background(Dbg.Ink)) { content() } }
+        }
+        compose.waitForIdle()
+        compose.onRoot().captureRoboImage("build/screenshots/$name.png")
+    }
+
+    /**
+     * Waits for work that finishes on the main thread. Answers arrive on I/O
+     * threads and resume on Robolectric's paused main looper, which only
+     * runs when it is idled explicitly.
+     */
+    private fun waitUntil(timeoutMs: Long, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "condition not met after $timeoutMs ms" }
+            Thread.sleep(10)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    private fun session(): SessionViewModel {
+        val vm = SessionViewModel(client, scope, targetPid, "sh", "sh -c while :; do :; done")
+        waitUntil(5_000) { vm.regions.isNotEmpty() }
+        return vm
+    }
+
+    @Test
+    fun processList() {
+        val processes = runBlocking { client.request<Reply.Processes>(Command.ListProcesses).processes }
+        val entries = processes.map { ProcessEntry(it.pid, it.uid, it.name, it.cmdline) }
+        shoot("process-list") {
+            ProcessListScreen(
+                state = ProcessListState(all = entries, filter = ProcessFilter.All),
+                daemonInfo = "x86_64 · v0.1.0",
+                onQuery = {},
+                onFilter = {},
+                onRefresh = {},
+                onOpen = {},
+                icon = { null },
+            )
+        }
+    }
+
+    @Test
+    fun maps() {
+        val vm = session()
+        shoot("session-maps") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun memoryWithEditor() {
+        val vm = session()
+        val code = vm.regions.first { it.path.endsWith("/dash") || it.path.endsWith("/sh") }
+        vm.goTo(code.start + 0x12u)
+        vm.typeNibble(0x4)
+        compose.setContent {
+            DroidDbgTheme { Box(Modifier.fillMaxSize().background(Dbg.Ink)) { SessionScreen(vm, onBack = {}) } }
+        }
+        waitUntil(5_000) { vm.pages.isNotEmpty() }
+        compose.waitForIdle()
+        compose.onRoot().captureRoboImage("build/screenshots/session-memory.png")
+    }
+
+    @Test
+    fun searchResults() {
+        val vm = session()
+        vm.tab = SessionTab.Search
+        vm.searchKind = PatternKind.Text
+        vm.searchInput = "while"
+        vm.searchWritableOnly = false
+        vm.search()
+        waitUntil(10_000) { vm.searchHits != null }
+        shoot("session-search") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun threadsAndRegisters() {
+        val vm = session()
+        vm.tab = SessionTab.Threads
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null }
+        vm.step()
+        waitUntil(5_000) { vm.lastStop != null && !vm.busy }
+        shoot("session-threads") { SessionScreen(vm, onBack = {}) }
+        check(vm.target == TargetState.Stopped)
+    }
+
+    @Test
+    fun connectFailure() {
+        shoot("connect-denied") {
+            ConnectScreen(
+                DaemonState.Failed(FailReason.RootDenied, "The daemon exited before answering."),
+                onRetry = {},
+            )
+        }
+    }
+}

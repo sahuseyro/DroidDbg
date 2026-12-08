@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A breakpoint between brackets: the stopped instruction. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#E4E9EE"
+        android:pathData="M33,36h12v5h-6.5v26H45v5H33z" />
+    <path
+        android:fillColor="#E4E9EE"
+        android:pathData="M75,36H63v5h6.5v26H63v5h12z" />
+    <path
+        android:fillColor="#F5A524"
+        android:pathData="M54,54m-7.5,0a7.5,7.5 0,1 1,15 0a7.5,7.5 0,1 1,-15 0" />
+</vector>

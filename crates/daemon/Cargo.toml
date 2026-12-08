@@ -1,0 +1,14 @@
+[package]
+name = "droiddbgd"
+description = "DroidDbg root daemon: serves process inspection and debugging over a Unix socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+droiddbg-core.workspace = true
+droiddbg-proto.workspace = true
+libc.workspace = true
+serde_json.workspace = true

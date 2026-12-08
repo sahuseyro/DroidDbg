@@ -1,0 +1,17 @@
+[package]
+name = "droiddbg-cli"
+description = "Command-line client for the DroidDbg daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "droiddbg"
+path = "src/main.rs"
+
+[dependencies]
+droiddbg-proto.workspace = true
+clap = { version = "4", features = ["derive"] }
+libc.workspace = true

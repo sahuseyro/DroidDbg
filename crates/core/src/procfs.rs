@@ -1,0 +1,166 @@
+//! Readers for the parts of `/proc` the debugger needs.
+
+use std::fs;
+
+use droiddbg_proto::{MapRegion, ProcessInfo};
+
+use crate::{Error, Result};
+
+/// Lists every process visible in `/proc`. Processes that vanish while
+/// being read are skipped.
+pub fn list_processes() -> Result<Vec<ProcessInfo>> {
+    let dir = fs::read_dir("/proc").map_err(|e| Error::Os {
+        op: "read /proc",
+        source: e,
+    })?;
+    let mut out: Vec<ProcessInfo> = dir
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|pid| process_info(pid).ok())
+        .collect();
+    out.sort_by_key(|p| p.pid);
+    Ok(out)
+}
+
+pub fn process_info(pid: i32) -> Result<ProcessInfo> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| Error::from_io("read status", pid, e))?;
+    let mut info = parse_status(pid, &status);
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let first = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+    info.cmdline = String::from_utf8_lossy(first).into_owned();
+    Ok(info)
+}
+
+fn parse_status(pid: i32, status: &str) -> ProcessInfo {
+    let mut info = ProcessInfo {
+        pid,
+        ppid: 0,
+        uid: 0,
+        name: String::new(),
+        cmdline: String::new(),
+    };
+    for line in status.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "Name" => info.name = value.to_string(),
+            "PPid" => info.ppid = value.parse().unwrap_or(0),
+            // "Uid: real effective saved fs"
+            "Uid" => {
+                info.uid = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Thread ids of a process, sorted.
+pub fn thread_ids(pid: i32) -> Result<Vec<i32>> {
+    let dir = fs::read_dir(format!("/proc/{pid}/task"))
+        .map_err(|e| Error::from_io("read task list", pid, e))?;
+    let mut tids: Vec<i32> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    tids.sort_unstable();
+    Ok(tids)
+}
+
+pub fn thread_name(pid: i32, tid: i32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+        .map(|s| s.trim_end().to_string())
+        .unwrap_or_default()
+}
+
+/// Memory map of a process, in address order.
+pub fn maps(pid: i32) -> Result<Vec<MapRegion>> {
+    let text = fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map_err(|e| Error::from_io("read maps", pid, e))?;
+    Ok(text.lines().filter_map(parse_maps_line).collect())
+}
+
+/// Parses one `/proc/pid/maps` line:
+/// `start-end perms offset dev inode   path`
+pub fn parse_maps_line(line: &str) -> Option<MapRegion> {
+    let mut fields = line.splitn(6, ' ');
+    let (start, end) = fields.next()?.split_once('-')?;
+    let perms = fields.next()?;
+    let offset = fields.next()?;
+    let _dev = fields.next()?;
+    let _inode = fields.next()?;
+    let path = fields.next().unwrap_or("").trim();
+    Some(MapRegion {
+        start: u64::from_str_radix(start, 16).ok()?,
+        end: u64::from_str_radix(end, 16).ok()?,
+        perms: perms.to_string(),
+        offset: u64::from_str_radix(offset, 16).ok()?,
+        path: path.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_file_backed_region() {
+        let r = parse_maps_line(
+            "7b2c4d1000-7b2c4f3000 r-xp 0001a000 fd:05 4242                           /apex/com.android.runtime/lib64/bionic/libc.so",
+        )
+        .unwrap();
+        assert_eq!(r.start, 0x7b2c4d1000);
+        assert_eq!(r.end, 0x7b2c4f3000);
+        assert_eq!(r.offset, 0x1a000);
+        assert_eq!(r.path, "/apex/com.android.runtime/lib64/bionic/libc.so");
+        assert!(r.readable() && r.executable() && !r.writable());
+    }
+
+    #[test]
+    fn parses_anonymous_and_spaced_paths() {
+        let anon = parse_maps_line("7ffc0000-7ffc1000 rw-p 00000000 00:00 0").unwrap();
+        assert_eq!(anon.path, "");
+        assert!(anon.writable());
+        let named = parse_maps_line(
+            "12c00000-52c00000 rw-p 00000000 00:00 0    [anon:dalvik-main space (region space)]",
+        )
+        .unwrap();
+        assert_eq!(named.path, "[anon:dalvik-main space (region space)]");
+        assert_eq!(named.len(), 0x4000_0000);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(parse_maps_line("not a maps line").is_none());
+        assert!(parse_maps_line("").is_none());
+    }
+
+    #[test]
+    fn parses_status() {
+        let info = parse_status(
+            77,
+            "Name:\tzygote64\nUmask:\t0077\nPPid:\t1\nUid:\t10123\t10123\t10123\t10123\n",
+        );
+        assert_eq!(
+            (info.name.as_str(), info.ppid, info.uid),
+            ("zygote64", 1, 10123)
+        );
+    }
+
+    #[test]
+    fn sees_own_process() {
+        let me = std::process::id() as i32;
+        let procs = list_processes().unwrap();
+        assert!(procs.iter().any(|p| p.pid == me));
+        assert!(thread_ids(me).unwrap().contains(&me));
+        assert!(maps(me).unwrap().iter().any(|r| r.path == "[stack]"));
+        assert!(matches!(maps(i32::MAX), Err(Error::NoSuchProcess(_))));
+    }
+}

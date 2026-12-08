@@ -1,0 +1,277 @@
+//! `droiddbg`: command-line client for the DroidDbg daemon.
+
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use droiddbg_proto::{Client, Command, ProtoError, Reply, DEFAULT_SOCKET};
+
+#[derive(Parser)]
+#[command(
+    name = "droiddbg",
+    version,
+    about = "Command-line client for the DroidDbg daemon"
+)]
+struct Cli {
+    /// Daemon address; a leading '@' selects the abstract namespace
+    #[arg(long, global = true, default_value = DEFAULT_SOCKET)]
+    socket: String,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Show daemon version and architecture
+    Info,
+    /// List processes
+    Ps {
+        /// Only show processes whose name or command line contains this text
+        filter: Option<String>,
+    },
+    /// Show the memory map of a process
+    Maps { pid: i32 },
+    /// Hex-dump memory
+    Read {
+        pid: i32,
+        #[arg(value_parser = parse_u64)]
+        addr: u64,
+        #[arg(value_parser = parse_u64, default_value = "256")]
+        len: u64,
+    },
+    /// Write bytes, given as hex, to memory
+    Write {
+        pid: i32,
+        #[arg(value_parser = parse_u64)]
+        addr: u64,
+        /// Bytes as hex, for example "de ad be ef" or deadbeef
+        #[arg(value_parser = parse_hex)]
+        bytes: Vec<u8>,
+    },
+    /// Search memory for a byte pattern
+    Scan {
+        pid: i32,
+        /// Pattern as hex bytes
+        #[arg(long, value_parser = parse_hex, conflicts_with = "text", required_unless_present = "text")]
+        hex: Option<Vec<u8>>,
+        /// Pattern as UTF-8 text
+        #[arg(long)]
+        text: Option<String>,
+        /// Only search writable memory
+        #[arg(long)]
+        writable: bool,
+        #[arg(long, default_value_t = 1000)]
+        max: u32,
+    },
+    /// Attach, print threads and registers, then detach
+    Regs {
+        pid: i32,
+        /// Thread to show; defaults to the main thread
+        #[arg(long)]
+        tid: Option<i32>,
+    },
+}
+
+fn parse_u64(text: &str) -> Result<u64, String> {
+    let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|e| format!("'{text}' is not a number: {e}"))
+}
+
+fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if digits.is_empty() || digits.len() % 2 != 0 {
+        return Err("expected an even number of hex digits".into());
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+            u8::from_str_radix(pair, 16).map_err(|_| format!("'{pair}' is not a hex byte"))
+        })
+        .collect()
+}
+
+fn hexdump(base: u64, data: &[u8]) {
+    for (row, chunk) in data.chunks(16).enumerate() {
+        let hex: String = (0..16)
+            .map(|i| match chunk.get(i) {
+                Some(b) => format!("{b:02x} "),
+                None => "   ".to_string(),
+            })
+            .collect();
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        println!("{:016x}  {hex} {ascii}", base + (row * 16) as u64);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), ProtoError> {
+    let mut client = Client::connect(&cli.socket)?;
+    match cli.action {
+        Action::Info => {
+            if let Reply::Hello {
+                protocol,
+                daemon_version,
+                arch,
+                pid,
+                uid,
+            } = client.call(Command::Hello {}, &[])?.msg
+            {
+                println!(
+                    "daemon {daemon_version}, protocol {protocol}, {arch}, pid {pid}, uid {uid}"
+                );
+            }
+        }
+        Action::Ps { filter } => {
+            if let Reply::Processes { processes } = client.call(Command::ListProcesses {}, &[])?.msg
+            {
+                println!(
+                    "{:>7} {:>7} {:>6}  {:<16} CMDLINE",
+                    "PID", "PPID", "UID", "NAME"
+                );
+                for p in processes {
+                    let shown = match &filter {
+                        Some(f) => p.name.contains(f.as_str()) || p.cmdline.contains(f.as_str()),
+                        None => true,
+                    };
+                    if shown {
+                        println!(
+                            "{:>7} {:>7} {:>6}  {:<16} {}",
+                            p.pid, p.ppid, p.uid, p.name, p.cmdline
+                        );
+                    }
+                }
+            }
+        }
+        Action::Maps { pid } => {
+            if let Reply::Maps { regions } = client.call(Command::Maps { pid }, &[])?.msg {
+                for r in regions {
+                    println!(
+                        "{:016x}-{:016x} {} {:>10x} {}",
+                        r.start, r.end, r.perms, r.offset, r.path
+                    );
+                }
+            }
+        }
+        Action::Read { pid, addr, len } => {
+            let frame = client.call(
+                Command::ReadMem {
+                    pid,
+                    addr,
+                    len: len as u32,
+                },
+                &[],
+            )?;
+            hexdump(addr, &frame.payload);
+            if (frame.payload.len() as u64) < len {
+                eprintln!("only {} of {len} bytes are readable", frame.payload.len());
+            }
+        }
+        Action::Write { pid, addr, bytes } => {
+            if let Reply::Written { len } =
+                client.call(Command::WriteMem { pid, addr }, &bytes)?.msg
+            {
+                println!("wrote {len} of {} bytes at {addr:#x}", bytes.len());
+            }
+        }
+        Action::Scan {
+            pid,
+            hex,
+            text,
+            writable,
+            max,
+        } => {
+            let pattern = hex.or(text.map(String::into_bytes)).unwrap_or_default();
+            let cmd = Command::Scan {
+                pid,
+                writable_only: writable,
+                max_matches: max,
+            };
+            if let Reply::Matches { addrs, truncated } = client.call(cmd, &pattern)?.msg {
+                for addr in &addrs {
+                    println!("{addr:#018x}");
+                }
+                let more = if truncated { " (stopped at --max)" } else { "" };
+                eprintln!("{} match(es){more}", addrs.len());
+            }
+        }
+        Action::Regs { pid, tid } => {
+            let threads = match client.call(Command::Attach { pid }, &[])?.msg {
+                Reply::Threads { threads } => threads,
+                _ => return Err(ProtoError::UnexpectedReply),
+            };
+            let shown = client.call(
+                Command::Regs {
+                    pid,
+                    tid: tid.unwrap_or(pid),
+                },
+                &[],
+            );
+            // Always release the target, even if reading registers failed.
+            client.call(Command::Detach { pid }, &[])?;
+            println!("threads:");
+            for t in threads {
+                println!("  {:>7}  {}", t.tid, t.name);
+            }
+            if let Reply::Regs { regs } = shown?.msg {
+                println!(
+                    "registers of thread {} ({}):",
+                    tid.unwrap_or(pid),
+                    regs.arch
+                );
+                for pair in regs.values.chunks(2) {
+                    let row: Vec<String> = pair
+                        .iter()
+                        .map(|r| format!("{:>8} = {:#018x}", r.name, r.value))
+                        .collect();
+                    println!("  {}", row.join("   "));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    // Rust ignores SIGPIPE by default, which turns `droiddbg ps | head` into
+    // a panic. Restore the usual behaviour of dying quietly.
+    // SAFETY: called before any other thread exists.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("droiddbg: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_numbers() {
+        assert_eq!(parse_u64("0x7f00"), Ok(0x7f00));
+        assert_eq!(parse_u64("4096"), Ok(4096));
+        assert!(parse_u64("zz").is_err());
+    }
+
+    #[test]
+    fn parses_hex_bytes() {
+        assert_eq!(parse_hex("de ad BE ef"), Ok(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert!(parse_hex("abc").is_err());
+        assert!(parse_hex("zz").is_err());
+        assert!(parse_hex("").is_err());
+    }
+}
