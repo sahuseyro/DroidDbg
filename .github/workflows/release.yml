@@ -100,6 +100,13 @@ jobs:
           keystore="$RUNNER_TEMP/release.jks"
           if ! keytool -list -keystore "$keystore" -storepass "$STORE_PASSWORD" > /dev/null 2>&1; then
             echo "::error::DROIDDBG_KEYSTORE_PASSWORD does not open the keystore in DROIDDBG_KEYSTORE_BASE64"
+            # Facts that tell a mistyped secret from a different keystore,
+            # without showing either secret.
+            echo "keystore: $(wc -c < "$keystore") bytes, sha256 $(sha256sum "$keystore" | cut -c1-16)"
+            echo "keystore password: ${#STORE_PASSWORD} characters"
+            case "$STORE_PASSWORD" in *DROIDDBG*|*=*) echo "  it contains '=' or 'DROIDDBG': the whole line may have been pasted, not only the value";; esac
+            case "$STORE_PASSWORD" in " "*|*" "|*$'\n'*|*$'\r'*) echo "  it has spaces or line breaks at its ends or inside";; esac
+            [ "$KEY_PASSWORD" = "$STORE_PASSWORD" ] && echo "  DROIDDBG_KEY_PASSWORD is the same value" || echo "  DROIDDBG_KEY_PASSWORD is a different value"
             exit 1
           fi
           if ! keytool -list -keystore "$keystore" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null 2>&1; then
