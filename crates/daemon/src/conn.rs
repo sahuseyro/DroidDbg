@@ -165,12 +165,7 @@ impl Conn {
         }
 
         let start = disasm::start_before(arch, &bytes[..split], addr, before as usize);
-        let mut decoded = disasm::decode_run(
-            arch,
-            &bytes[(start - low) as usize..split],
-            start,
-            usize::MAX,
-        );
+        let mut decoded = disasm::decode_all(arch, &bytes[(start - low) as usize..split], start);
         decoded.extend(disasm::decode_run(
             arch,
             &bytes[split..],

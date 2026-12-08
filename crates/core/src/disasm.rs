@@ -197,6 +197,17 @@ fn rip_relative(text: &str, next: u64) -> Option<u64> {
 /// Decodes up to `count` instructions from `bytes`, which start at `addr`.
 /// Stops early when the bytes run out in the middle of an instruction.
 pub fn decode_run(arch: Arch, bytes: &[u8], addr: u64, count: usize) -> Vec<(u64, Decoded)> {
+    run(arch, bytes, addr, count, false)
+}
+
+/// Decodes all of `bytes`, which start at `addr` and are known to end where
+/// an instruction ends, as the bytes `start_before` lined up do. Nothing is
+/// left out, so the instructions reach the end without a gap.
+pub fn decode_all(arch: Arch, bytes: &[u8], addr: u64) -> Vec<(u64, Decoded)> {
+    run(arch, bytes, addr, usize::MAX, true)
+}
+
+fn run(arch: Arch, bytes: &[u8], addr: u64, count: usize, whole: bool) -> Vec<(u64, Decoded)> {
     let mut out = Vec::with_capacity(count.min(bytes.len()));
     let mut offset = 0usize;
     while out.len() < count && offset < bytes.len() {
@@ -206,7 +217,8 @@ pub fn decode_run(arch: Arch, bytes: &[u8], addr: u64, count: usize) -> Vec<(u64
         }
         let decoded = decode(arch, rest, addr + offset as u64);
         // A decode that failed where the buffer ends may just be cut short.
-        if decoded.kind == InstructionKind::Invalid
+        if !whole
+            && decoded.kind == InstructionKind::Invalid
             && rest.len() < arch.max_len()
             && !out.is_empty()
         {
@@ -301,16 +313,24 @@ pub fn start_before(arch: Arch, bytes: &[u8], addr: u64, before: usize) -> u64 {
             (addr & !3).saturating_sub(available * 4).max(low)
         }
         Arch::X86_64 => {
-            for start in 0..bytes.len() {
-                let mut starts = Vec::new();
-                let mut offset = start;
-                while offset < bytes.len() {
-                    starts.push(offset);
-                    offset += decode(arch, &bytes[offset..], 0).len as usize;
-                }
-                if offset == bytes.len() {
-                    let keep = starts.len().min(before);
-                    return low + starts[starts.len() - keep] as u64;
+            // A start that needs no undecodable bytes to line up is far
+            // more likely to be the real one; settle for others only if
+            // there is none.
+            for clean in [true, false] {
+                for start in 0..bytes.len() {
+                    let mut starts = Vec::new();
+                    let mut offset = start;
+                    let mut valid = true;
+                    while offset < bytes.len() {
+                        let insn = decode(arch, &bytes[offset..], 0);
+                        valid &= insn.kind != InstructionKind::Invalid;
+                        starts.push(offset);
+                        offset += insn.len as usize;
+                    }
+                    if offset == bytes.len() && (valid || !clean) {
+                        let keep = starts.len().min(before);
+                        return low + starts[starts.len() - keep] as u64;
+                    }
                 }
             }
             addr
@@ -468,6 +488,17 @@ mod tests {
         // Two instructions before the ret at 0x109 start at the mov.
         assert_eq!(start_before(Arch::X86_64, &code[..9], 0x109, 2), 0x101);
         assert_eq!(start_before(Arch::X86_64, &code[..9], 0x109, 0), 0x109);
+        // 0x06 is no instruction in 64-bit code: the start after it wins
+        // over the earlier one that would have to show it as a byte.
+        assert_eq!(
+            start_before(Arch::X86_64, &[0x06, 0x90, 0x90], 0x103, 3),
+            0x101
+        );
+        // What was lined up is decoded to its end, undecodable bytes too.
+        assert_eq!(decode_run(Arch::X86_64, &[0x90, 0x06], 0x100, 9).len(), 1);
+        let all = decode_all(Arch::X86_64, &[0x90, 0x06], 0x100);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].0, 0x101);
         assert_eq!(start_before(Arch::Aarch64, &[0; 16], 0x2010, 3), 0x2004);
         assert_eq!(start_before(Arch::Aarch64, &[0; 8], 0x2010, 3), 0x2008);
     }
