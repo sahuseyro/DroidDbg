@@ -58,6 +58,44 @@ sealed interface Command {
 
     @Serializable @SerialName("step")
     data class Step(val pid: Int, val tid: Int) : Command
+
+    /**
+     * Like [Step], but a call runs until it returns. Answers [Reply.Stopped]
+     * when the step is already over, otherwise [Reply.Done] followed later
+     * by an [Event.Stopped].
+     */
+    @Serializable @SerialName("step_over")
+    data class StepOver(val pid: Int, val tid: Int) : Command
+
+    /** Runs until the current function has returned; the stop is an event. */
+    @Serializable @SerialName("step_out")
+    data class StepOut(val pid: Int, val tid: Int) : Command
+
+    /** Resumes until a thread reaches [addr]; the stop is an event. */
+    @Serializable @SerialName("run_to")
+    data class RunTo(val pid: Int, val addr: ULong) : Command
+
+    @Serializable @SerialName("set_breakpoint")
+    data class SetBreakpoint(val pid: Int, val addr: ULong) : Command
+
+    @Serializable @SerialName("remove_breakpoint")
+    data class RemoveBreakpoint(val pid: Int, val addr: ULong) : Command
+
+    @Serializable @SerialName("breakpoints")
+    data class Breakpoints(val pid: Int) : Command
+
+    /**
+     * [count] instructions from [addr], preceded by up to [before] that end
+     * exactly there. The reply payload holds their bytes, back to back.
+     */
+    @Serializable @SerialName("disasm")
+    data class Disasm(val pid: Int, val addr: ULong, val before: Int = 0, val count: Int) : Command
+
+    @Serializable @SerialName("symbolize")
+    data class Symbolize(val pid: Int, val addrs: List<ULong>) : Command
+
+    @Serializable @SerialName("find_symbols")
+    data class FindSymbols(val pid: Int, val query: String, val max: Int = 100) : Command
 }
 
 @Serializable
@@ -99,6 +137,19 @@ sealed interface Reply {
 
     @Serializable @SerialName("stopped")
     data class Stopped(val stop: StopInfo) : Reply
+
+    @Serializable @SerialName("breakpoints")
+    data class Breakpoints(val addrs: List<ULong>) : Reply
+
+    @Serializable @SerialName("instructions")
+    data class Instructions(val instructions: List<Instruction>) : Reply
+
+    /** One entry per address asked about; null where nothing is known. */
+    @Serializable @SerialName("names")
+    data class Names(val names: List<SymbolRef?>) : Reply
+
+    @Serializable @SerialName("symbols")
+    data class Symbols(val symbols: List<SymbolInfo>, val truncated: Boolean) : Reply
 
     @Serializable @SerialName("done")
     data object Done : Reply
@@ -168,8 +219,43 @@ data class StopInfo(val tid: Int, val reason: StopReason, val signal: Int, val p
 enum class StopReason {
     @SerialName("interrupt") Interrupt,
     @SerialName("trap") Trap,
+    @SerialName("breakpoint") Breakpoint,
     @SerialName("signal") Signal,
 }
+
+@Serializable
+data class Instruction(
+    val addr: ULong,
+    val len: Int,
+    /** Mnemonic and operands; branch targets are absolute addresses. */
+    val text: String,
+    val kind: InstructionKind,
+    /** Where a direct branch goes, or the address a pc-relative operand names. */
+    val target: ULong? = null,
+    /** The symbol this instruction belongs to. */
+    val symbol: SymbolRef? = null,
+    @SerialName("target_symbol") val targetSymbol: SymbolRef? = null,
+)
+
+@Serializable
+enum class InstructionKind {
+    @SerialName("other") Other,
+    @SerialName("call") Call,
+    @SerialName("jump") Jump,
+    @SerialName("branch") Branch,
+    @SerialName("return") Return,
+    @SerialName("invalid") Invalid,
+}
+
+/** An address as a symbol plus an offset into it. */
+@Serializable
+data class SymbolRef(val module: String, val name: String, val offset: ULong) {
+    /** `name` or `name+0x10`. */
+    val label: String get() = if (offset == 0uL) name else "$name+0x${offset.toString(16)}"
+}
+
+@Serializable
+data class SymbolInfo(val module: String, val name: String, val addr: ULong, val size: ULong)
 
 /** `kind` is `code`, `signal` or `unknown`; `value` is absent for `unknown`. */
 @Serializable

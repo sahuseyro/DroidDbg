@@ -12,7 +12,9 @@ import io.github.sahuseyro.droiddbg.daemon.DaemonState
 import io.github.sahuseyro.droiddbg.daemon.FailReason
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
+import io.github.sahuseyro.droiddbg.proto.InstructionKind
 import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.proto.StopReason
 import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessFilter
@@ -196,11 +198,62 @@ class ScreenshotTest {
         val vm = session()
         vm.tab = SessionTab.Registers
         vm.attach()
-        waitUntil(5_000) { vm.registers != null }
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
         vm.step()
         waitUntil(5_000) { vm.lastStop != null && !vm.busy }
         shoot("session-threads") { SessionScreen(vm, onBack = {}) }
         check(vm.target == TargetState.Stopped)
+    }
+
+    @Test
+    fun codeAtBreakpoint() {
+        val vm = session()
+        vm.tab = SessionTab.Code
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && vm.code.isNotEmpty() && !vm.busy }
+        // The shell loops, so a breakpoint where it is now is reached again.
+        val here = vm.registers!!.pc
+        vm.toggleBreakpoint(here)
+        waitUntil(5_000) { here in vm.breakpoints }
+        repeat(3) {
+            vm.step()
+            waitUntil(5_000) { !vm.busy }
+        }
+        vm.resume()
+        waitUntil(10_000) {
+            vm.lastStop?.reason == StopReason.Breakpoint && !vm.busy && vm.registers?.pc == here &&
+                !vm.codeLoading && vm.code.any { it.addr == here }
+        }
+        // Select an instruction a little further on, to show what can be done with one.
+        val after = vm.code.dropWhile { it.addr != here }.take(9)
+        vm.codeSelected = (after.drop(1).firstOrNull { it.insn.kind != InstructionKind.Other } ?: after[3]).addr
+        shoot("session-code") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun codeSymbolSearch() {
+        val vm = session()
+        vm.tab = SessionTab.Code
+        vm.codeInput = "malloc"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        shoot("session-symbols") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** A library function: code with names, as most of a real app's is. */
+    @Test
+    fun codeOfAFunction() {
+        val vm = session()
+        vm.tab = SessionTab.Code
+        vm.codeInput = "malloc"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        val malloc = vm.symbolHits!!.first().addr
+        vm.openCode(malloc)
+        waitUntil(5_000) { vm.code.isNotEmpty() && !vm.codeLoading }
+        vm.codeSelected = vm.code.first { it.addr > malloc && it.insn.kind == InstructionKind.Branch }.addr
+        vm.codeInput = ""
+        shoot("session-function") { SessionScreen(vm, onBack = {}) }
     }
 
     @Test

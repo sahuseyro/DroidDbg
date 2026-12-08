@@ -14,10 +14,14 @@ import io.github.sahuseyro.droiddbg.proto.DaemonException
 import io.github.sahuseyro.droiddbg.proto.ErrorCodes
 import io.github.sahuseyro.droiddbg.proto.Event
 import io.github.sahuseyro.droiddbg.proto.ExitStatus
+import io.github.sahuseyro.droiddbg.proto.Instruction
 import io.github.sahuseyro.droiddbg.proto.MapRegion
 import io.github.sahuseyro.droiddbg.proto.Registers
 import io.github.sahuseyro.droiddbg.proto.Reply
 import io.github.sahuseyro.droiddbg.proto.StopInfo
+import io.github.sahuseyro.droiddbg.proto.StopReason
+import io.github.sahuseyro.droiddbg.proto.SymbolInfo
+import io.github.sahuseyro.droiddbg.proto.SymbolRef
 import io.github.sahuseyro.droiddbg.proto.ThreadInfo
 import io.github.sahuseyro.droiddbg.ui.AddressBook
 import io.github.sahuseyro.droiddbg.ui.Location
@@ -31,7 +35,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.IOException
 
-enum class SessionTab(val label: String) { Maps("Map"), Memory("Memory"), Registers("Registers"), Search("Search") }
+enum class SessionTab(val label: String) {
+    Maps("Map"), Code("Code"), Memory("Memory"), Registers("Registers"), Search("Search")
+}
+
+/** One line of the disassembly listing: an instruction and its bytes. */
+class CodeLine(val insn: Instruction, val bytes: ByteArray) {
+    val addr: ULong get() = insn.addr
+    val end: ULong get() = insn.addr + insn.len.toULong()
+}
 
 enum class TargetState { Detached, Running, Stopped, Exited }
 
@@ -114,6 +126,33 @@ class SessionViewModel(
     private val loadingPages = HashSet<ULong>()
     private val pageOrder = ArrayDeque<ULong>()
 
+    // Code
+    /** The loaded stretch of the listing; it grows as the view scrolls. */
+    var code by mutableStateOf<List<CodeLine>>(emptyList())
+        private set
+    var codeLoading by mutableStateOf(false)
+        private set
+    /** The instruction the action panel is about. */
+    var codeSelected by mutableStateOf<ULong?>(null)
+    var codeJump by mutableStateOf<Jump?>(null)
+        private set
+    var codeInput by mutableStateOf("")
+    /** Results of a symbol search from the go-to field, shown over the listing. */
+    var symbolHits by mutableStateOf<List<SymbolInfo>?>(null)
+        private set
+    var symbolSearching by mutableStateOf(false)
+        private set
+    var breakpoints by mutableStateOf<List<ULong>>(emptyList())
+        private set
+    /** Symbols of addresses shown outside the listing; null where none is known. */
+    val names = mutableStateMapOf<ULong, SymbolRef?>()
+    private var codeEpoch = 0
+    private var extending = false
+    private var codeStartReached = false
+    private var codeEndReached = false
+    /** Counts stops, so a reply can tell whether one overtook it. */
+    private var stopCount = 0
+
     // Search
     var searchKind by mutableStateOf(PatternKind.Hex)
     var searchInput by mutableStateOf("")
@@ -161,20 +200,24 @@ class SessionViewModel(
     private suspend fun onEvent(event: Event) {
         when (event) {
             is Event.Stopped -> {
+                stopCount++
                 target = TargetState.Stopped
                 lastStop = event.stop
                 selectedTid = event.stop.tid
-                stepsSinceStop = 0
+                // A step over a call, or out of a function, ends as a trap.
+                if (event.stop.reason == StopReason.Trap) stepsSinceStop++ else stepsSinceStop = 0
                 guarded {
                     refreshThreads()
-                    loadRegisters()
+                    afterStop()
                 }
             }
             is Event.Exited -> {
+                stopCount++
                 target = TargetState.Exited
                 exitStatus = event.status
                 threads = emptyList()
                 registers = null
+                breakpoints = emptyList()
             }
         }
     }
@@ -213,8 +256,9 @@ class SessionViewModel(
         selectedTid = threads.firstOrNull { it.tid == pid }?.tid ?: threads.firstOrNull()?.tid
         changedRegisters = emptySet()
         registers = null
+        breakpoints = emptyList()
         stepsSinceStop = 0
-        loadRegisters()
+        afterStop()
     }
 
     fun detach() = command {
@@ -223,6 +267,7 @@ class SessionViewModel(
         lastStop = null
         threads = emptyList()
         registers = null
+        breakpoints = emptyList()
     }
 
     fun pause() = command {
@@ -231,7 +276,7 @@ class SessionViewModel(
         lastStop = null
         stepsSinceStop = 0
         refreshThreads()
-        loadRegisters()
+        afterStop()
     }
 
     fun resume() = command {
@@ -245,10 +290,67 @@ class SessionViewModel(
         val tid = selectedTid ?: pid
         lastStop = client.request<Reply.Stopped>(Command.Step(pid, tid)).stop
         stepsSinceStop++
+        afterStop()
+    }
+
+    /** Steps one instruction, running a call through to its return. */
+    fun stepOver() = command {
+        val tid = selectedTid ?: pid
+        val seen = stopCount
+        when (val reply = client.call(Command.StepOver(pid, tid)).reply) {
+            is Reply.Stopped -> {
+                lastStop = reply.stop
+                stepsSinceStop++
+                afterStop()
+            }
+            // Inside the call now; the stop arrives as an event.
+            else -> nowRunning(seen)
+        }
+    }
+
+    /** Runs until the function the thread is in has returned. */
+    fun stepOut() = command {
+        val seen = stopCount
+        client.request<Reply.Done>(Command.StepOut(pid, selectedTid ?: pid))
+        nowRunning(seen)
+    }
+
+    fun runTo(addr: ULong) = command {
+        val seen = stopCount
+        client.request<Reply.Done>(Command.RunTo(pid, addr))
+        nowRunning(seen)
+    }
+
+    /**
+     * Marks the target running after a command that set it going, unless
+     * it has stopped again already: a short call can report its stop before
+     * the command's own answer is handled.
+     */
+    private fun nowRunning(stopsSeen: Int) {
+        if (stopCount != stopsSeen) return
+        target = TargetState.Running
+        lastStop = null
+    }
+
+    /** Brings everything that shows target state up to date after a stop. */
+    private suspend fun afterStop() {
         loadRegisters()
-        memoryEpoch++
-        pages.clear()
-        pageOrder.clear()
+        refreshMemory()
+        registers?.pc?.let { showCode(it) }
+    }
+
+    fun toggleBreakpoint(addr: ULong) {
+        if (!attached) {
+            notice = "Attach to the process to use breakpoints."
+            return
+        }
+        viewModelScope.launch {
+            guarded {
+                val change = if (addr in breakpoints) Command.RemoveBreakpoint(pid, addr) else Command.SetBreakpoint(pid, addr)
+                breakpoints = client.request<Reply.Breakpoints>(change).addrs
+                name(breakpoints)
+            }
+        }
     }
 
     fun selectThread(tid: Int) {
@@ -275,6 +377,138 @@ class SessionViewModel(
         }
         registers = fresh
         registerSerial++
+        name(listOf(fresh.pc))
+    }
+
+    /** Looks up the symbols of [addrs] that are not known yet. */
+    private suspend fun name(addrs: List<ULong>) {
+        val unknown = addrs.filter { it !in names }
+        if (unknown.isEmpty()) return
+        // Names are a nicety: failing to get them must not fail the caller.
+        val found = try {
+            client.request<Reply.Names>(Command.Symbolize(pid, unknown)).names
+        } catch (e: DaemonException) {
+            return
+        }
+        unknown.zip(found).forEach { (addr, symbol) -> names[addr] = symbol }
+    }
+
+    // ---- Code ----
+
+    /** Opens the listing at [addr] and selects that instruction. */
+    fun openCode(addr: ULong) {
+        tab = SessionTab.Code
+        symbolHits = null
+        codeSelected = addr
+        showCode(addr)
+    }
+
+    /** Brings [addr] into the listing, loading the code around it if needed. */
+    private fun showCode(addr: ULong) {
+        if (code.any { it.addr == addr }) {
+            codeJump = Jump(addr, (codeJump?.serial ?: 0) + 1)
+            return
+        }
+        val epoch = ++codeEpoch
+        codeLoading = true
+        viewModelScope.launch {
+            try {
+                val lines = disassemble(addr, CODE_BEFORE, CODE_CHUNK)
+                if (epoch == codeEpoch) {
+                    code = lines
+                    codeStartReached = false
+                    codeEndReached = false
+                    codeJump = Jump(addr, (codeJump?.serial ?: 0) + 1)
+                }
+            } catch (e: DaemonException) {
+                if (epoch == codeEpoch && tab == SessionTab.Code) notice = "No code at ${addr.hex()}."
+            } catch (e: IOException) {
+                notice = "Lost the connection to the daemon."
+            }
+            if (epoch == codeEpoch) codeLoading = false
+        }
+    }
+
+    private suspend fun disassemble(addr: ULong, before: Int, count: Int): List<CodeLine> {
+        val answer = client.call(Command.Disasm(pid, addr, before, count))
+        val instructions = (answer.reply as? Reply.Instructions)?.instructions
+            ?: throw IOException("unexpected reply ${answer.reply}")
+        var offset = 0
+        return instructions.map { insn ->
+            val end = minOf(offset + insn.len, answer.payload.size)
+            CodeLine(insn, answer.payload.copyOfRange(minOf(offset, end), end)).also { offset = end }
+        }
+    }
+
+    /** Loads more of the listing at one end, as the view scrolls towards it. */
+    fun extendCode(forward: Boolean) {
+        if (extending || code.isEmpty() || (if (forward) codeEndReached else codeStartReached)) return
+        extending = true
+        val epoch = codeEpoch
+        viewModelScope.launch {
+            val more = try {
+                if (forward) {
+                    disassemble(code.last().end, 0, CODE_CHUNK)
+                } else {
+                    val first = code.first().addr
+                    disassemble(first, CODE_CHUNK, 1).filter { it.addr < first }
+                }
+            } catch (e: DaemonException) {
+                // The mapping ends here.
+                emptyList()
+            } catch (e: IOException) {
+                emptyList()
+            }
+            if (epoch == codeEpoch) {
+                when {
+                    more.isEmpty() -> if (forward) codeEndReached = true else codeStartReached = true
+                    forward -> code = (code + more).takeLast(MAX_CODE_LINES)
+                    else -> code = (more + code).take(MAX_CODE_LINES)
+                }
+            }
+            extending = false
+        }
+    }
+
+    /** Shows the pc, or failing that the start of the program's code, when nothing is loaded. */
+    fun ensureCode() {
+        if (code.isNotEmpty() || codeLoading) return
+        val start = registers?.pc ?: regions.firstOrNull { it.executable && it.path.startsWith("/") }?.start ?: return
+        showCode(start)
+    }
+
+    fun reloadCode() {
+        val around = codeSelected ?: registers?.pc ?: code.firstOrNull()?.addr ?: return
+        code = emptyList()
+        showCode(around)
+    }
+
+    /** The go-to field: an address, or part of a symbol's name. */
+    fun submitCodeInput() {
+        val text = codeInput.trim()
+        if (text.isEmpty()) {
+            symbolHits = null
+            return
+        }
+        val addr = parseAddress(text)
+        if (addr != null && text.startsWith("0x", ignoreCase = true)) {
+            openCode(addr)
+            return
+        }
+        if (symbolSearching) return
+        symbolSearching = true
+        viewModelScope.launch {
+            guarded {
+                val found = client.request<Reply.Symbols>(Command.FindSymbols(pid, text, MAX_SYMBOLS)).symbols
+                // Bare hex digits that name no symbol are an address after all.
+                if (found.isEmpty() && addr != null) openCode(addr) else symbolHits = found
+            }
+            symbolSearching = false
+        }
+    }
+
+    fun closeSymbolHits() {
+        symbolHits = null
     }
 
     // ---- Maps ----
@@ -481,6 +715,7 @@ class SessionViewModel(
         lastStop = null
         threads = emptyList()
         registers = null
+        breakpoints = emptyList()
         // On the app scope: the view model's own may already be cancelled.
         appScope.launch { runCatching { client.call(Command.Detach(pid)) } }
     }
@@ -492,6 +727,11 @@ class SessionViewModel(
         const val PAGE_MASK: ULong = 1023u
         private const val MAX_CACHED_PAGES = 512
         private const val MAX_MATCHES = 2000
+        /** Instructions loaded before and from an address the listing opens at. */
+        private const val CODE_BEFORE = 48
+        private const val CODE_CHUNK = 160
+        private const val MAX_CODE_LINES = 1600
+        private const val MAX_SYMBOLS = 200
         private val UNMAPPED_WINDOW: ULong = 0x10000u
     }
 }

@@ -116,12 +116,15 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
                     modifier = Modifier
                         .flash(changedKey?.takeIf { vm.stepsSinceStop > 0 })
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { vm.goTo(registers.pc) }
+                        .clickable { vm.openCode(registers.pc) }
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
                 Spacer(Modifier.weight(1f))
                 Text(
-                    pcLocation?.let { "${it.label} ${it.region.perms.take(3)}" } ?: "not mapped",
+                    // The function it is in, when the library names it.
+                    vm.names[registers.pc]?.label
+                        ?: pcLocation?.let { "${it.label} ${it.region.perms.take(3)}" }
+                        ?: "not mapped",
                     style = Dbg.Data,
                     color = pcLocation?.let { locationColor(it) } ?: Dbg.TextFaint,
                     maxLines = 1,

@@ -2,19 +2,21 @@
 
 An open-source, on-device debugger and runtime analysis tool for rooted
 Android. No PC, no USB cable: attach to a process, read and patch its
-memory, search it, inspect registers and step through code, all from the
-phone itself.
+memory, search it, read its code, set breakpoints and step through it, all
+from the phone itself.
 
 > **Status: early development.** The debug engine, daemon, command-line
-> client and a first version of the Android app exist and are tested on
-> Linux. The app has not been run on a real device yet. Expect the protocol
-> to change before 1.0.
+> client and the Android app exist and are tested on Linux, and the app
+> runs on rooted devices. Expect rough edges, and expect the protocol to
+> change before 1.0.
 
-| Getting root | Processes | Memory map | Hex editor |
+| Code at a breakpoint | A named function | Finding functions | Registers |
 | --- | --- | --- | --- |
-| ![Getting root](docs/screenshots/connect-starting.png) | ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) |
-| **Editing bytes** | **Search** | **Registers** | **Root not granted** |
-| ![Hex keypad](docs/screenshots/session-memory-edit.png) | ![Search](docs/screenshots/session-search.png) | ![Registers](docs/screenshots/session-threads.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
+| ![Code at a breakpoint](docs/screenshots/session-code.png) | ![A named function](docs/screenshots/session-function.png) | ![Finding functions](docs/screenshots/session-symbols.png) | ![Registers](docs/screenshots/session-threads.png) |
+| **Processes** | **Memory map** | **Hex editor** | **Editing bytes** |
+| ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) | ![Hex keypad](docs/screenshots/session-memory-edit.png) |
+| **Search** | **Getting root** | **Root not granted** | |
+| ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) | |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -48,7 +50,7 @@ and the daemon exits the moment the app does.
 | Crate | What it is |
 | --- | --- |
 | `crates/proto` | Wire protocol: message types, framing, a blocking client |
-| `crates/core` | `/proc` readers, memory access, pattern search, the ptrace engine |
+| `crates/core` | `/proc` readers, memory access, pattern search, disassembly, ELF symbols, the ptrace engine |
 | `crates/daemon` | `droiddbgd`, the root daemon |
 | `crates/cli` | `droiddbg`, a command-line client |
 | `android/` | The app: Kotlin, Jetpack Compose, no native code of its own |
@@ -65,6 +67,10 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Byte-pattern search across readable or writable memory
 - Attach to all threads, all-stop interrupt and continue
 - Registers (aarch64 and x86_64) and single-step
+- Disassembly for aarch64 and x86_64, with branch and call targets resolved
+- Function names from the ELF symbol tables of every mapped library,
+  including ones loaded straight from an APK; C++ and Rust names demangled
+- Software breakpoints, step over, step out and run to an address
 - Stop events for fatal signals, exit events, automatic tracking of new threads
 - Clean detach when a client disconnects
 
@@ -79,9 +85,14 @@ In the app:
   pointer leads) and a built-in hex keypad that writes as you type
 - Search by hex bytes, text, 32/64-bit integers, floats and doubles; every
   hit is shown as module + offset
+- Code view: a listing that follows the program counter, with function
+  names, coloured calls, jumps and returns, and named call targets. Tap the
+  gutter to set a breakpoint, tap a line to run to it, follow its branch or
+  open its bytes in the hex editor
+- Go to any address or search every loaded library for a function by name
 - Threads and registers, with pointers resolved to their module and the
   registers a step changed highlighted
-- Attach, pause, step, run and detach from any tab
+- Attach, pause, step into, over and out, run and detach from any tab
 
 ## Installing
 
@@ -136,6 +147,8 @@ cd /data/local/tmp
 ./droiddbg scan 12345 --text "hello" --writable
 ./droiddbg write 12345 0x7b2c4d1000 "1f 20 03 d5"
 ./droiddbg regs 12345
+./droiddbg symbols 12345 malloc
+./droiddbg disasm 12345 0x7b2c4d1000 32
 ```
 
 The same commands work on a desktop Linux machine, which is how the engine
@@ -147,10 +160,12 @@ is developed and tested.
 - [x] Memory read, write and search
 - [x] Attach, registers, single-step, all-stop control
 - [x] Android app: process picker, memory map, hex editor, search, registers
-- [ ] Verification on real devices with different root managers
-- [ ] Software breakpoints and hardware watchpoints
-- [ ] Disassembly and ELF symbol resolution
-- [ ] Register editing, search refinement (changed / unchanged / increased)
+- [x] Disassembly and ELF symbol resolution
+- [x] Software breakpoints, step over, step out, run to address
+- [ ] Verification on more devices and root managers
+- [ ] Stack view, call stack, register editing, hardware watchpoints
+- [ ] Strings and references, patch list, labels and comments
+- [ ] Search refinement (changed / unchanged / increased)
 - [ ] Configurable signal handling
 - [ ] System call tracing
 - [ ] Java/ART layer

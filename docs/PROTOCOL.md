@@ -1,6 +1,6 @@
 # DroidDbg wire protocol
 
-Version 1. The Rust definitions in `crates/proto` are the source of truth;
+Version 2. The Rust definitions in `crates/proto` are the source of truth;
 this document describes them for people writing other clients.
 
 ## Transport
@@ -54,10 +54,45 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `interrupt` | `pid` | | `done` |
 | `continue` | `pid` | | `done` |
 | `step` | `pid`, `tid` | | `stopped` |
+| `step_over` | `pid`, `tid` | | `stopped`, or `done` when a call was entered |
+| `step_out` | `pid`, `tid` | | `done` |
+| `run_to` | `pid`, `tid`, `addr` | | `done` |
+| `set_breakpoint` | `pid`, `addr` | | `breakpoints` |
+| `remove_breakpoint` | `pid`, `addr` | | `breakpoints` |
+| `breakpoints` | `pid` | | `breakpoints` |
+| `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024) | | `instructions`, their bytes in payload |
+| `symbolize` | `pid`, `addrs` (up to 4096) | | `names` |
+| `find_symbols` | `pid`, `query`, `max` (200) | | `symbols` |
 
 `read_mem` returns fewer bytes than asked when the range runs into unmapped
 memory, and fails with `memory_fault` only if the first byte is unreadable.
-`read_mem`, `write_mem`, `scan` and `maps` do not need an attached session.
+`read_mem`, `write_mem`, `scan`, `maps`, `disasm`, `symbolize` and
+`find_symbols` do not need an attached session.
+
+## Code
+
+`disasm` decodes `count` instructions starting at `addr`, preceded by up to
+`before` instructions that end exactly at `addr`. The payload holds the
+bytes of all of them, back to back, in order.
+
+```json
+{"addr": 4198740, "len": 5, "text": "call 0x401a30", "kind": "call",
+ "target": 4201008,
+ "symbol": {"module": "libc.so", "name": "malloc", "offset": 27},
+ "target_symbol": {"module": "libc.so", "name": "free", "offset": 0}}
+```
+
+`kind` is one of `other`, `call`, `jump`, `branch` (conditional), `return`
+and `invalid`. `target` is present when the destination is known without
+running the code. `symbol` names the instruction's own address and
+`target_symbol` its destination; both are left out when the module has no
+symbol covering the address. Memory is shown as the program has it:
+breakpoints never appear in `disasm` or `read_mem` output.
+
+Symbols come from the `.symtab` and `.dynsym` of the mapped ELF files,
+including libraries mapped straight out of an APK. C++ and Rust names are
+demangled. `find_symbols` matches `query` anywhere in the name, ignoring
+case, and sets `truncated` when more than `max` matched.
 
 ## Responses
 
@@ -99,8 +134,19 @@ reading its response.
 - `step` runs one instruction on one thread while the rest stay stopped. A
   step that lands in a blocking system call is interrupted after two
   seconds and reported with reason `interrupt`.
+- Breakpoints are software breakpoints and belong to the whole process.
+  They are written into memory only while the target runs. A thread that
+  reaches one stops with reason `breakpoint` and `pc` at the breakpoint.
+- `step_over` is `step`, except that a call runs until it returns. If the
+  instruction is not a call the reply is `stopped`; otherwise it is `done`
+  and a `stopped` event follows. `run_to` runs until the given thread
+  reaches `addr`. `step_out` runs until the current function returns, by
+  stepping over everything up to and including its return instruction.
+  All three end early, with the usual event, if a breakpoint or a signal
+  stops the target first, and `interrupt` cancels them.
 - Stop reasons: `interrupt` (requested), `trap` (step finished or trap
-  instruction), `signal` (a signal is pending and is delivered on resume).
+  instruction), `breakpoint`, `signal` (a signal is pending and is
+  delivered on resume).
 - Only `SIGILL`, `SIGABRT`, `SIGBUS` and `SIGFPE` stop the target. Other
   signals are passed through, because Android runtimes use `SIGSEGV` and the
   real-time signals internally.

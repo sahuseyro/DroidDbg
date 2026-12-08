@@ -30,7 +30,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,10 +37,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,7 +56,8 @@ import io.github.sahuseyro.droiddbg.ui.ButtonStyle
 import io.github.sahuseyro.droiddbg.ui.IconButton
 import io.github.sahuseyro.droiddbg.ui.Settle
 import io.github.sahuseyro.droiddbg.ui.SlidingTabs
-import io.github.sahuseyro.droiddbg.ui.hex
+import io.github.sahuseyro.droiddbg.ui.StepIcons
+import io.github.sahuseyro.droiddbg.ui.pressable
 import io.github.sahuseyro.droiddbg.ui.signalName
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import io.github.sahuseyro.droiddbg.ui.tileTint
@@ -90,6 +94,7 @@ fun SessionScreen(
             ) { tab ->
                 when (tab) {
                     SessionTab.Maps -> MapsTab(vm)
+                    SessionTab.Code -> CodeTab(vm)
                     SessionTab.Memory -> MemoryTab(vm)
                     SessionTab.Registers -> RegistersTab(vm)
                     SessionTab.Search -> SearchTab(vm)
@@ -123,21 +128,30 @@ private fun SessionHeader(vm: SessionViewModel, icon: ImageBitmap?, onBack: () -
             Text("pid ${vm.pid} · ${vm.subtitle}", style = Dbg.DataSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(8.dp))
-        StatePill(vm.target)
+        StatePill(vm)
     }
 }
 
-private fun TargetState.look(): Pair<String, Color> = when (this) {
+/** The target's state in a word; for a stopped target, why it stopped. */
+private fun SessionViewModel.look(): Pair<String, Color> = when (target) {
     TargetState.Detached -> "Detached" to Dbg.TextDim
     TargetState.Running -> "Running" to Dbg.Heap
-    TargetState.Stopped -> "Stopped" to Dbg.CopperLight
     TargetState.Exited -> "Exited" to Dbg.Danger
+    TargetState.Stopped -> {
+        val stop = lastStop
+        when (stop?.reason) {
+            null, StopReason.Interrupt -> "Paused" to Dbg.CopperLight
+            StopReason.Trap -> "Stepped" to Dbg.CopperLight
+            StopReason.Breakpoint -> "Breakpoint" to Dbg.CodeText
+            StopReason.Signal -> signalName(stop.signal) to Dbg.Danger
+        }
+    }
 }
 
 /** The target's state as a word on a tinted pill: it must read at a glance. */
 @Composable
-private fun StatePill(state: TargetState) {
-    val (label, color) = state.look()
+private fun StatePill(vm: SessionViewModel) {
+    val (label, color) = vm.look()
     val tint by animateColorAsState(color, tween(250), label = "pill")
     Box(
         Modifier.height(28.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha = 0.16f)).padding(horizontal = 10.dp),
@@ -165,6 +179,19 @@ private fun Dock(vm: SessionViewModel) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        val idle = !vm.busy
+        if (vm.target == TargetState.Stopped) {
+            // A stopped target needs every control, so they take the whole
+            // dock; why it stopped is on the pill in the header.
+            IconButton(Icons.Filled.LinkOff, "Detach", onClick = vm::detach, enabled = idle, size = 44.dp)
+            Spacer(Modifier.weight(1f))
+            StepButton(StepIcons.Into, "Into", "Step into: one instruction", vm::step, idle)
+            StepButton(StepIcons.Over, "Over", "Step over: a call runs until it returns", vm::stepOver, idle)
+            StepButton(StepIcons.Out, "Out", "Step out: run until this function returns", vm::stepOut, idle)
+            Spacer(Modifier.weight(1f))
+            Button("Run", onClick = vm::resume, style = ButtonStyle.Accent, icon = Icons.Filled.PlayArrow, enabled = idle)
+            return@Row
+        }
         val (title, detail, color) = dockText(vm)
         AnimatedContent(
             targetState = Triple(title, detail, color),
@@ -180,20 +207,34 @@ private fun Dock(vm: SessionViewModel) {
                 if (d.isNotEmpty()) Text(d, style = Dbg.DataSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        val idle = !vm.busy
         when (vm.target) {
             TargetState.Detached -> Button("Attach", onClick = vm::attach, style = ButtonStyle.Accent, enabled = idle)
             TargetState.Running -> {
                 IconButton(Icons.Filled.LinkOff, "Detach", onClick = vm::detach, enabled = idle)
                 Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = idle)
             }
-            TargetState.Stopped -> {
-                IconButton(Icons.Filled.LinkOff, "Detach", onClick = vm::detach, enabled = idle)
-                IconButton(Icons.Filled.SkipNext, "Step one instruction", onClick = vm::step, enabled = idle)
-                Button("Run", onClick = vm::resume, style = ButtonStyle.Accent, icon = Icons.Filled.PlayArrow, enabled = idle)
-            }
-            TargetState.Exited -> Unit
+            else -> Unit
         }
+    }
+}
+
+/** One of the three ways to step: its icon over its name. */
+@Composable
+private fun StepButton(icon: ImageVector, label: String, description: String, onClick: () -> Unit, enabled: Boolean) {
+    Column(
+        Modifier
+            .width(54.dp)
+            .height(48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Dbg.Line)
+            .pressable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = description }
+            .alpha(if (enabled) 1f else 0.4f),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = Dbg.Text, modifier = Modifier.size(20.dp))
+        Text(label, style = Dbg.Caption.copy(fontSize = 10.sp, lineHeight = 12.sp), color = Dbg.TextDim)
     }
 }
 
@@ -209,18 +250,8 @@ private fun dockText(vm: SessionViewModel): Triple<String, String, Color> = when
         }
         Triple("Exited $how".trim(), "The session is closed", Dbg.Danger)
     }
-    TargetState.Stopped -> {
-        val stop = vm.lastStop
-        val why = when (stop?.reason) {
-            null -> "Paused"
-            StopReason.Interrupt -> "Paused"
-            StopReason.Trap -> "Stepped"
-            StopReason.Signal -> "Stopped on ${signalName(stop.signal)}"
-        }
-        val tid = stop?.tid ?: vm.selectedTid ?: vm.pid
-        val pc = stop?.pc ?: vm.registers?.pc
-        Triple(why, "thread $tid" + (pc?.let { " · ${it.hex()}" } ?: ""), Dbg.CopperLight)
-    }
+    // A stopped target's dock holds controls, not text.
+    TargetState.Stopped -> Triple("", "", Dbg.CopperLight)
 }
 
 /** A failure message above the dock that clears itself. */
