@@ -166,7 +166,7 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "droiddbg-cli"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "clap",
  "droiddbg-proto",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cpp_demangle",
  "droiddbg-proto",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-decomp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cc",
  "libz-sys",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-mcp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "droiddbg-proto",
  "droiddbgd",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbg-proto"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "droiddbgd"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "droiddbg-core",
  "droiddbg-decomp",

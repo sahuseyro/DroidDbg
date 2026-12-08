@@ -291,6 +291,10 @@ mod tests {
             if let Some(56 | 257) = syscall_number(addr) {
                 return Some("openat".into());
             }
+            // What copies a file descriptor on x86-64, an `int` in C.
+            if let Some(32) = syscall_number(addr) {
+                return Some("dup".into());
+            }
             // And one the decompiler is told nothing about.
             if let Some(999) = syscall_number(addr) {
                 return Some("made_up".into());
@@ -497,6 +501,30 @@ mod tests {
             assert!(c.contains("= sys_made_up()"), "{arch:?}: {c}");
             assert!(c.contains("+ 1"), "{arch:?}: {c}");
         }
+    }
+
+    #[test]
+    fn the_kernel_answers_in_a_whole_register() {
+        // mov eax, 32; syscall; cmp rax, -4095; jae +1; ret; or rax, -1; ret:
+        // how a C library tells an error from an answer.
+        #[rustfmt::skip]
+        let code: &'static [u8] = &[
+            0xb8, 0x20, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff,
+            0x73, 0x01, 0xc3, 0x48, 0x83, 0xc8, 0xff, 0xc3,
+        ];
+        let mut image = Image {
+            base: BASE,
+            code,
+            names: &[],
+            aborts: None,
+        };
+        let c = decompile(&bundled(), Arch::X86_64, BASE, &mut image).unwrap();
+        println!("{c}");
+        assert!(c.contains("= sys_dup(param_1)"), "{c}");
+        // Taken for the 32 bits of an int, the answer could never be one
+        // of the errors it is compared with.
+        assert!(c.contains("ulong uVar1"), "{c}");
+        assert!(c.contains("uVar1 < 0xfffffffffffff001"), "{c}");
     }
 
     #[test]

@@ -266,7 +266,13 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
       std::string line = found->second;
       if (kernel) {
         size_t end = line.find('(');
-        line.replace(end - found->first.size(), found->first.size(), text);
+        size_t start = end - found->first.size();
+        line.replace(start, found->first.size(), text);
+        // The kernel answers in a whole register, whatever narrower type
+        // the C function hands on: code that tells an error from an answer
+        // looks at all of it.
+        std::string answer = line.substr(7, start - 7);
+        if (answer.find('*') == std::string::npos && answer != "void ") line.replace(7, start - 7, "long ");
         // It has no way to take more or fewer arguments from call to call:
         // where the C function does, it passes on one more.
         size_t more = line.find("...");
