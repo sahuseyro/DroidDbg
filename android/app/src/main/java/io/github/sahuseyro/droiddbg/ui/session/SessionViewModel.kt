@@ -312,9 +312,10 @@ class SessionViewModel(
     }
 
     fun resume() = command {
+        val seen = stopCount
         client.request<Reply.Done>(Command.Continue(pid))
-        target = TargetState.Running
-        lastStop = null
+        // A breakpoint or watchpoint right ahead can stop it again first.
+        nowRunning(seen)
         refreshThreads()
     }
 
