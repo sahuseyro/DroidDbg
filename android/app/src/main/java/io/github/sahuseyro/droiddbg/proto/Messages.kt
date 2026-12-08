@@ -41,6 +41,10 @@ sealed interface Command {
     @Serializable @SerialName("attach")
     data class Attach(val pid: Int) : Command
 
+    /** Starts an app and stops it before any of its own code has run. */
+    @Serializable @SerialName("launch")
+    data class Launch(@SerialName("package") val packageName: String) : Command
+
     @Serializable @SerialName("detach")
     data class Detach(val pid: Int) : Command
 
@@ -200,6 +204,10 @@ sealed interface Reply {
 
     @Serializable @SerialName("threads")
     data class Threads(val threads: List<ThreadInfo>) : Reply
+
+    /** The app's new process, attached and stopped. */
+    @Serializable @SerialName("launched")
+    data class Launched(val pid: Int, val threads: List<ThreadInfo>) : Reply
 
     @Serializable @SerialName("regs")
     data class Regs(val regs: Registers) : Reply

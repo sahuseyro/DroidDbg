@@ -48,6 +48,7 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `write_mem` | `pid`, `addr` | bytes to write | `written` |
 | `scan` | `pid`, `writable_only` (false), `max_matches` (1000) | pattern | `matches` |
 | `attach` | `pid` | | `threads` |
+| `launch` | `package` | | `launched`: `pid`, `threads` |
 | `detach` | `pid` | | `done` |
 | `threads` | `pid` | | `threads` |
 | `regs` | `pid`, `tid` | | `regs` |
@@ -272,6 +273,19 @@ reading its response.
 
 - `attach` traces every thread of the process and stops it. Threads created
   later are traced automatically.
+- `launch` closes an Android app, starts it again from its launcher entry
+  and replies with a session on the new process, stopped. The daemon traces
+  the 64-bit zygote while the app starts and keeps the first process that
+  takes the app's user id, at the moment it does so: the Java runtime it
+  inherited is there, but none of the app's own code or libraries has been
+  loaded. The zygote and every other process it starts meanwhile are
+  released again. It fails with `bad_request` when the package is not
+  installed, has no launcher entry, or no process appears within 20
+  seconds; apps that run as 32-bit processes are not supported. From here
+  the session behaves like an attached one, and `detach` lets the app run.
+  Android itself kills a new app process that has not reported in after
+  about ten seconds, so the time to look around before the first `continue`
+  is short.
 - The engine is all-stop: `interrupt` stops every thread and replies when
   all are stopped, `continue` resumes them all, and when one thread stops on
   its own the others are stopped before the `stopped` event is sent.

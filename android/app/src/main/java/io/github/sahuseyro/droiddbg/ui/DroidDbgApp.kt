@@ -94,6 +94,8 @@ private val RetryOnReturn = setOf(FailReason.RootDenied, FailReason.NoRoot)
 @Composable
 private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
     var open by remember(state.client) { mutableStateOf<ProcessEntry?>(null) }
+    // The process the daemon started itself, and so already holds stopped.
+    var caught by remember(state.client) { mutableStateOf<Int?>(null) }
     val processes: ProcessListViewModel = viewModel()
     LaunchedEffect(state.client) { processes.refresh(state.client) }
     val context = LocalContext.current
@@ -110,6 +112,7 @@ private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
         label = "screen",
     ) { shown ->
         if (shown == null) {
+            BackHandler(enabled = processes.state.picking && processes.state.starting == null, onBack = processes::togglePicking)
             ProcessListScreen(
                 state = processes.state,
                 device = device,
@@ -119,12 +122,19 @@ private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
                 onRefresh = { processes.refresh(state.client) },
                 onOpen = { open = it },
                 icon = { rememberAppIcon(it) },
+                onTogglePicking = processes::togglePicking,
+                onStart = { app ->
+                    processes.start(state.client, app) {
+                        caught = it.pid
+                        open = it
+                    }
+                },
             )
         } else {
             // Keyed by pid so each target gets its own state and its own detach.
             val session: SessionViewModel = viewModel(
                 key = "session-${shown.pid}",
-                factory = SessionFactory(state.client, appScope, shown, File(context.filesDir, "notes")),
+                factory = SessionFactory(state.client, appScope, shown, File(context.filesDir, "notes"), caught == shown.pid),
             )
             val close = {
                 session.leave()
@@ -154,6 +164,7 @@ private class SessionFactory(
     private val appScope: CoroutineScope,
     private val target: ProcessEntry,
     private val notesDir: File,
+    private val caught: Boolean,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -161,7 +172,7 @@ private class SessionFactory(
         // this time: an app's package, or else the name it runs under.
         val program = (target.packageName ?: target.name).replace(Regex("[^A-Za-z0-9._-]"), "_")
         return SessionViewModel(
-            client, appScope, target.pid, target.title, target.subtitle, File(notesDir, "$program.json"),
+            client, appScope, target.pid, target.title, target.subtitle, File(notesDir, "$program.json"), caught,
         ) as T
     }
 }

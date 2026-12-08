@@ -137,6 +137,18 @@ fn inspection_requests() {
         )),
         ErrorCode::BadRequest
     );
+    // Neither a package name, nor a system that has apps to start.
+    for package in ["; reboot", "com.example.app"] {
+        assert_eq!(
+            remote_code(client.call(
+                Command::Launch {
+                    package: package.into()
+                },
+                &[]
+            )),
+            ErrorCode::BadRequest
+        );
+    }
 }
 
 #[inline(never)]

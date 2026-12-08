@@ -1,6 +1,7 @@
 package io.github.sahuseyro.droiddbg.ui.processes
 
 import android.app.Application
+import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +34,9 @@ data class ProcessEntry(
     val subtitle: String get() = cmdline.ifEmpty { "[$name]" }
 }
 
+/** An installed app that can be started from its launcher entry. */
+data class InstalledApp(val packageName: String, val label: String)
+
 enum class ProcessFilter { Apps, System, All }
 
 enum class ProcessSort(val label: String) { Memory("By memory"), Name("By name") }
@@ -44,7 +48,23 @@ data class ProcessListState(
     val sort: ProcessSort = ProcessSort.Memory,
     val loading: Boolean = false,
     val error: String? = null,
+    /** The list shows installed apps to start, instead of what is running. */
+    val picking: Boolean = false,
+    val installed: List<InstalledApp> = emptyList(),
+    /** The package being started right now. */
+    val starting: String? = null,
+    val startError: String? = null,
 ) {
+    /** The installed apps the search box leaves. */
+    val startable: List<InstalledApp>
+        get() {
+            val needle = query.trim()
+            if (needle.isEmpty()) return installed
+            return installed.filter {
+                it.label.contains(needle, ignoreCase = true) || it.packageName.contains(needle, ignoreCase = true)
+            }
+        }
+
     fun count(filter: ProcessFilter): Int = when (filter) {
         ProcessFilter.Apps -> all.count { it.isApp }
         ProcessFilter.System -> all.count { !it.isApp }
@@ -108,6 +128,49 @@ class ProcessListViewModel(application: Application) : AndroidViewModel(applicat
                 state.copy(loading = false, error = "Lost the connection to the daemon.")
             }
         }
+    }
+
+    /** Switches between what is running and what can be started. */
+    fun togglePicking() {
+        state = state.copy(picking = !state.picking, startError = null)
+        if (!state.picking || state.installed.isNotEmpty()) return
+        viewModelScope.launch {
+            val apps = withContext(Dispatchers.Default) { launchable() }
+            state = state.copy(installed = apps)
+        }
+    }
+
+    /**
+     * Starts [app] held at its first instruction; [onStarted] gets the new
+     * process, which the daemon is attached to.
+     */
+    fun start(client: DaemonClient, app: InstalledApp, onStarted: (ProcessEntry) -> Unit) {
+        if (state.starting != null) return
+        state = state.copy(starting = app.packageName, startError = null)
+        viewModelScope.launch {
+            try {
+                val pid = client.request<Reply.Launched>(Command.Launch(app.packageName)).pid
+                state = state.copy(starting = null, picking = false)
+                onStarted(ProcessEntry(pid, 0, app.packageName, app.packageName, packageName = app.packageName, label = app.label))
+                refresh(client)
+            } catch (e: DaemonException) {
+                state = state.copy(starting = null, startError = e.message)
+            } catch (e: IOException) {
+                state = state.copy(starting = null, startError = "Lost the connection to the daemon.")
+            }
+        }
+    }
+
+    private fun launchable(): List<InstalledApp> {
+        val application = getApplication<Application>()
+        val pm = application.packageManager
+        val entry = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(entry, 0)
+            .map { it.activityInfo.applicationInfo }
+            .filter { it.packageName != application.packageName }
+            .distinctBy { it.packageName }
+            .map { InstalledApp(it.packageName, pm.getApplicationLabel(it).toString()) }
+            .sortedBy { it.label.lowercase() }
     }
 
     private fun toEntry(info: ProcessInfo): ProcessEntry {

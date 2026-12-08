@@ -20,6 +20,7 @@ import io.github.sahuseyro.droiddbg.proto.StopReason
 import io.github.sahuseyro.droiddbg.ui.session.NoteField
 import io.github.sahuseyro.droiddbg.ui.session.SearchMode
 import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
+import io.github.sahuseyro.droiddbg.ui.processes.InstalledApp
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessFilter
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessListScreen
@@ -141,6 +142,29 @@ class ScreenshotTest {
             ProcessListScreen(
                 state = ProcessListState(all = entries, filter = ProcessFilter.All),
                 device = DeviceInfo("Test host", hello.arch, hello.kernel, hello.selinux, total, used),
+                onQuery = {},
+                onFilter = {},
+                onToggleSort = {},
+                onRefresh = {},
+                onOpen = {},
+                icon = { null },
+            )
+        }
+    }
+
+    @Test
+    fun startSuspended() {
+        val apps = listOf(
+            InstalledApp("com.android.calculator2", "Calculator"),
+            InstalledApp("com.android.chrome", "Chrome"),
+            InstalledApp("com.android.deskclock", "Clock"),
+            InstalledApp("org.example.game", "Example Game"),
+            InstalledApp("com.android.settings", "Settings"),
+        )
+        shoot("start-suspended") {
+            ProcessListScreen(
+                state = ProcessListState(picking = true, installed = apps, starting = "org.example.game"),
+                device = DeviceInfo("Test host", "aarch64", "6.1.0", "enforcing", 8L shl 30, 5L shl 30),
                 onQuery = {},
                 onFilter = {},
                 onToggleSort = {},

@@ -40,6 +40,11 @@ pub enum Command {
     Attach {
         pid: i32,
     },
+    /// Start an Android app afresh and stop it before it has run any code
+    /// of its own, attached as after `attach`.
+    Launch {
+        package: String,
+    },
     Detach {
         pid: i32,
     },
@@ -303,6 +308,11 @@ pub enum Reply {
         truncated: bool,
     },
     Threads {
+        threads: Vec<ThreadInfo>,
+    },
+    /// The process an app was started as, and its threads.
+    Launched {
+        pid: i32,
         threads: Vec<ThreadInfo>,
     },
     Regs {

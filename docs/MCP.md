@@ -75,6 +75,7 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `decompile` | A whole function read back as C, with its calls named and strings shown |
 | `find_symbols` | Functions whose name contains some text |
 | `attach`, `detach` | Starts and ends a debug session; attaching stops the process |
+| `launch` | Restarts an Android app and holds it before any of its own code runs |
 | `status` | Whether the process is stopped, where and why |
 | `registers`, `set_register` | Reads the registers of a thread, changes one |
 | `backtrace` | The chain of calls that led to the current instruction |

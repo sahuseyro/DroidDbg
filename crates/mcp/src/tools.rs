@@ -94,6 +94,11 @@ const TOOLS: &[Tool] = &[
         params: &[PID],
     },
     Tool {
+        name: "launch",
+        about: "Start an Android app afresh, stopped before it has run any code of its own, and attached as after attach. Stops the app first if it is running. Returns the process id to use from then on. Set breakpoints, then resume.",
+        params: &[("package", "string", "The app's package name, such as com.example.app", true)],
+    },
+    Tool {
         name: "detach",
         about: "Detach from a process and let it run on. Removes all breakpoints and watchpoints.",
         params: &[PID],
@@ -521,6 +526,7 @@ impl Server {
             "disassemble" => self.disassemble(args),
             "find_symbols" => self.find_symbols(args),
             "attach" => self.attach(args),
+            "launch" => self.launch(args),
             "detach" => self.detach(args),
             "status" => self.status(args),
             "registers" => self.registers(args),
@@ -951,6 +957,32 @@ impl Server {
         let Reply::Threads { threads } = self.ask(Command::Attach { pid })? else {
             return Err("unexpected reply".into());
         };
+        let stopped = self.now_stopped(pid, threads.len())?;
+        Ok(format!("Attached to {stopped}"))
+    }
+
+    fn launch(&mut self, args: &Value) -> Outcome {
+        let package = args
+            .get("package")
+            .and_then(Value::as_str)
+            .ok_or("package is required")?
+            .to_string();
+        let launched = self.ask(Command::Launch {
+            package: package.clone(),
+        })?;
+        let Reply::Launched { pid, threads } = launched else {
+            return Err("unexpected reply".into());
+        };
+        let stopped = self.now_stopped(pid, threads.len())?;
+        Ok(format!(
+            "Started {package} as process {stopped}\nNothing of the app is loaded yet: \
+             its libraries appear once it runs."
+        ))
+    }
+
+    /// Takes note of a process the debugger has just been put on, and says
+    /// where it stands.
+    fn now_stopped(&mut self, pid: i32, threads: usize) -> Outcome {
         let Reply::Regs { regs } = self.ask(Command::Regs { pid, tid: pid })? else {
             return Err("unexpected reply".into());
         };
@@ -967,9 +999,8 @@ impl Server {
         target.stop = Some(stop.clone());
         let place = self.describe_stop(pid, &stop)?;
         Ok(format!(
-            "Attached to {pid} ({} thread{}, {}). The process is now stopped.\n{place}",
-            threads.len(),
-            if threads.len() == 1 { "" } else { "s" },
+            "{pid} ({threads} thread{}, {}). The process is now stopped.\n{place}",
+            if threads == 1 { "" } else { "s" },
             regs.arch
         ))
     }

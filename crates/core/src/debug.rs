@@ -28,31 +28,32 @@ use libc::{c_int, c_long, pid_t};
 
 use crate::disasm::{self, Arch, Decoded};
 use crate::mem::ProcMem;
-use crate::{procfs, regs, syscalls, watch, Error, Result};
+pub use crate::spawn::Told;
+use crate::{procfs, regs, spawn, syscalls, watch, Error, Result};
 
 // Kernel ABI constants, defined here because the libc crate does not export
 // all of them for every target we build for.
-const PTRACE_CONT: c_int = 7;
+pub(crate) const PTRACE_CONT: c_int = 7;
 const PTRACE_SINGLESTEP: c_int = 9;
-const PTRACE_DETACH: c_int = 17;
-const PTRACE_SYSCALL: c_int = 24;
-const PTRACE_GETEVENTMSG: c_int = 0x4201;
+pub(crate) const PTRACE_DETACH: c_int = 17;
+pub(crate) const PTRACE_SYSCALL: c_int = 24;
+pub(crate) const PTRACE_GETEVENTMSG: c_int = 0x4201;
 const PTRACE_GETREGSET: c_int = 0x4204;
 const PTRACE_SETREGSET: c_int = 0x4205;
-const PTRACE_SEIZE: c_int = 0x4206;
-const PTRACE_INTERRUPT: c_int = 0x4207;
-const PTRACE_O_TRACESYSGOOD: usize = 1;
-const PTRACE_O_TRACECLONE: usize = 1 << 3;
+pub(crate) const PTRACE_SEIZE: c_int = 0x4206;
+pub(crate) const PTRACE_INTERRUPT: c_int = 0x4207;
+pub(crate) const PTRACE_O_TRACESYSGOOD: usize = 1;
+pub(crate) const PTRACE_O_TRACECLONE: usize = 1 << 3;
 /// The stop signal of a system call stop, which the option above tells
 /// apart from a real SIGTRAP.
 const SYSCALL_STOP: c_int = libc::SIGTRAP | 0x80;
 const PTRACE_EVENT_CLONE: c_int = 3;
-const PTRACE_EVENT_STOP: c_int = 128;
+pub(crate) const PTRACE_EVENT_STOP: c_int = 128;
 const NT_PRSTATUS: usize = 1;
-const WALL: c_int = 0x4000_0000;
+pub(crate) const WALL: c_int = 0x4000_0000;
 /// Only wait for tracees of the calling thread, so sessions never steal
 /// each other's events.
-const WNOTHREAD: c_int = 0x2000_0000;
+pub(crate) const WNOTHREAD: c_int = 0x2000_0000;
 
 /// How often a running target is polled for events.
 const POLL_RUNNING: Duration = Duration::from_millis(10);
@@ -88,7 +89,7 @@ const REPORTED_SIGNALS: &[c_int] = &[libc::SIGILL, libc::SIGABRT, libc::SIGBUS, 
 
 pub type EventSink = Box<dyn Fn(Event) + Send>;
 
-fn ptrace(request: c_int, tid: pid_t, addr: usize, data: usize) -> io::Result<c_long> {
+pub(crate) fn ptrace(request: c_int, tid: pid_t, addr: usize, data: usize) -> io::Result<c_long> {
     // SAFETY: the pointer-carrying requests used in this module pass
     // addresses of live locals; all others pass plain integers.
     let ret = unsafe { libc::ptrace(request as _, tid, addr, data) };
@@ -137,13 +138,48 @@ impl Session {
     /// Attaches to every thread of `pid` and stops the process. Stops that
     /// happen later on their own are delivered through `sink`.
     pub fn attach(pid: i32, sink: EventSink) -> Result<Session> {
+        Session::open(sink, move |engine| {
+            engine.pid = pid;
+            engine.attach_all()
+        })
+    }
+
+    /// Catches a process as `parent` starts it, before it has run any code
+    /// of its own, and leaves it stopped: this is how an Android app is
+    /// debugged from its first instruction, `parent` being the process all
+    /// apps are started from. `start` is run once `parent` is watched and
+    /// should bring the start about. Every process `parent` then starts is
+    /// followed until `tell` knows it for the one that is wanted or for
+    /// another, which is let go; `parent` itself runs on as before. Fails
+    /// if the wanted one has not shown up after `wait`.
+    pub fn catch(
+        parent: i32,
+        wait: Duration,
+        start: Box<dyn FnOnce() + Send>,
+        tell: Box<dyn Fn(i32) -> Told + Send>,
+        sink: EventSink,
+    ) -> Result<Session> {
+        Session::open(sink, move |engine| {
+            engine.pid = spawn::catch(parent, wait, start, &*tell)?;
+            // It is left where it was recognised, in a stop.
+            engine.threads.insert(engine.pid, Tracee::new(true));
+            Ok(())
+        })
+    }
+
+    /// Starts the thread a session's tracing is done on. `begin` attaches
+    /// it to its process, whose number it leaves in the engine.
+    fn open(
+        sink: EventSink,
+        begin: impl FnOnce(&mut Engine) -> Result<()> + Send + 'static,
+    ) -> Result<Session> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name(format!("dbg-{pid}"))
+            .name("dbg".into())
             .spawn(move || {
                 let mut engine = Engine {
-                    pid,
+                    pid: 0,
                     threads: BTreeMap::new(),
                     breakpoints: BTreeMap::new(),
                     watchpoints: Vec::new(),
@@ -156,9 +192,9 @@ impl Session {
                     mem: None,
                     sink,
                 };
-                let attached = engine.attach_all();
-                let ok = attached.is_ok();
-                let _ = ready_tx.send(attached);
+                let begun = begin(&mut engine).map(|()| engine.pid);
+                let ok = begun.is_ok();
+                let _ = ready_tx.send(begun);
                 if ok {
                     engine.run(rx);
                 }
@@ -168,7 +204,7 @@ impl Session {
                 source: e,
             })?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Session {
+            Ok(Ok(pid)) => Ok(Session {
                 pid,
                 tx,
                 thread: Some(thread),

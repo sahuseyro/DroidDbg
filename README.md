@@ -78,6 +78,8 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Memory read and write through `/proc/pid/mem`, including read-only code pages
 - Byte-pattern search across readable or writable memory
 - Attach to all threads, all-stop interrupt and continue
+- Start an app suspended: it is restarted and held as soon as its process
+  exists, before any of its own code or libraries have run
 - Registers (aarch64 and x86_64) and single-step
 - Disassembly for aarch64 and x86_64, with branch and call targets resolved
 - Operands resolved to what they lead to: the string a line uses, the
@@ -219,6 +221,7 @@ cd /data/local/tmp
 ./droiddbg symbols 12345 malloc
 ./droiddbg disasm 12345 0x7b2c4d1000 32
 ./droiddbg decompile 12345 0x7b2c4d1000
+./droiddbg launch com.example.app
 ```
 
 The same commands work on a desktop Linux machine, which is how the engine
@@ -249,7 +252,7 @@ tools and shows how to point it at a phone.
 - [x] System call tracing
 - [x] Listing that names strings, pointers and jump paths
 - [x] Pseudocode view from the Ghidra decompiler
-- [ ] Start an app suspended, before its first instruction
+- [x] Start an app suspended, before its first instruction
 - [ ] Configurable signal handling
 - [x] Names of Java methods, classes and strings in compiled Java code
 - [ ] Java/ART layer: method signatures, Java call stack, breakpoints by

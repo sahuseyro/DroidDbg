@@ -22,10 +22,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -92,6 +95,8 @@ fun ProcessListScreen(
     onOpen: (ProcessEntry) -> Unit,
     icon: @Composable (packageName: String) -> ImageBitmap?,
     modifier: Modifier = Modifier,
+    onTogglePicking: () -> Unit = {},
+    onStart: (InstalledApp) -> Unit = {},
 ) {
     Column(modifier.fillMaxSize().background(Dbg.Ink)) {
         Row(
@@ -100,8 +105,25 @@ fun ProcessListScreen(
         ) {
             LogoMark()
             Spacer(Modifier.width(12.dp))
-            Text("Processes", style = Dbg.Title, modifier = Modifier.weight(1f).semantics { heading() })
-            RefreshButton(state.loading, onRefresh)
+            Text(
+                if (state.picking) "Start suspended" else "Processes",
+                style = Dbg.Title,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            IconButton(
+                if (state.picking) Icons.Filled.Close else Icons.Filled.PlayArrow,
+                description = if (state.picking) "Back to running processes" else "Start an app suspended",
+                onClick = onTogglePicking,
+                enabled = state.starting == null,
+                size = 44.dp,
+                background = Dbg.Surface,
+                tint = if (state.picking) Dbg.Text else Dbg.Copper,
+                bordered = true,
+            )
+            if (!state.picking) {
+                Spacer(Modifier.width(8.dp))
+                RefreshButton(state.loading, onRefresh)
+            }
         }
 
         DeviceCard(device, state, Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp))
@@ -109,10 +131,15 @@ fun ProcessListScreen(
         TextInput(
             value = state.query,
             onValueChange = onQuery,
-            placeholder = "Name, package or PID",
+            placeholder = if (state.picking) "Name or package" else "Name, package or PID",
             searchIcon = true,
             modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp),
         )
+
+        if (state.picking) {
+            StartList(state, icon, onStart)
+            return@Column
+        }
 
         Row(
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
@@ -164,6 +191,54 @@ fun ProcessListScreen(
                             barKey = "${entry.pid}/${state.filter}/${state.sort}",
                             barDelay = (index.coerceAtMost(12) * 40).toLong(),
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The installed apps; choosing one restarts it held at its first instruction. */
+@Composable
+private fun StartList(
+    state: ProcessListState,
+    icon: @Composable (String) -> ImageBitmap?,
+    onStart: (InstalledApp) -> Unit,
+) {
+    Text(
+        state.startError
+            ?: "The app is closed and started again, then held before any of its own code runs. " +
+            "Android ends an app that takes more than about ten seconds to come up, so resume it soon.",
+        style = Dbg.Caption,
+        color = if (state.startError != null) Dbg.Danger else Dbg.TextDim,
+        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 6.dp),
+    )
+    val apps = state.startable
+    when {
+        state.installed.isEmpty() -> EmptyState("Reading installed apps", "Asking Android which apps can be started.")
+        apps.isEmpty() -> EmptyState("No match", "No installed app matches \"${state.query.trim()}\".")
+        else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)) {
+            items(apps, key = { it.packageName }) { app ->
+                val busy = state.starting != null
+                val mine = state.starting == app.packageName
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !busy) { onStart(app) }
+                        .graphicsLayer { alpha = if (busy && !mine) 0.45f else 1f }
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AppTile(icon(app.packageName), app.label, tileTint(app.packageName, false))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(app.label, style = Dbg.Body, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(2.dp))
+                        Text(app.packageName, style = Dbg.DataSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (mine) {
+                        Spacer(Modifier.width(8.dp))
+                        Text("starting", style = Dbg.DataSmall, color = Dbg.Copper)
                     }
                 }
             }

@@ -12,6 +12,7 @@ pub mod procfs;
 pub mod refs;
 pub mod regs;
 pub mod scan;
+mod spawn;
 pub mod strings;
 pub mod symbols;
 pub mod syscalls;

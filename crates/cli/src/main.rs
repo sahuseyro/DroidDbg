@@ -92,6 +92,12 @@ enum Action {
         #[arg(long)]
         tid: Option<i32>,
     },
+    /// Start an Android app stopped before its first instruction, and let
+    /// it run when Enter is pressed
+    Launch {
+        /// The app's package name, such as com.example.app
+        package: String,
+    },
 }
 
 fn parse_u64(text: &str) -> Result<u64, String> {
@@ -281,6 +287,18 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
                 let more = if truncated { " (stopped at --max)" } else { "" };
                 eprintln!("{} symbol(s){more}", symbols.len());
             }
+        }
+        Action::Launch { package } => {
+            let pid = match client.call(Command::Launch { package }, &[])?.msg {
+                Reply::Launched { pid, .. } => pid,
+                _ => return Err(ProtoError::UnexpectedReply),
+            };
+            if let Reply::Regs { regs } = client.call(Command::Regs { pid, tid: pid }, &[])?.msg {
+                println!("process {pid} ({}) is stopped at {:#x}", regs.arch, regs.pc);
+            }
+            println!("press Enter to let it run");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            client.call(Command::Detach { pid }, &[])?;
         }
         Action::Regs { pid, tid } => {
             let threads = match client.call(Command::Attach { pid }, &[])?.msg {

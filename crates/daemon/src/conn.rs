@@ -16,7 +16,7 @@ use droiddbg_proto::{
     PROTOCOL_VERSION,
 };
 
-use crate::pseudo;
+use crate::{launch, pseudo};
 
 /// How much memory is read to see whether an address holds a text.
 const TEXT_PEEK: usize = 400;
@@ -444,6 +444,18 @@ impl Conn {
                 let threads = session.threads()?;
                 self.sessions.insert(pid, session);
                 plain(Reply::Threads { threads })
+            }
+            Command::Launch { package } => {
+                let writer = Arc::clone(&self.writer);
+                let sink = Box::new(move |event: Event| {
+                    let _ = send(&writer, &ServerMessage::Event(event), &[]);
+                });
+                let session = launch::launch(&package, sink)
+                    .map_err(|why| Fail(ErrorCode::BadRequest, why))?;
+                let pid = session.pid();
+                let threads = session.threads()?;
+                self.sessions.insert(pid, session);
+                plain(Reply::Launched { pid, threads })
             }
             Command::Detach { pid } => {
                 let session = self.sessions.remove(&pid).ok_or_else(|| {

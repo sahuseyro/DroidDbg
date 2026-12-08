@@ -6,6 +6,7 @@
 //! (`SO_PEERCRED`) before a single request is read.
 
 mod conn;
+mod launch;
 pub mod pseudo;
 
 use std::io;

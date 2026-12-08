@@ -148,6 +148,8 @@ class SessionViewModel(
     val subtitle: String,
     /** Where labels and comments are kept between visits; nowhere if null. */
     private val notesFile: File? = null,
+    /** The daemon started the target itself and already holds it stopped. */
+    caught: Boolean = false,
 ) : ViewModel() {
     var tab by mutableStateOf(SessionTab.Maps)
     var target by mutableStateOf(TargetState.Detached)
@@ -401,14 +403,19 @@ class SessionViewModel(
     // ---- Execution control ----
 
     fun attach() = command {
-        threads = client.request<Reply.Threads>(Command.Attach(pid)).threads
+        client.request<Reply.Threads>(Command.Attach(pid))
+        nowStopped()
+    }
+
+    /** The daemon holds the target stopped; shows it that way. */
+    private suspend fun nowStopped() {
         target = TargetState.Stopped
         lastStop = null
         exitStatus = null
-        selectedTid = threads.firstOrNull { it.tid == pid }?.tid ?: threads.firstOrNull()?.tid
         changedRegisters = emptySet()
         forgetThreads()
         threads = client.request<Reply.Threads>(Command.Threads(pid)).threads
+        selectedTid = threads.firstOrNull { it.tid == pid }?.tid ?: threads.firstOrNull()?.tid
         stepsSinceStop = 0
         afterStop()
     }
@@ -1268,6 +1275,11 @@ class SessionViewModel(
     }
 
     override fun onCleared() = leave()
+
+    // Last, so that every property above has its initial value by now.
+    init {
+        if (caught) command { nowStopped() }
+    }
 
     companion object {
         const val PAGE_SIZE = 1024
