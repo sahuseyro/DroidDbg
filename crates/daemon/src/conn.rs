@@ -5,15 +5,19 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use droiddbg_core::debug::Session;
-use droiddbg_core::disasm::{self, Arch};
+use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
 use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::Symbols;
 use droiddbg_core::{mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
     read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction, ProtoError,
-    Reference, Reply, Request, Response, ServerMessage, StackFrame, Watchpoint, PROTOCOL_VERSION,
+    Reference, Refers, Reply, Request, Response, ServerMessage, StackFrame, Watchpoint,
+    PROTOCOL_VERSION,
 };
+
+/// How much memory is read to see whether an address holds a text.
+const TEXT_PEEK: usize = 400;
 
 /// Most frames one backtrace returns.
 const MAX_FRAMES: usize = 256;
@@ -182,6 +186,9 @@ impl Conn {
             count as usize,
         ));
 
+        disasm::resolve_pairs(arch, &mut decoded);
+
+        let memory = mem::ProcMem::open(pid, false)?;
         let mut process = self.symbols.process(pid)?;
         let mut payload = Vec::new();
         let instructions = decoded
@@ -190,6 +197,26 @@ impl Conn {
                 let offset = (at - low) as usize;
                 let end = (offset + insn.len as usize).min(bytes.len());
                 payload.extend_from_slice(&bytes[offset..end]);
+                let refers = insn.target.and_then(|target| match insn.takes {
+                    Takes::Nothing => None,
+                    Takes::Address => {
+                        let mut text = [0u8; TEXT_PEEK];
+                        let got = memory.read(target, &mut text).ok()?;
+                        let (text, wide, cut) = strings::at(&text[..got])?;
+                        Some(Refers::String { text, wide, cut })
+                    }
+                    Takes::Pointer => {
+                        let mut word = [0u8; 8];
+                        (memory.read(target, &mut word).ok()? == 8).then_some(())?;
+                        let addr = u64::from_le_bytes(word);
+                        // A number that is no address says nothing here.
+                        process.region_at(addr)?;
+                        Some(Refers::Pointer {
+                            addr,
+                            symbol: process.name(addr),
+                        })
+                    }
+                });
                 Instruction {
                     addr: at,
                     len: (end - offset) as u8,
@@ -198,6 +225,7 @@ impl Conn {
                     target: insn.target,
                     symbol: process.name(at),
                     target_symbol: insn.target.and_then(|t| process.name(t)),
+                    refers,
                 }
             })
             .collect();

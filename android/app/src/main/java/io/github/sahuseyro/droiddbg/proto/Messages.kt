@@ -396,7 +396,22 @@ data class Instruction(
     /** The symbol this instruction belongs to. */
     val symbol: SymbolRef? = null,
     @SerialName("target_symbol") val targetSymbol: SymbolRef? = null,
+    /** What the memory at [target] holds, when that says more than the address. */
+    val refers: Refers? = null,
 )
+
+/** What an instruction's operand leads to. */
+@Serializable
+@JsonClassDiscriminator("type")
+sealed interface Refers {
+    /** The text stored at the address the instruction takes. */
+    @Serializable @SerialName("string")
+    data class Text(val text: String, val wide: Boolean = false, val cut: Boolean = false) : Refers
+
+    /** The pointer the instruction loads, or calls or jumps through. */
+    @Serializable @SerialName("pointer")
+    data class Pointer(val addr: ULong, val symbol: SymbolRef? = null) : Refers
+}
 
 @Serializable
 enum class InstructionKind {

@@ -13,6 +13,7 @@ import io.github.sahuseyro.droiddbg.daemon.FailReason
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.InstructionKind
+import io.github.sahuseyro.droiddbg.proto.Refers
 import io.github.sahuseyro.droiddbg.proto.Reply
 import io.github.sahuseyro.droiddbg.proto.ScanFilter
 import io.github.sahuseyro.droiddbg.proto.StopReason
@@ -290,6 +291,47 @@ class ScreenshotTest {
         check(vm.references!!.refs.isNotEmpty()) { "nothing refers to the string" }
         check(vm.tab == SessionTab.Code)
         shoot("session-references") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** Code that uses strings and calls other libraries, with a jump's path drawn. */
+    @Test
+    fun codeThatNamesWhatItUses() {
+        val vm = listedStrings()
+        vm.findReferences(vm.strings!!.first { it.text.contains("Bad substitution") }.addr)
+        waitUntil(30_000) { vm.references != null && !vm.referencesLoading }
+        val use = vm.references!!.refs.first()
+        vm.openReference(use)
+        waitUntil(10_000) { !vm.codeLoading && vm.code.any { it.addr == use.addr } }
+        val line = vm.code.first { it.addr == use.addr }
+        check((line.insn.refers as? Refers.Text)?.text == "Bad substitution") { "refers: ${line.insn}" }
+        // A jump close by whose landing place is on screen as well.
+        val near = vm.code.dropWhile { it.addr < use.addr }.take(14)
+        val shown = near.map { it.addr }.toSet()
+        vm.codeSelected = near.firstOrNull {
+            (it.insn.kind == InstructionKind.Branch || it.insn.kind == InstructionKind.Jump) &&
+                it.insn.target in shown && it.insn.target != it.addr
+        }?.addr
+        shoot("session-code-strings") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** A short jump, with the place it lands on in view, to look at its path. */
+    @Test
+    fun jumpPath() {
+        val vm = session()
+        vm.tab = SessionTab.Code
+        vm.codeInput = "malloc"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        vm.openCode(vm.symbolHits!!.first().addr)
+        waitUntil(5_000) { vm.code.size > 100 && !vm.codeLoading }
+        vm.codeInput = ""
+        val index = vm.code.withIndex().first { (i, line) ->
+            val to = vm.code.indexOfFirst { it.addr == line.insn.target }
+            i >= 2 && (line.insn.kind == InstructionKind.Branch || line.insn.kind == InstructionKind.Jump) && to - i in 3..9
+        }.index
+        vm.openCode(vm.code[index - 2].addr)
+        vm.codeSelected = vm.code[index].addr
+        shoot("check-jump-path") { SessionScreen(vm, onBack = {}) }
     }
 
     @Test

@@ -150,6 +150,24 @@ bytes of all of them, back to back, in order.
  "target_symbol": {"module": "libc.so", "name": "free", "offset": 0}}
 ```
 
+`refers`, when present, says what the memory at `target` holds:
+
+```json
+{"text": "lea rdi, qword [rip + 0xca62]", "target": 94461014,
+ "refers": {"type": "string", "text": "Bad substitution"}}
+{"text": "call qword [rip + 0x2f52]", "kind": "call", "target": 94470000,
+ "refers": {"type": "pointer", "addr": 140213001,
+            "symbol": {"module": "libc.so", "name": "malloc", "offset": 0}}}
+```
+
+A `string` is the zero-terminated text at an address the instruction
+computes (`"wide": true` for UTF-16, `"cut": true` when it goes on past
+what is given), with line breaks written as `\n`. A `pointer` is the
+address stored at `target` when the instruction loads it, or calls or jumps
+through it, which is how calls into other libraries are made. On aarch64
+an address is built by two instructions, `adrp` and an `add` or a load;
+the second of the pair carries the `target` and `refers` of both.
+
 `kind` is one of `other`, `call`, `jump`, `branch` (conditional), `return`
 and `invalid`. `target` is present when the destination is known without
 running the code. `symbol` names the instruction's own address and

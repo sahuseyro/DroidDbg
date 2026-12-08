@@ -55,6 +55,21 @@ pub struct Decoded {
     /// Destination of a direct branch, or the address a pc-relative operand
     /// names.
     pub target: Option<u64>,
+    /// What the instruction does with `target`.
+    pub takes: Takes,
+}
+
+/// What an instruction does with the address it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Takes {
+    /// Goes there, reads or writes data there, or names nothing.
+    #[default]
+    Nothing,
+    /// Computes the address itself, as `lea` and `adr` do: what is stored
+    /// there may be a text worth showing.
+    Address,
+    /// Loads a pointer stored there, or calls or jumps through it.
+    Pointer,
 }
 
 /// Decodes the instruction at the start of `bytes`, which sit at `addr`.
@@ -76,14 +91,133 @@ pub fn decode(arch: Arch, bytes: &[u8], addr: u64) -> Decoded {
         Arch::X86_64 => addr.wrapping_add(len as u64),
     };
     let (text, mut target) = absolute_operands(&raw, base);
+    let direct = target.is_some();
     if target.is_none() {
         target = rip_relative(&raw, base);
     }
+    let mnemonic = raw.split_whitespace().next().unwrap_or_default();
+    let takes = match (arch, target) {
+        (_, None) => Takes::Nothing,
+        // A direct branch goes to its target; one through memory, as calls
+        // to other libraries are made, goes where the pointer there says.
+        (Arch::X86_64, _) if direct => Takes::Nothing,
+        (Arch::X86_64, _) if mnemonic == "lea" => Takes::Address,
+        (Arch::X86_64, _) if raw.contains("qword [rip") => Takes::Pointer,
+        (Arch::Aarch64, _) if mnemonic == "adr" => Takes::Address,
+        (Arch::Aarch64, _) if raw.starts_with("ldr x") => Takes::Pointer,
+        _ => Takes::Nothing,
+    };
     Decoded {
         len,
         text,
         kind,
         target,
+        takes,
+    }
+}
+
+/// The number of the general register `name`: `x16` and `w16` are both 16.
+fn a64_register(name: &str) -> Option<usize> {
+    let number = name.strip_prefix('x').or_else(|| name.strip_prefix('w'))?;
+    number.parse().ok().filter(|n| *n < 31)
+}
+
+/// An immediate operand as the decoder prints it: `#0x18`, `#-0x8`.
+fn a64_immediate(text: &str) -> Option<i64> {
+    let text = text.strip_prefix('#')?;
+    let (digits, negative) = match text.strip_prefix('-') {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
+    let value = i64::from_str_radix(digits.strip_prefix("0x")?, 16).ok()?;
+    Some(if negative { -value } else { value })
+}
+
+/// The base register and offset of a plain `[x0]` or `[x0, #0x18]` operand
+/// at the end of `text`. Forms that also change the base are left alone.
+fn a64_memory(text: &str) -> Option<(usize, i64)> {
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split(", ");
+    let base = a64_register(parts.next()?)?;
+    let offset = match parts.next() {
+        Some(imm) => a64_immediate(imm)?,
+        None => 0,
+    };
+    parts.next().is_none().then_some((base, offset))
+}
+
+/// Works out the addresses aarch64 code builds in two steps. A program
+/// reaches its data with `adrp`, which gives a page, and an `add` or a
+/// load that supplies the rest; neither instruction names the address on
+/// its own. Following the registers through a run of instructions gives
+/// the second of each pair its target.
+pub fn resolve_pairs(arch: Arch, run: &mut [(u64, Decoded)]) {
+    if arch != Arch::Aarch64 {
+        return;
+    }
+    // The address each register is known to hold.
+    let mut known: [Option<u64>; 31] = [None; 31];
+    for (_, insn) in run.iter_mut() {
+        match insn.kind {
+            InstructionKind::Other => {}
+            // A conditional branch changes no register.
+            InstructionKind::Branch => continue,
+            // Past any other, the registers are someone else's.
+            _ => {
+                known = [None; 31];
+                continue;
+            }
+        }
+        let text = insn.text.clone();
+        let (mnemonic, operands) = text.split_once(' ').unwrap_or((&text, ""));
+        let (first, rest) = operands.split_once(", ").unwrap_or((operands, ""));
+        let dest = a64_register(first);
+        match mnemonic {
+            "adrp" | "adr" => {
+                if let Some(d) = dest {
+                    known[d] = insn.target;
+                }
+                continue;
+            }
+            "add" => {
+                let mut parts = rest.split(", ");
+                let source = parts.next().and_then(a64_register);
+                let imm = parts.next().and_then(a64_immediate);
+                let plain = parts.next().is_none();
+                let address = match (source.and_then(|s| known[s]), imm) {
+                    (Some(base), Some(imm)) if plain => Some(base.wrapping_add(imm as u64)),
+                    _ => None,
+                };
+                if let Some(address) = address {
+                    insn.target = Some(address);
+                    insn.takes = Takes::Address;
+                }
+                if let Some(d) = dest.filter(|_| first.starts_with('x')) {
+                    known[d] = address;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let loads = mnemonic.starts_with("ldr") || mnemonic.starts_with("ldur");
+        let stores = mnemonic.starts_with("str") || mnemonic.starts_with("stur");
+        if loads || stores {
+            if let Some((base, offset)) = a64_memory(rest) {
+                if let Some(page) = known[base] {
+                    insn.target = Some(page.wrapping_add(offset as u64));
+                    if mnemonic == "ldr" && first.starts_with('x') {
+                        insn.takes = Takes::Pointer;
+                    }
+                }
+            }
+        }
+        // Whatever else writes a register leaves it holding something
+        // this does not follow. A store's first operand is only read.
+        if !stores {
+            if let Some(d) = dest {
+                known[d] = None;
+            }
+        }
     }
 }
 
@@ -118,6 +252,7 @@ fn invalid(arch: Arch, bytes: &[u8]) -> Decoded {
         text,
         kind: InstructionKind::Invalid,
         target: None,
+        takes: Takes::Nothing,
     }
 }
 
@@ -430,6 +565,64 @@ mod tests {
         let adrp = a64(0xd000_0010, 0x7000_1234);
         assert_eq!(adrp.target, Some(0x7000_3000));
         assert_eq!(adrp.text, "adrp x16, 0x70003000");
+    }
+
+    #[test]
+    fn aarch64_pairs_name_the_address_they_build() {
+        // adrp x0; add x0, x0, #0; adrp x16; ldr x17, [x16, #0x18];
+        // ldr x1, [x0]; ldrb w2, [x0, #4]; ldr x3, <literal>; adr x4;
+        // add x16, x16, #0x18; br x17; str w5, [x0, #8]
+        let code = words(&[
+            0x9000_0000,
+            0x9100_0000,
+            0x9000_0010,
+            0xf940_0e11,
+            0xf940_0001,
+            0x3940_1002,
+            0x5800_0103,
+            0x1000_00e4,
+            0x9100_6210,
+            0xd61f_0220,
+            0xb900_0805,
+        ]);
+        let mut run = decode_all(Arch::Aarch64, &code, 0x7000_1000);
+        resolve_pairs(Arch::Aarch64, &mut run);
+        let seen: Vec<_> = run.iter().map(|(_, d)| (d.target, d.takes)).collect();
+        assert_eq!(
+            seen,
+            [
+                (Some(0x7000_1000), Takes::Nothing),
+                (Some(0x7000_1000), Takes::Address),
+                (Some(0x7000_1000), Takes::Nothing),
+                (Some(0x7000_1018), Takes::Pointer),
+                (Some(0x7000_1000), Takes::Pointer),
+                (Some(0x7000_1004), Takes::Nothing),
+                (Some(0x7000_1038), Takes::Pointer),
+                (Some(0x7000_1038), Takes::Address),
+                (Some(0x7000_1018), Takes::Address),
+                (None, Takes::Nothing),
+                // The jump ends what is known about the registers.
+                (None, Takes::Nothing),
+            ],
+            "{run:#?}"
+        );
+    }
+
+    #[test]
+    fn x86_operands_say_what_they_take() {
+        // lea rdi, [rip + 0x10]
+        let lea = decode(Arch::X86_64, &[0x48, 0x8d, 0x3d, 0x10, 0, 0, 0], 0x1000);
+        assert_eq!((lea.target, lea.takes), (Some(0x1017), Takes::Address));
+        // call qword [rip + 0x2f52]
+        let call = decode(Arch::X86_64, &[0xff, 0x15, 0x52, 0x2f, 0, 0], 0x1000);
+        assert_eq!(call.kind, InstructionKind::Call);
+        assert_eq!((call.target, call.takes), (Some(0x3f58), Takes::Pointer));
+        // call +0x10 goes straight there.
+        let direct = decode(Arch::X86_64, &[0xe8, 0x10, 0, 0, 0], 0x1000);
+        assert_eq!(direct.takes, Takes::Nothing);
+        // mov eax, dword [rip + 0x10] reads a number, not a pointer.
+        let load = decode(Arch::X86_64, &[0x8b, 0x05, 0x10, 0, 0, 0], 0x1000);
+        assert_eq!((load.target, load.takes), (Some(0x1016), Takes::Nothing));
     }
 
     #[test]

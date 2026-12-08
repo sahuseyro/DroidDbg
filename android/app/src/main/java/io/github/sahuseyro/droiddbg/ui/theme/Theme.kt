@@ -40,6 +40,9 @@ object Dbg {
     /** Addresses in the hex view. */
     val Address = Color(0xFF5FA8C9)
 
+    /** Text a line of code refers to. */
+    val Quoted = Color(0xFFD8C690)
+
     // Memory kinds.
     val Code = Color(0xFFFF6B5E)
     val CodeText = Color(0xFFFF8A7F)

@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use droiddbg_proto::{
-    Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Reply, ScanFilter, StopInfo,
-    StopReason, SymbolRef, SyscallRecord, ValueKind, WatchAccess,
+    Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter,
+    StopInfo, StopReason, SymbolRef, SyscallRecord, ValueKind, WatchAccess,
 };
 use serde_json::{json, Value};
 
@@ -835,6 +835,7 @@ impl Server {
                 text,
                 symbol,
                 target_symbol,
+                refers,
                 ..
             } = insn;
             if let Some(symbol) = symbol {
@@ -858,8 +859,24 @@ impl Server {
                 .collect();
             offset += *len as usize;
             let _ = write!(out, "{mark} {addr:012x}  {raw:<16}  {text}");
-            if let Some(target) = target_symbol {
-                let _ = write!(out, "    ; {}", symbol_label(target));
+            // What the operand leads to says more than where it is.
+            match (refers, target_symbol) {
+                (Some(Refers::String { text, wide, cut }), _) => {
+                    let _ = write!(
+                        out,
+                        "    ; {}\"{text}{}\"",
+                        if *wide { "u" } else { "" },
+                        if *cut { "…" } else { "" }
+                    );
+                }
+                (Some(Refers::Pointer { addr, symbol }), _) => {
+                    let name = symbol.as_ref().map_or_else(|| hex(*addr), symbol_label);
+                    let _ = write!(out, "    ; -> {name}");
+                }
+                (None, Some(target)) => {
+                    let _ = write!(out, "    ; {}", symbol_label(target));
+                }
+                (None, None) => {}
             }
             out.push('\n');
         }

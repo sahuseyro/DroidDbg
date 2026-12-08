@@ -144,6 +144,71 @@ fn called_from_the_test(x: u64) -> u64 {
     std::hint::black_box(x).wrapping_mul(31)
 }
 
+/// A listing says what an operand leads to: the text at an address the
+/// code takes, and the function behind a pointer it loads or calls through.
+#[test]
+fn listing_names_strings_and_pointers() {
+    use droiddbg_proto::Refers;
+
+    let mut client = Client::connect(&start_daemon("refers")).unwrap();
+    let pid = std::process::id() as i32;
+
+    // Code that takes the address 16 bytes in and goes through the pointer
+    // 48 bytes in, with a text and a pointer to a function of ours there.
+    #[cfg(target_arch = "x86_64")]
+    let code: &[u8] = &[
+        0x48, 0x8d, 0x3d, 0x09, 0, 0, 0, // lea rdi, [rip + 9]
+        0xff, 0x15, 0x23, 0, 0, 0,    // call qword [rip + 0x23]
+        0xc3, // ret
+    ];
+    #[cfg(target_arch = "aarch64")]
+    let code: &[u8] = &[
+        0x80, 0x00, 0x00, 0x10, // adr x0, +16
+        0x61, 0x01, 0x00, 0x58, // ldr x1, +44
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    let callee = called_from_the_test as *const () as u64;
+    let mut image = Box::new([0u8; 64]);
+    image[..code.len()].copy_from_slice(code);
+    image[16..38].copy_from_slice(b"hello from the listing");
+    image[48..56].copy_from_slice(&callee.to_le_bytes());
+    let base = image.as_ptr() as u64;
+
+    let reply = client
+        .call(
+            Command::Disasm {
+                pid,
+                addr: base,
+                before: 0,
+                count: 2,
+            },
+            &[],
+        )
+        .unwrap();
+    let Reply::Instructions { instructions } = reply.msg else {
+        panic!("{:?}", reply.msg);
+    };
+    assert_eq!(instructions[0].target, Some(base + 16));
+    assert_eq!(
+        instructions[0].refers,
+        Some(Refers::String {
+            text: "hello from the listing".into(),
+            wide: false,
+            cut: false,
+        }),
+        "{instructions:#?}"
+    );
+    assert_eq!(instructions[1].target, Some(base + 48));
+    match &instructions[1].refers {
+        Some(Refers::Pointer { addr, symbol }) => {
+            assert_eq!(*addr, callee);
+            let name = &symbol.as_ref().expect("the test binary has symbols").name;
+            assert!(name.contains("called_from_the_test"), "{name}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn strings_references_patches_and_value_search() {
     use droiddbg_proto::{RefKind, ScanFilter, ValueKind};

@@ -21,8 +21,8 @@ from the phone itself.
 | ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Getting root](docs/screenshots/connect-starting.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
 | **Narrowing a number down** | **Strings** | **What refers to a string** | **Labels and comments** |
 | ![Narrowing a number down](docs/screenshots/session-search-number.png) | ![Strings](docs/screenshots/session-strings.png) | ![References](docs/screenshots/session-references.png) | ![Labels and comments](docs/screenshots/session-notes.png) |
-| **Patches** | **System calls** | | |
-| ![Patches](docs/screenshots/session-patches.png) | ![System calls](docs/screenshots/session-syscalls.png) | | |
+| **Patches** | **System calls** | **Code that names what it uses** | |
+| ![Patches](docs/screenshots/session-patches.png) | ![System calls](docs/screenshots/session-syscalls.png) | ![Code that names what it uses](docs/screenshots/session-code-strings.png) | |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -79,6 +79,9 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Attach to all threads, all-stop interrupt and continue
 - Registers (aarch64 and x86_64) and single-step
 - Disassembly for aarch64 and x86_64, with branch and call targets resolved
+- Operands resolved to what they lead to: the string a line uses, the
+  function behind a pointer it calls through, and on aarch64 the address an
+  `adrp` pair builds
 - Function names from the ELF symbol tables of every mapped library,
   including ones loaded straight from an APK; C++ and Rust names demangled
 - Software breakpoints, step over, step out and run to an address
@@ -109,6 +112,10 @@ In the app:
   names, coloured calls, jumps and returns, and named call targets. Tap the
   gutter to set a breakpoint, tap a line to run to it, follow its branch or
   open its bytes in the hex editor
+- Lines written as what they mean: `lea rdi, "Bad substitution"` and
+  `call → malloc` instead of offsets from the instruction pointer, a rule
+  where one run of code ends, and the path of the selected jump drawn down
+  the margin
 - Go to any address or search every loaded library for a function by name
 - Threads and registers, with pointers resolved to their module and the
   registers a step changed highlighted; tap a register to change it
@@ -212,6 +219,8 @@ tools and shows how to point it at a phone.
 - [x] Strings and references, patch list, labels and comments
 - [x] Search refinement (changed / unchanged / increased / decreased)
 - [x] System call tracing
+- [x] Listing that names strings, pointers and jump paths
+- [ ] Pseudocode view from a decompiler
 - [ ] Start an app suspended, before its first instruction
 - [ ] Configurable signal handling
 - [ ] Java/ART layer

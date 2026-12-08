@@ -604,6 +604,32 @@ pub struct Instruction {
     pub symbol: Option<SymbolRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_symbol: Option<SymbolRef>,
+    /// What the memory at `target` holds, when that says more than the
+    /// address does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refers: Option<Refers>,
+}
+
+/// What an instruction's operand leads to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Refers {
+    /// The text stored at the address the instruction takes.
+    String {
+        text: String,
+        /// Stored as UTF-16.
+        #[serde(default)]
+        wide: bool,
+        /// The text goes on past what is given here.
+        #[serde(default)]
+        cut: bool,
+    },
+    /// The pointer the instruction loads, or calls or jumps through.
+    Pointer {
+        addr: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<SymbolRef>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

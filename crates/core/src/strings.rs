@@ -41,6 +41,64 @@ fn utf8_len(bytes: &[u8]) -> Option<usize> {
     (!c.is_control() && c != '\u{feff}' && c != '\u{fffd}').then_some(len)
 }
 
+/// The most characters of a text shown beside the instruction that uses it.
+const MAX_SHOWN: usize = 96;
+/// The fewest characters that are taken for a text rather than a chance.
+const MIN_SHOWN: usize = 3;
+
+/// The text that starts at the first byte of `data` and ends with a zero,
+/// as a C string or a UTF-16 one does: the text itself with line breaks
+/// written as `\n`, whether it is UTF-16, and whether it was cut short.
+/// Unlike a search through memory, this asks for the terminating zero,
+/// because the question is whether an address some code takes is a string.
+pub fn at(data: &[u8]) -> Option<(String, bool, bool)> {
+    let mut text = String::new();
+    let mut chars = 0;
+    let mut pos = 0;
+    let narrow = loop {
+        if chars == MAX_SHOWN {
+            break Some(true);
+        }
+        match data.get(pos) {
+            Some(0) => break Some(false),
+            Some(b'\n') => text.push_str("\\n"),
+            Some(b'\r') => text.push_str("\\r"),
+            Some(_) => match utf8_len(&data[pos..]) {
+                Some(n) => {
+                    // Checked to be one whole character.
+                    text.push_str(std::str::from_utf8(&data[pos..pos + n]).ok()?);
+                    pos += n - 1;
+                }
+                None => break None,
+            },
+            // The memory read ends before the text does.
+            None => break Some(true),
+        }
+        pos += 1;
+        chars += 1;
+    };
+    if let Some(cut) = narrow {
+        if chars >= MIN_SHOWN {
+            return Some((text, false, cut));
+        }
+    }
+
+    let mut text = String::new();
+    for pair in data.chunks_exact(2) {
+        match (pair[0], pair[1]) {
+            (0, 0) => {
+                return (text.len() >= MIN_SHOWN).then_some((text, true, false));
+            }
+            (c @ 0x20..=0x7e, 0) => text.push(c as char),
+            _ => return None,
+        }
+        if text.len() == MAX_SHOWN {
+            return Some((text, true, true));
+        }
+    }
+    None
+}
+
 /// Strings in `data`, which starts at address `base`. `complete` says
 /// whether `data` ends where the searched range ends: if not, a run that
 /// reaches the end is left for the next call, and the number of bytes
@@ -178,6 +236,33 @@ mod tests {
             query,
             max: 1000,
         }
+    }
+
+    #[test]
+    fn a_text_at_an_address_needs_its_zero() {
+        assert_eq!(
+            at(b"usage: %s\n\0junk"),
+            Some(("usage: %s\\n".to_string(), false, false))
+        );
+        assert_eq!(
+            at("gr\u{fc}\u{df}e\0".as_bytes()),
+            Some(("gr\u{fc}\u{df}e".to_string(), false, false))
+        );
+        assert_eq!(
+            at(b"h\0e\0l\0l\0o\0\0\0"),
+            Some(("hello".to_string(), true, false))
+        );
+        // Too short to tell from chance, and text that runs into bytes
+        // that are no text.
+        assert_eq!(at(b"ab\0"), None);
+        assert_eq!(at(b"abcdef\x01\0"), None);
+        assert_eq!(at(b"\0abc\0"), None);
+        assert_eq!(at(&[]), None);
+        // A long one is cut, and so is one the read ends inside.
+        let long = [b'a'; 300];
+        let (text, wide, cut) = at(&long).unwrap();
+        assert_eq!((text.len(), wide, cut), (MAX_SHOWN, false, true));
+        assert_eq!(at(b"abcd"), Some(("abcd".to_string(), false, true)));
     }
 
     fn texts(data: &[u8], min_len: usize) -> Vec<(u64, String, bool)> {

@@ -45,7 +45,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.StrokeCap
+import io.github.sahuseyro.droiddbg.proto.Refers
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -100,10 +104,35 @@ private val Instruction.branches: Boolean
     get() = kind == InstructionKind.Call || kind == InstructionKind.Jump || kind == InstructionKind.Branch
 
 /**
+ * Where a branch written into the code goes. One made through memory or a
+ * register names no destination of its own.
+ */
+private val Instruction.directTarget: ULong?
+    get() = target?.takeIf { branches && '[' !in text }
+
+/** A jump whose line is drawn in the margin, from the instruction to where it goes. */
+private class JumpLine(val from: ULong, val to: ULong, val color: Color) {
+    val down: Boolean get() = to > from
+}
+
+private enum class JumpPart { Source, Target, Between }
+
+/**
  * The instruction as it is listed: the mnemonic in its kind's colour, and a
  * branch target that has a name shown by that name instead of as a number.
  */
-private fun Instruction.listing(targetLabel: String? = null): AnnotatedString = buildAnnotatedString {
+private val RipOperand = Regex("""([a-z]+ )?\[rip [+-] 0x[0-9a-f]+]""")
+
+/**
+ * [targetLabel] is the user's name for the target, [pointee] the name of
+ * what a pointer stored at the target leads to, and [place] the target as
+ * a module and an offset.
+ */
+private fun Instruction.listing(
+    targetLabel: String? = null,
+    pointee: String? = null,
+    place: String? = null,
+): AnnotatedString = buildAnnotatedString {
     val mnemonic = text.substringBefore(' ')
     var operands = text.substring(mnemonic.length).trim()
     val destination = targetSymbol
@@ -125,9 +154,54 @@ private fun Instruction.listing(targetLabel: String? = null): AnnotatedString = 
     }
     withStyle(SpanStyle(color = kind.color(), fontWeight = FontWeight.Medium)) { append(mnemonic.padEnd(6)) }
     append(' ')
-    withStyle(SpanStyle(color = if (kind == InstructionKind.Invalid) Dbg.TextGhost else Dbg.TextDim)) { append(operands) }
+    val plain = SpanStyle(color = if (kind == InstructionKind.Invalid) Dbg.TextGhost else Dbg.TextDim)
+    val told = refers
+    fun quoted(text: Refers.Text) = withStyle(SpanStyle(color = Dbg.Quoted)) {
+        if (text.wide) append('u')
+        append('"')
+        append(text.text)
+        if (text.cut) append('…')
+        append('"')
+    }
+
+    // An x86 operand counted from the instruction pointer is written as
+    // what it stands for: the text, the function, or the place by name.
+    val relative = if (named == null && target != null) RipOperand.find(operands) else null
+    val name = targetLabel ?: destination?.label ?: place
+    if (relative != null && (told is Refers.Text || pointee != null || name != null)) {
+        withStyle(plain) { append(operands.substring(0, relative.range.first)) }
+        // How much is read or written there still matters; for a text or
+        // a call it does not.
+        val size = relative.groupValues[1]
+        when {
+            told is Refers.Text -> quoted(told)
+            branches && pointee != null -> withStyle(SpanStyle(color = kind.color())) { append("→ $pointee") }
+            name != null -> {
+                withStyle(plain) { append(size) }
+                withStyle(SpanStyle(color = Dbg.Text)) { append("[$name]") }
+            }
+            else -> {
+                withStyle(plain) { append(size) }
+                withStyle(SpanStyle(color = Dbg.Text)) { append("[→ $pointee]") }
+            }
+        }
+        withStyle(plain) { append(operands.substring(relative.range.last + 1)) }
+        if (!branches && pointee != null && name != null) {
+            withStyle(SpanStyle(color = Dbg.TextFaint)) { append("  → $pointee") }
+        }
+        return@buildAnnotatedString
+    }
+
+    withStyle(plain) { append(operands) }
     if (named != null) {
         withStyle(SpanStyle(color = kind.color())) { append(named) }
+    } else if (told is Refers.Text) {
+        // The text the line uses says more than the address it sits at.
+        append("  ")
+        quoted(told)
+    } else if (pointee != null) {
+        // Through a pointer: where it leads, not where it is kept.
+        withStyle(SpanStyle(color = if (branches) kind.color() else Dbg.TextFaint)) { append("  → $pointee") }
     } else if ((destination != null || targetLabel != null) && !branches) {
         withStyle(SpanStyle(color = Dbg.TextFaint)) { append("  ; ${targetLabel ?: destination?.label}") }
     }
@@ -445,15 +519,39 @@ private fun Listing(vm: SessionViewModel, pc: ULong?, modifier: Modifier) {
     val selected = lines.firstOrNull { it.addr == vm.codeSelected }
     Column(modifier) {
         WhereBar(vm, lines, state)
+        // The jump that is drawn: the selected line's, or else the one the
+        // program is about to make.
+        val jump = (selected ?: lines.firstOrNull { it.addr == pc })?.insn
+            ?.takeIf { it.kind == InstructionKind.Jump || it.kind == InstructionKind.Branch }
+            ?.let { insn -> insn.directTarget?.let { JumpLine(insn.addr, it, insn.kind.color()) } }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = state) {
-            items(lines, key = { it.addr.toLong() }) { line ->
-                Column {
+            itemsIndexed(lines, key = { _, line -> line.addr.toLong() }) { index, line ->
+                val part = when {
+                    jump == null -> null
+                    line.addr == jump.from -> JumpPart.Source
+                    line.addr == jump.to -> JumpPart.Target
+                    line.addr > minOf(jump.from, jump.to) && line.addr < maxOf(jump.from, jump.to) -> JumpPart.Between
+                    else -> null
+                }
+                Column(if (part != null && jump != null) Modifier.jumpLine(jump, part) else Modifier) {
                     val symbol = line.insn.symbol
-                    if (symbol != null && symbol.offset == 0uL) FunctionLabel(symbol)
+                    val starts = symbol != null && symbol.offset == 0uL
+                    // Nothing runs on from a return or a jump into the next
+                    // line: what follows is another piece of code.
+                    val before = lines.getOrNull(index - 1)?.insn?.kind
+                    if (!starts && (before == InstructionKind.Return || before == InstructionKind.Jump)) BlockBreak()
+                    if (symbol != null && starts) FunctionLabel(symbol)
                     val note = vm.noteAt(line.addr)
                     if (note != null) NoteLines(note)
+                    val pointer = line.insn.refers as? Refers.Pointer
                     CodeRow(
                         line = line,
+                        pointee = pointer?.let { vm.labelAt(it.addr) ?: it.symbol?.label ?: vm.locate(it.addr)?.label },
+                        // Only an operand that is not a branch is written by its place.
+                        // Memory that belongs to no file has only its address.
+                        place = line.insn.target?.takeIf { line.insn.directTarget == null }?.let { target ->
+                            vm.locate(target)?.takeIf { it.region.path.startsWith("/") }?.label ?: target.hex()
+                        },
                         targetLabel = line.insn.target?.let(vm::labelAt),
                         atPc = line.addr == pc,
                         breakpoint = line.addr in vm.breakpoints,
@@ -512,6 +610,51 @@ private fun WhereBar(vm: SessionViewModel, lines: List<CodeLine>, state: LazyLis
     Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
 }
 
+/** A gap with a faint rule, where one run of code ends and another begins. */
+@Composable
+private fun BlockBreak() {
+    Box(Modifier.fillMaxWidth().height(11.dp).padding(start = GutterWidth, end = 16.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line.copy(alpha = 0.6f)))
+    }
+}
+
+/**
+ * Draws this line's share of a jump's path down the margin: out of the
+ * instruction that jumps, past the lines between, into the one it lands on.
+ * The instruction itself is the last thing in each item, so its middle is
+ * half a line above the item's bottom edge.
+ */
+private fun Modifier.jumpLine(jump: JumpLine, part: JumpPart): Modifier = drawWithContent {
+    drawContent()
+    val x = 5.dp.toPx()
+    val reach = 10.dp.toPx()
+    val middle = size.height - LineHeight.toPx() / 2
+    val stroke = 1.5.dp.toPx()
+    val color = jump.color.copy(alpha = 0.85f)
+    fun line(from: Offset, to: Offset) = drawLine(color, from, to, stroke, cap = StrokeCap.Round)
+    when (part) {
+        JumpPart.Between -> line(Offset(x, 0f), Offset(x, size.height))
+        JumpPart.Source -> {
+            line(Offset(reach, middle), Offset(x, middle))
+            line(Offset(x, middle), Offset(x, if (jump.down) size.height else 0f))
+        }
+        JumpPart.Target -> {
+            line(Offset(x, if (jump.down) 0f else size.height), Offset(x, middle))
+            line(Offset(x, middle), Offset(reach, middle))
+            val head = 3.dp.toPx()
+            drawPath(
+                Path().apply {
+                    moveTo(reach + head, middle)
+                    lineTo(reach - head / 2, middle - head)
+                    lineTo(reach - head / 2, middle + head)
+                    close()
+                },
+                color,
+            )
+        }
+    }
+}
+
 /** Marks where a function starts inside the listing. */
 @Composable
 private fun FunctionLabel(symbol: SymbolRef) {
@@ -535,6 +678,8 @@ private fun FunctionLabel(symbol: SymbolRef) {
 @Composable
 private fun CodeRow(
     line: CodeLine,
+    pointee: String?,
+    place: String?,
     targetLabel: String?,
     atPc: Boolean,
     breakpoint: Boolean,
@@ -567,7 +712,7 @@ private fun CodeRow(
         Text(addressText(line.addr), style = Dbg.DataSmall, maxLines = 1)
         Spacer(Modifier.width(12.dp))
         Text(
-            remember(line, targetLabel) { line.insn.listing(targetLabel) },
+            remember(line, targetLabel, pointee, place) { line.insn.listing(targetLabel, pointee, place) },
             style = CodeStyle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -621,6 +766,10 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
     val insn = line.insn
     val stopped = vm.target == TargetState.Stopped
     val hasBreakpoint = line.addr in vm.breakpoints
+    // A branch leads to its target; a pointer to code leads where it points,
+    // which is how calls into other libraries are made.
+    val follow = insn.directTarget
+        ?: (insn.refers as? Refers.Pointer)?.addr?.takeIf { vm.locate(it)?.region?.executable == true }
     Column(
         Modifier
             .fillMaxWidth()
@@ -642,6 +791,30 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
             Spacer(Modifier.width(10.dp))
             Text(line.bytes.joinToString(" ") { "%02x".format(it) }, style = Dbg.DataTiny, maxLines = 1)
         }
+        // What the operand leads to, in full: the listing has one line for it.
+        when (val told = insn.refers) {
+            is Refers.Text -> Text(
+                (if (told.wide) "u\"" else "\"") + told.text + (if (told.cut) "…\"" else "\""),
+                style = Dbg.DataSmall,
+                color = Dbg.Quoted,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            is Refers.Pointer -> Text(
+                twoTone(
+                    "→ " + (vm.labelAt(told.addr) ?: told.symbol?.label ?: vm.locate(told.addr)?.label ?: told.addr.hex()),
+                    told.symbol?.let { "  ${it.module}" } ?: "",
+                    Dbg.Text,
+                    Dbg.TextFaint,
+                ),
+                style = Dbg.DataSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            null -> {}
+        }
         Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 if (hasBreakpoint) "Clear" else "Break",
@@ -660,9 +833,9 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
             )
             Button(
                 "Follow",
-                onClick = { insn.target?.let(vm::openCode) },
+                onClick = { follow?.let(vm::openCode) },
                 style = ButtonStyle.Soft,
-                enabled = insn.target != null && insn.branches,
+                enabled = follow != null,
                 height = 36.dp,
                 modifier = Modifier.weight(1.1f),
             )
