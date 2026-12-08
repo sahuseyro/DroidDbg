@@ -90,6 +90,31 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "DROIDDBG_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
+      - name: Check the signing secrets
+        # Gradle's own error hides which secret is wrong; this names it.
+        env:
+          STORE_PASSWORD: ${{ secrets.DROIDDBG_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DROIDDBG_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DROIDDBG_KEY_PASSWORD }}
+        run: |
+          keystore="$RUNNER_TEMP/release.jks"
+          if ! keytool -list -keystore "$keystore" -storepass "$STORE_PASSWORD" > /dev/null 2>&1; then
+            echo "::error::DROIDDBG_KEYSTORE_PASSWORD does not open the keystore in DROIDDBG_KEYSTORE_BASE64"
+            exit 1
+          fi
+          if ! keytool -list -keystore "$keystore" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+            aliases=$(keytool -list -keystore "$keystore" -storepass "$STORE_PASSWORD" 2>/dev/null \
+              | sed -n 's/^\([^,]*\), .*Entry.*/\1/p' | paste -sd, -)
+            echo "::error::The keystore has no key named by DROIDDBG_KEY_ALIAS (${#KEY_ALIAS} characters); it holds: $aliases"
+            exit 1
+          fi
+          # A PKCS12 keystore protects its key with the keystore password.
+          if [ "$KEY_PASSWORD" != "$STORE_PASSWORD" ]; then
+            echo "::error::DROIDDBG_KEY_PASSWORD differs from DROIDDBG_KEYSTORE_PASSWORD; for this keystore they must be the same"
+            exit 1
+          fi
+          echo "The signing secrets match the keystore."
+
       - name: Build the APK
         working-directory: android
         env:
