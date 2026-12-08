@@ -199,7 +199,9 @@ back. A system call whose number the code gives is a call to `sys_` and
 the kernel's name for it, with the arguments and the answer the kernel's
 calling convention gives it; one whose number comes from elsewhere stays
 the processor's operation, `CallSupervisor` or `syscall`. An address that
-holds a text is written as that text, a global
+holds a text in memory that cannot be written is written as that text; any
+other address without a name as `&DAT_` and itself, or `&LAB_` for one in
+code. A global
 variable by its symbol or as `DAT_` and its address.
 A function that ends by jumping to the start of another calls it and
 returns what it answers.

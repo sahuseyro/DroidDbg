@@ -143,7 +143,8 @@ impl Live<'_, '_> {
         if value == THREAD && !self.thread.is_empty() {
             return Some("thread".into());
         }
-        self.process.region_at(value)?;
+        let region = self.process.region_at(value)?;
+        let (writable, executable) = (region.writable(), region.executable());
         if let Some(name) = self.symbol_at(value) {
             return Some(format!("&{}", in_code(&name)));
         }
@@ -158,13 +159,13 @@ impl Live<'_, '_> {
         }
         let mut peek = [0u8; TEXT_PEEK];
         let got = self.read(value, &mut peek);
-        let (text, wide, cut) = strings::at(&peek[..got])?;
-        Some(format!(
-            "{}\"{}{}\"",
-            if wide { "L" } else { "" },
-            text.replace('"', "\\\""),
-            if cut { "…" } else { "" }
-        ))
+        // What can be written over is a place a text may be in now, and
+        // another later: the code knows it as the place.
+        let text = match writable {
+            true => None,
+            false => strings::at(&peek[..got]),
+        };
+        Some(unnamed(value, executable, text))
     }
 
     /// Replaces the addresses written out in `text` by what is there.
@@ -187,7 +188,7 @@ impl Live<'_, '_> {
             let in_name =
                 start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
             // Small numbers are counts and offsets; no mapping starts so low.
-            if in_name || !(5..=16).contains(&digits) {
+            if in_name || !(5..=16).contains(&digits) || in_remark(text, start) {
                 continue;
             }
             let Ok(value) = u64::from_str_radix(&text[start + 2..end], 16) else {
@@ -214,6 +215,32 @@ impl Live<'_, '_> {
             }
             _ => self.symbol_at(addr).map(|name| in_code(&name)),
         })
+    }
+}
+
+/// Whether what stands at `at` in the C text is part of a remark, which
+/// says where in memory something is and is left as written.
+fn in_remark(text: &str, at: usize) -> bool {
+    match text[..at].rfind("/*") {
+        Some(opened) => !text[opened..at].contains("*/"),
+        None => false,
+    }
+}
+
+/// How the address `value` of something without a name is written: as the
+/// text there, given with whether it is wide and whether it was cut short,
+/// or as Ghidra labels a place, `&DAT_` and its address for data and
+/// `&LAB_` for code.
+fn unnamed(value: u64, executable: bool, text: Option<(String, bool, bool)>) -> String {
+    match text {
+        Some((text, wide, cut)) => format!(
+            "{}\"{}{}\"",
+            if wide { "L" } else { "" },
+            text.replace('"', "\\\""),
+            if cut { "…" } else { "" }
+        ),
+        None if executable => format!("&LAB_{value:x}"),
+        None => format!("&DAT_{value:x}"),
     }
 }
 
@@ -556,12 +583,19 @@ const NOISE: [&str; 2] = [
     "/* WARNING: Restarted to delay deadcode elimination",
 ];
 
+const NO_SWITCH: &str = "/* WARNING: Could not recover jumptable at";
+const NO_SWITCH_WHY: &str = "Too many branches";
+
 /// The decompiler's text without the remarks in [`NOISE`].
 fn without_noise(text: &str) -> String {
     let mut kept = Vec::new();
     let mut in_noise = false;
     for line in text.lines() {
-        in_noise = in_noise || NOISE.iter().any(|noise| line.starts_with(noise));
+        // A function that ends by jumping where a pointer says is first
+        // taken for a `switch` that cannot be made out, then said to be
+        // read as the call it is: the second remark says it all.
+        let no_switch = line.trim_start().starts_with(NO_SWITCH) && line.contains(NO_SWITCH_WHY);
+        in_noise = in_noise || no_switch || NOISE.iter().any(|noise| line.starts_with(noise));
         if !in_noise {
             kept.push(line);
         } else if line.contains("*/") {
@@ -774,7 +808,38 @@ pub fn decompile(
 
 #[cfg(test)]
 mod tests {
-    use super::{in_code, name_globals, name_java_calls, plain_field_calls, without_noise};
+    use super::{
+        in_code, in_remark, name_globals, name_java_calls, plain_field_calls, unnamed,
+        without_noise,
+    };
+
+    #[test]
+    fn a_jump_through_a_pointer_is_remarked_on_once() {
+        let text = "void f(void)\n\n{\n\
+                    \x20                   /* WARNING: Could not recover jumptable at 0x1000. Too many branches */\n\
+                    \x20                   /* WARNING: Treating indirect jump as call */\n\
+                    \x20 (*DAT_2000)();\n  return;\n}";
+        assert_eq!(
+            without_noise(text),
+            "void f(void)\n\n{\n\
+             \x20                   /* WARNING: Treating indirect jump as call */\n\
+             \x20 (*DAT_2000)();\n  return;\n}"
+        );
+        assert!(in_remark("a /* at 0x1000 */ b", 8));
+        assert!(!in_remark("a /* at 0x1000 */ b 0x2000", 20));
+    }
+
+    #[test]
+    fn an_address_without_a_name_is_a_text_or_a_label() {
+        let text = Some(("Europe/Istanbul".to_string(), false, false));
+        assert_eq!(unnamed(0x7345db8ab0, false, text), "\"Europe/Istanbul\"");
+        assert_eq!(
+            unnamed(0x10, false, Some(("say \"hi\"".into(), true, true))),
+            "L\"say \\\"hi\\\"…\""
+        );
+        assert_eq!(unnamed(0x7345abd19e, false, None), "&DAT_7345abd19e");
+        assert_eq!(unnamed(0x7345b7845c, true, None), "&LAB_7345b7845c");
+    }
 
     #[test]
     fn a_variable_of_a_function_goes_by_its_own_name() {
