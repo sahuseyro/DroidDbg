@@ -546,6 +546,44 @@ fn step_out_of_a_function_that_was_jumped_to_ends_in_the_caller_of_the_first() {
 }
 
 #[test]
+fn a_step_out_ends_though_other_threads_run_through_the_same_code() {
+    // Four threads call `outer`, which calls `inner`, without end. The
+    // place a step-out waits for its thread at, just after that call, is
+    // passed by the other three all the time, often in the same moment.
+    let source = "
+        #include <pthread.h>
+        __attribute__((noinline)) int inner(int x) { volatile int y = x; return y + 1; }
+        __attribute__((noinline)) int outer(int x) { volatile int y = inner(x); return y + inner(y); }
+        static void *run(void *arg) { volatile int sum = 0; for (;;) sum += outer(sum); return arg; }
+        int main(void) {
+            pthread_t thread;
+            for (int i = 0; i < 3; i++) pthread_create(&thread, 0, run, 0);
+            run(0);
+        }
+    ";
+    let Some((target, at)) = compiled("threads", source) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let outer = at("outer");
+    for round in 0..400 {
+        session.run_to(outer).unwrap();
+        let stop = next_stop(&rx);
+        assert_eq!(stop.pc, outer, "round {round}");
+        session.step_out(stop.tid, round % 2 == 0).unwrap();
+        let out = next_stop(&rx);
+        assert_eq!(
+            (out.reason, out.tid),
+            (StopReason::Trap, stop.tid),
+            "round {round}"
+        );
+        assert!(!(outer..outer + 64).contains(&out.pc), "round {round}");
+    }
+}
+
+#[test]
 fn registers_can_be_changed() {
     let target = Target::spawn();
     let pid = target.pid();

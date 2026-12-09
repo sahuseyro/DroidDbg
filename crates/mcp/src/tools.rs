@@ -249,7 +249,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "diagnostics",
-        about: "What the debugger can tell about its own workings, for reporting a fault in the debugger itself rather than studying a program: what passed between it and Android about apps that do not respond (whether Android asked, and what it was answered), and, with pid, the instructions the latest step out of that process went through.",
+        about: "What the debugger can tell about its own workings, for reporting a fault in the debugger itself rather than studying a program: when each session began and ended and why (kept across a restart of the debugger on the device, so it can be asked after a connection was lost), what passed between it and Android about apps that do not respond (whether Android asked, and what it was answered), and, with pid, the instructions the latest step out of that process went through.",
         params: &[("pid", "integer", "An attached process whose latest step out to show", false)],
     },
     Tool {
@@ -1343,7 +1343,9 @@ impl Server {
             return Err("unexpected reply".into());
         };
         let mut out = String::from(
-            "Between the debugger and Android, about apps that do not respond (oldest first):\n",
+            "What the debugger noted, oldest first: sessions begun and ended and why, how \
+             Android's services are reached, and what passed between it and Android about \
+             apps that do not respond:\n",
         );
         for line in &patience {
             let _ = writeln!(out, "  {line}");

@@ -3,23 +3,21 @@
 //! Android starts an app by having the zygote, a process that waits with
 //! the runtime loaded, make a copy of itself; the copy takes the app's user
 //! id and then loads the app. The app is asked for through the system's own
-//! `am` while the zygote is watched, and the copy that takes the app's user
+//! `cmd` while the zygote is watched, and the copy that takes the app's user
 //! id is kept stopped at the system call that gave it: nothing of the app
 //! has been loaded then, let alone run.
 
 use std::os::unix::fs::MetadataExt;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use droiddbg_core::debug::{EventSink, Session, Told};
 use droiddbg_core::procfs;
 use droiddbg_proto::ProcessInfo;
 
+use crate::android::run;
+
 /// How long the app is waited for once it has been asked for.
 const WAIT: Duration = Duration::from_secs(20);
-
-const AM: &str = "/system/bin/am";
-pub(crate) const CMD: &str = "/system/bin/cmd";
 
 /// Whether `package` can be the name of an app: words of letters, digits
 /// and underscores with dots between, as Android requires, which also
@@ -71,15 +69,6 @@ fn zygote(narrow: bool) -> Option<ProcessInfo> {
     named("zygote64").or_else(|| named("zygote").filter(is_64))
 }
 
-fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let done = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
-    Ok(String::from_utf8_lossy(&done.stdout).into_owned())
-}
-
 /// Stops `package` if it runs, starts it again and returns a session on it
 /// from before its first instruction.
 pub fn launch(package: &str, sink: EventSink) -> Result<Session, String> {
@@ -89,31 +78,28 @@ pub fn launch(package: &str, sink: EventSink) -> Result<Session, String> {
     let uid = std::fs::metadata(format!("/data/data/{package}"))
         .map(|data| data.uid())
         .map_err(|_| format!("no app called {package} is installed"))?;
-    let narrow = is_narrow(&run(CMD, &["package", "dump", package]).unwrap_or_default());
+    let narrow = is_narrow(&run(&["package", "dump", package]).unwrap_or_default());
     let zygote = zygote(narrow).ok_or(if narrow {
         "this is a 32-bit app, and no process that starts those was found"
     } else {
         "no process that starts 64-bit apps was found: is this Android?"
     })?;
-    let asked = run(
-        CMD,
-        &[
-            "package",
-            "resolve-activity",
-            "--brief",
-            "-c",
-            "android.intent.category.LAUNCHER",
-            package,
-        ],
-    )?;
+    let asked = run(&[
+        "package",
+        "resolve-activity",
+        "--brief",
+        "-c",
+        "android.intent.category.LAUNCHER",
+        package,
+    ])?;
     let screen = opening_screen(&asked, package)
         .ok_or_else(|| format!("{package} has no screen to open it with"))?
         .to_string();
     // Only a process started now is one from before its first instruction.
-    run(AM, &["force-stop", package])?;
+    run(&["activity", "force-stop", package])?;
 
     let start = Box::new(move || {
-        let _ = run(AM, &["start", "-n", &screen]);
+        let _ = run(&["activity", "start", "-n", &screen]);
     });
     let unchanged = zygote.uid;
     let tell = Box::new(move |pid: i32| match procfs::process_info(pid) {

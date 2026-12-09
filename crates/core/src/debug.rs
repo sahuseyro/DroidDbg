@@ -391,6 +391,10 @@ struct Tracee {
     /// the record its return completes, or `None` for a call that is not
     /// reported, or was reported when made.
     syscall: Option<Option<SyscallRecord>>,
+    /// Stands on a breakpoint it ran into while the threads were being
+    /// stopped for something else, so that nothing has been made of it
+    /// yet. It is let run into the same breakpoint again.
+    unheard: bool,
 }
 
 impl Tracee {
@@ -401,9 +405,14 @@ impl Tracee {
             watch_version: 0,
             watch_hit: None,
             syscall: None,
+            unheard: false,
         }
     }
 }
+
+/// How long a thread that was stopped on a breakpoint's trap is given to
+/// report it.
+const TRAP_WAIT: Duration = Duration::from_millis(200);
 
 /// What a wait status meant for the thread it belongs to.
 enum Outcome {
@@ -1075,7 +1084,8 @@ impl Engine {
             for tid in running {
                 // A thread that is already gone is reaped by the wait below.
                 let _ = ptrace(PTRACE_INTERRUPT, tid, 0, 0);
-                self.wait_for(tid, None);
+                let outcome = self.wait_for(tid, None);
+                self.settle(tid, outcome);
             }
         }
         if self.threads.is_empty() {
@@ -1084,11 +1094,72 @@ impl Engine {
         Ok(())
     }
 
+    /// Sees to a thread that was stopped along with the others not being
+    /// left with a breakpoint's trap nobody has heard of.
+    ///
+    /// A thread can run into a breakpoint in the very moment it is told
+    /// to stop. The kernel then reports the stop and keeps the trap for
+    /// when the thread next runs, by which time the breakpoint may be
+    /// gone: the trap would look like a stop out of nowhere, and on x86
+    /// the thread would go on from the middle of an instruction. So a
+    /// thread that stands on a trap is let run into it here and now, and
+    /// is marked as having hit a breakpoint that is still to be handled.
+    fn settle(&mut self, tid: i32, outcome: Option<Outcome>) {
+        let mut outcome = outcome;
+        if matches!(
+            outcome,
+            Some(Outcome::Stop {
+                reason: StopReason::Interrupt,
+                ..
+            })
+        ) && self.on_trap(tid)
+        {
+            if let Some(tracee) = self.threads.get_mut(&tid) {
+                let signal = std::mem::take(&mut tracee.pending_signal);
+                tracee.stopped = false;
+                let _ = ptrace(PTRACE_CONT, tid, 0, signal as usize);
+            }
+            outcome = self.wait_for(tid, Some(Instant::now() + TRAP_WAIT));
+            if outcome.is_none() {
+                // It did not trap after all: stop it as before.
+                let _ = ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+                outcome = self.wait_for(tid, None);
+            }
+        }
+        let hit = matches!(
+            outcome,
+            Some(Outcome::Stop {
+                reason: StopReason::Breakpoint,
+                ..
+            })
+        );
+        if let Some(tracee) = self.threads.get_mut(&tid) {
+            tracee.unheard = hit;
+        }
+    }
+
+    /// Whether a stopped thread stands where a breakpoint's trap is in
+    /// memory, about to run into it or just past it with that to report.
+    fn on_trap(&mut self, tid: i32) -> bool {
+        let Ok(raw) = self.raw_regs(tid) else {
+            return false;
+        };
+        let pc = raw[regs::PC];
+        [pc, pc.wrapping_sub(Arch::NATIVE.pc_after_trap())]
+            .iter()
+            .any(|addr| {
+                self.breakpoints
+                    .get(addr)
+                    .is_some_and(|b| b.saved.is_some())
+            })
+    }
+
     fn resume(&mut self, tid: i32) {
         self.sync_watchpoints(tid);
         if let Some(t) = self.threads.get_mut(&tid) {
             let signal = std::mem::take(&mut t.pending_signal);
             t.stopped = false;
+            t.unheard = false;
             t.watch_hit = None;
             let request = if self.syscalls.is_some() {
                 PTRACE_SYSCALL
@@ -1113,11 +1184,14 @@ impl Engine {
         if !self.breakpoints.is_empty() {
             // A thread waiting on a breakpoint's address has to execute the
             // real instruction first, or it would trap without moving.
+            // Not one whose arrival there nothing has been made of: that
+            // one is to trap, so that it is handled like any other.
             for tid in self.stopped_threads() {
+                let heard = self.threads.get(&tid).is_some_and(|t| !t.unheard);
                 let on_breakpoint = self
                     .raw_regs(tid)
                     .is_ok_and(|raw| self.breakpoints.contains_key(&raw[regs::PC]));
-                if on_breakpoint {
+                if on_breakpoint && heard {
                     let _ = self.step(tid);
                 }
             }
@@ -1865,6 +1939,7 @@ impl Engine {
             let tracee = self.stopped_tracee(tid)?;
             let signal = std::mem::take(&mut tracee.pending_signal);
             tracee.stopped = false;
+            tracee.unheard = false;
             tracee.watch_hit = None;
             // Left this way, a thread does not stop on its way out of a
             // call it was in, so that call is never completed.

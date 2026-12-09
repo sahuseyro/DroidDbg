@@ -696,9 +696,30 @@ impl Process<'_> {
     /// file `path` is.
     fn placed(&self, path: &str, base: u64, module: &Module, vaddr: u64) -> Option<u64> {
         let file_offset = module.offset_of(vaddr)? + base;
-        let mapped = self.regions.iter().find(|r| {
-            r.path == path && file_offset >= r.offset && file_offset - r.offset < r.len()
-        })?;
+        // A program may also have the file in memory just to read it, a
+        // second time and all of it. The copy that is run is the one with
+        // code in it, so of several places the one to take is code, or
+        // what can be written, or what lies nearest the file's code.
+        let code: Vec<u64> = self
+            .regions
+            .iter()
+            .filter(|r| r.path == path && r.perms.contains('x'))
+            .map(|r| r.start)
+            .collect();
+        let mapped = self
+            .regions
+            .iter()
+            .filter(|r| {
+                r.path == path && file_offset >= r.offset && file_offset - r.offset < r.len()
+            })
+            .min_by_key(|r| {
+                let apart = code.iter().map(|at| at.abs_diff(r.start)).min();
+                (
+                    !r.perms.contains('x'),
+                    !r.perms.contains('w'),
+                    apart.unwrap_or(0),
+                )
+            })?;
         Some(mapped.start + (file_offset - mapped.offset))
     }
 
@@ -942,6 +963,42 @@ mod tests {
             &process.find("getpid", 50, Some(SymbolType::Data)).0,
             "getpid"
         ));
+    }
+
+    #[test]
+    fn a_library_also_held_just_to_be_read_is_found_where_it_runs() {
+        let me = std::process::id() as i32;
+        let at = libc::getpid as *const () as u64;
+        let path = procfs::maps(me)
+            .unwrap()
+            .into_iter()
+            .find(|r| (r.start..r.end).contains(&at))
+            .unwrap()
+            .path;
+        // All of the file a second time, as a program that checks its
+        // libraries against what is on disk has it.
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        // SAFETY: a new read-only mapping of a file, nothing is replaced.
+        let copy = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                0,
+            )
+        };
+        assert_ne!(copy, libc::MAP_FAILED);
+
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+        let (found, _) = process.find("getpid", 50, None);
+        assert_eq!(found[0].name, "getpid");
+        assert_eq!(found[0].addr, at);
+        // SAFETY: the mapping made above, which nothing else knows of.
+        unsafe { libc::munmap(copy, len) };
     }
 
     #[test]

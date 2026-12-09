@@ -16,7 +16,7 @@ use droiddbg_proto::{
     StackFrame, Watchpoint, PROTOCOL_VERSION,
 };
 
-use crate::{anr, launch, pseudo};
+use crate::{android, anr, launch, pseudo};
 
 /// How much memory is read to see whether an address holds a text.
 const TEXT_PEEK: usize = 400;
@@ -120,9 +120,30 @@ pub fn run(mut reader: impl Read, writer: Box<dyn Write + Send>, policy: Policy)
         }
     }
     // Dropping `conn` detaches every session this client held.
+    let mut held: Vec<i32> = conn.sessions.keys().copied().collect();
+    held.sort_unstable();
+    if !held.is_empty() {
+        android::record(format!(
+            "a client's connection ended: detaching from what it held, {held:?}"
+        ));
+    }
 }
 
 impl Conn {
+    /// What a session's events are handed to: they go to the client, and
+    /// the end of a process is noted.
+    fn sink(&self) -> droiddbg_core::debug::EventSink {
+        let writer = Arc::clone(&self.writer);
+        Box::new(move |event: Event| {
+            if let Event::Exited { pid, status } = &event {
+                android::record(format!(
+                    "process {pid} is gone ({status:?}): its session ended"
+                ));
+            }
+            let _ = send(&writer, &ServerMessage::Event(event), &[]);
+        })
+    }
+
     fn reply(&self, id: u64, result: Result<(Reply, Vec<u8>), Fail>) -> Result<(), ProtoError> {
         let (response, payload) = match result {
             Ok((reply, payload)) => (
@@ -557,9 +578,11 @@ impl Conn {
         self.supported(&cmd)?;
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
-        if let Err(Fail(ErrorCode::NotAttached, _)) = &result {
+        if let Err(Fail(ErrorCode::NotAttached, why)) = &result {
             if let Some(pid) = target_pid(&cmd) {
-                self.sessions.remove(&pid);
+                if self.sessions.remove(&pid).is_some() {
+                    android::record(format!("the session on process {pid} was given up: {why}"));
+                }
             }
         }
         if self.sessions.is_empty() {
@@ -639,25 +662,22 @@ impl Conn {
                         format!("already attached to {pid}"),
                     ));
                 }
-                let writer = Arc::clone(&self.writer);
-                let sink = Box::new(move |event: Event| {
-                    let _ = send(&writer, &ServerMessage::Event(event), &[]);
-                });
-                let session = Session::attach(pid, sink)?;
+                let session = Session::attach(pid, self.sink())?;
                 let threads = session.threads()?;
                 self.sessions.insert(pid, session);
+                android::record(format!(
+                    "attached to process {pid}, {} threads",
+                    threads.len()
+                ));
                 plain(Reply::Threads { threads })
             }
             Command::Launch { package } => {
-                let writer = Arc::clone(&self.writer);
-                let sink = Box::new(move |event: Event| {
-                    let _ = send(&writer, &ServerMessage::Event(event), &[]);
-                });
-                let session = launch::launch(&package, sink)
+                let session = launch::launch(&package, self.sink())
                     .map_err(|why| Fail(ErrorCode::BadRequest, why))?;
                 let pid = session.pid();
                 let threads = session.threads()?;
                 self.sessions.insert(pid, session);
+                android::record(format!("started {package} as process {pid}, attached"));
                 plain(Reply::Launched { pid, threads })
             }
             Command::Detach { pid } => {
@@ -666,6 +686,7 @@ impl Conn {
                 })?;
                 // The process may already be gone; either way we are detached.
                 let _ = session.detach();
+                android::record(format!("detached from process {pid}: the client asked"));
                 plain(Reply::Done {})
             }
             Command::Threads { pid } => plain(Reply::Threads {

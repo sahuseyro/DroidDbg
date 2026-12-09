@@ -134,7 +134,7 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `scan_refine` | `pid`, `filter`, `max` (200) | the value, for `equal` | `scan_set`, values in payload |
 | `scan_clear` | `pid` | | `done` |
 | `trace_syscalls` | `pid`, `enabled`, `only` ([]) | | `done` |
-| `diagnostics` | `pid` (none) | | `diagnostics`: `patience`, lines on what passed between the daemon and Android about apps that do not respond; `followed`, the addresses of the last instructions the latest `step_out` of `pid` went through |
+| `diagnostics` | `pid` (none) | | `diagnostics`: `patience`, the daemon's notes: sessions begun and ended and why, how Android's services are reached, and what passed between the daemon and Android about apps that do not respond; `followed`, the addresses of the last instructions the latest `step_out` of `pid` went through |
 
 `read_mem` returns fewer bytes than asked when the range runs into unmapped
 memory, and fails with `memory_fault` only if the first byte is unreadable.
@@ -367,6 +367,16 @@ reading its response.
   minutes after an app was last held. Other apps are answered as
   Android would have done by itself. Only one program can have that
   role, so another `am monitor` started meanwhile takes it away.
+- `cmd` run by the daemon itself does not reach the system's services on
+  every device. The first time it is needed the daemon tries it by
+  itself, then through `su -c`, `su -M -c`, `nsenter -t 1 -m` and
+  `runcon`, and keeps the first way that answers `cmd activity
+  get-current-user`. `launch` runs its commands the same way.
+- The daemon notes what it does to sessions (attached, detached and why,
+  process gone, client gone), which way of running `cmd` worked, and what
+  Android asked. `diagnostics` returns these notes. They are also kept in
+  `/data/local/tmp/droiddbgd-record.txt`, so that a daemon started after
+  another ended can still tell what the earlier one did.
 - Breakpoints are software breakpoints and belong to the whole process.
   They are written into memory only while the target runs. A thread that
   reaches one stops with reason `breakpoint` and `pc` at the breakpoint.

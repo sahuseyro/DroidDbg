@@ -15,22 +15,49 @@
 //! debugger has left it. An app is therefore still waited for a while
 //! after it was last held, and the monitor is kept that long too.
 
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::launch::CMD;
+use crate::android::{self, record};
 
 /// How long after an app was last held Android is still told to wait for
 /// it, and the monitor kept after the last session ended.
 const GRACE: Duration = Duration::from_secs(180);
 
+/// A running `cmd activity monitor` and what it is answered through.
+struct Monitor {
+    child: Child,
+    input: Arc<Mutex<ChildStdin>>,
+}
+
+impl Monitor {
+    fn runs(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Ends it. It is asked to leave first: started through another
+    /// program, it is not the process that would be killed here.
+    fn end(mut self) {
+        if let Ok(mut input) = self.input.lock() {
+            let _ = writeln!(input, "q").and_then(|_| input.flush());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 struct Running {
     /// How many clients have something attached.
     wanted: usize,
-    monitor: Option<Child>,
+    monitor: Option<Monitor>,
+    /// Set while a monitor is being started, which is done aside: finding
+    /// how Android's tools run on this device can take a while.
+    starting: bool,
+    /// When one was last started.
+    tried: Option<Instant>,
     /// Counts the times `wanted` left or came back to nothing, so that a
     /// monitor due to be ended can tell it has been wanted since.
     turn: u64,
@@ -39,8 +66,40 @@ struct Running {
 static RUNNING: Mutex<Running> = Mutex::new(Running {
     wanted: 0,
     monitor: None,
+    starting: false,
+    tried: None,
     turn: 0,
 });
+
+/// How long after a monitor was started another may be.
+const AGAIN: Duration = Duration::from_secs(30);
+
+/// Sees that a monitor runs, starting one where there is none or the one
+/// there was has ended.
+fn ensure(running: &mut Running) {
+    if running.starting || !cfg!(target_os = "android") {
+        return;
+    }
+    if running.monitor.as_mut().is_some_and(Monitor::runs) {
+        return;
+    }
+    // One that ends as soon as it is started is not started over and over.
+    if running.tried.is_some_and(|at| at.elapsed() < AGAIN) {
+        return;
+    }
+    if let Some(ended) = running.monitor.take() {
+        record("the monitor had ended; starting another".into());
+        std::thread::spawn(move || ended.end());
+    }
+    running.tried = Some(Instant::now());
+    running.starting = true;
+    std::thread::spawn(|| {
+        let started = monitor();
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        running.starting = false;
+        running.monitor = started;
+    });
+}
 
 /// The apps held of late, by the name Android knows each process by, and
 /// when each was last seen held.
@@ -54,9 +113,7 @@ impl Patience {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         running.wanted += 1;
         running.turn += 1;
-        if running.monitor.is_none() && cfg!(target_os = "android") {
-            running.monitor = monitor();
-        }
+        ensure(&mut running);
         Patience(())
     }
 }
@@ -74,11 +131,10 @@ impl Drop for Patience {
             std::thread::sleep(GRACE);
             let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
             if running.wanted == 0 && running.turn == turn {
-                // With its input closed the monitor ends, and Android
-                // goes back to asking nobody.
-                if let Some(mut child) = running.monitor.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                // Without a monitor Android goes back to asking nobody.
+                if let Some(monitor) = running.monitor.take() {
+                    record("nothing has been held for a while: ending the monitor".into());
+                    monitor.end();
                 }
             }
         });
@@ -92,10 +148,16 @@ fn name_of(pid: i32) -> Option<String> {
     (!called.is_empty()).then(|| String::from_utf8_lossy(called).into_owned())
 }
 
-/// Notes that the processes `pids` have a session on them right now.
+/// Notes that the processes `pids` have a session on them right now, and
+/// sees that the monitor still runs if there are any.
 pub fn holding(pids: impl Iterator<Item = i32>) {
+    let mut any = false;
     for name in pids.filter_map(name_of) {
         note(&name);
+        any = true;
+    }
+    if any {
+        ensure(&mut RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -117,41 +179,22 @@ fn waited_for(name: &str) -> bool {
         .any(|(known, since)| known == name && since.elapsed() < GRACE)
 }
 
-/// What has passed between this and Android, kept for [`report`].
-static RECORD: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-
-/// How many lines of that are kept.
-const RECORD_LINES: usize = 80;
-
-fn record(what: String) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (hours, minutes, seconds) = (now / 3600 % 24, now / 60 % 60, now % 60);
-    eprintln!("droiddbgd: {what}");
-    let mut kept = RECORD.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.len() == RECORD_LINES {
-        kept.pop_front();
-    }
-    kept.push_back(format!("{hours:02}:{minutes:02}:{seconds:02} UTC  {what}"));
-}
-
-/// What has passed between this and Android of late, oldest first, for
-/// finding out why an app was offered for closing after all.
+/// What the daemon has noted of late, oldest first, and how things stand
+/// now: for finding out why an app was offered for closing after all, or
+/// what became of a session.
 pub fn report() -> Vec<String> {
-    let mut lines: Vec<String> = {
-        let kept = RECORD.lock().unwrap_or_else(|e| e.into_inner());
-        kept.iter().cloned().collect()
-    };
+    let mut lines = android::recorded();
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let wanted = running.wanted;
+    let starting = running.starting;
     lines.push(match &mut running.monitor {
         None if !cfg!(target_os = "android") => "now: this is not Android, nothing is asked".into(),
+        None if starting => "now: the monitor is being started".into(),
         None => format!("now: no monitor is running; {wanted} clients have something attached"),
-        Some(child) => match child.try_wait() {
+        Some(monitor) => match monitor.child.try_wait() {
             Ok(None) => format!(
                 "now: the monitor runs as process {}; {wanted} clients have something attached",
-                child.id()
+                monitor.child.id()
             ),
             Ok(Some(status)) => format!("now: the monitor has ended, {status}"),
             Err(e) => format!("now: the monitor cannot be asked after: {e}"),
@@ -167,9 +210,9 @@ pub fn report() -> Vec<String> {
     lines
 }
 
-fn monitor() -> Option<Child> {
-    let mut child = match Command::new(CMD)
-        .args(["activity", "monitor"])
+fn monitor() -> Option<Monitor> {
+    let mut child = match android::way()
+        .command(&["activity", "monitor"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -182,7 +225,9 @@ fn monitor() -> Option<Child> {
         }
     };
     record(format!("started the monitor as process {}", child.id()));
-    let (mut input, output) = (child.stdin.take()?, child.stdout.take()?);
+    let (input, output) = (child.stdin.take()?, child.stdout.take()?);
+    let input = Arc::new(Mutex::new(input));
+    let answers = Arc::clone(&input);
     if let Some(errors) = child.stderr.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(errors).lines().map_while(Result::ok) {
@@ -209,6 +254,7 @@ fn monitor() -> Option<Child> {
                     heard.process,
                     if answer == "w" { "wait" } else { "carry on" }
                 ));
+                let mut input = answers.lock().unwrap_or_else(|e| e.into_inner());
                 if writeln!(input, "{answer}")
                     .and_then(|_| input.flush())
                     .is_err()
@@ -220,7 +266,7 @@ fn monitor() -> Option<Child> {
         }
         record("the monitor's output has ended".into());
     });
-    Some(child)
+    Some(Monitor { child, input })
 }
 
 /// Whether a process called `name` is stopped and started by this one.
@@ -291,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_process_a_session_is_attached_to_counts_as_held() {
-        let mut child = Command::new("sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .stdin(Stdio::null())
             .spawn()
