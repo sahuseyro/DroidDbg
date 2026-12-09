@@ -394,7 +394,26 @@ fn symbol_label(symbol: &SymbolRef) -> String {
     }
 }
 
-fn region_label(region: &MapRegion, addr: u64) -> String {
+/// How far `addr` is into what `region` maps. For a file that is counted
+/// from where its beginning is mapped, so that every part of a library is
+/// measured from the one base, as the library's own addresses are; a
+/// part's offset in the file differs from that by a page or more. Where
+/// the beginning is not mapped, the offset in the file is all there is.
+fn distance(regions: &[MapRegion], region: &MapRegion, addr: u64) -> u64 {
+    let in_file = addr - region.start + region.offset;
+    if !region.path.starts_with('/') || region.offset == 0 {
+        return in_file;
+    }
+    regions
+        .iter()
+        .filter(|r| r.path == region.path && r.offset == 0 && r.start < region.start)
+        .map(|r| addr - r.start)
+        .min()
+        .filter(|&from_base| from_base >= in_file)
+        .unwrap_or(in_file)
+}
+
+fn region_label(regions: &[MapRegion], region: &MapRegion, addr: u64) -> String {
     // A file goes by its name alone. What is no file keeps its whole name,
     // which may have a path in it: `[anon:dalvik-/system/framework/boot.art]`.
     let name = match region.path.as_str() {
@@ -402,7 +421,7 @@ fn region_label(region: &MapRegion, addr: u64) -> String {
         path if path.starts_with('/') => path.rsplit('/').next().unwrap_or(path),
         path => path,
     };
-    format!("{name}+{:#x}", addr - region.start + region.offset)
+    format!("{name}+{:#x}", distance(regions, region, addr))
 }
 
 /// An address without the tag Android's allocator puts in the top byte of
@@ -779,7 +798,7 @@ impl Server {
                 None => regions
                     .iter()
                     .find(|r| (r.start..r.end).contains(&addr))
-                    .map(|r| region_label(r, addr)),
+                    .map(|r| region_label(&regions, r, addr)),
             })
             .collect())
     }
@@ -2126,7 +2145,7 @@ mod tests {
 
     #[test]
     fn a_region_that_is_no_file_keeps_its_whole_name() {
-        let label = |path: &str| region_label(&region(path), 0x7000_5b78);
+        let label = |path: &str| region_label(&[], &region(path), 0x7000_5b78);
         assert_eq!(label("/system/lib64/libc.so"), "libc.so+0x5b78");
         assert_eq!(
             label("[anon:dalvik-/system/framework/boot.art]"),
@@ -2134,6 +2153,34 @@ mod tests {
         );
         assert_eq!(label("[stack]"), "[stack]+0x5b78");
         assert_eq!(label(""), "anonymous memory+0x5b78");
+    }
+
+    #[test]
+    fn every_part_of_a_library_is_measured_from_the_one_base() {
+        let part = |start: u64, offset: u64, path: &str| MapRegion {
+            start,
+            end: start + 0x1000,
+            perms: "r-xp".into(),
+            offset,
+            path: path.into(),
+        };
+        let lib = "/data/app/x/lib/arm/libgame.so";
+        let apk = "/data/app/x/base.apk";
+        let regions = [
+            part(0x7000_0000, 0, lib),
+            // The code is a page further on in memory than in the file.
+            part(0x7000_2000, 0x1000, lib),
+            part(0x7100_0000, 0x4000, apk),
+            // The same library loaded a second time.
+            part(0x7200_0000, 0, lib),
+            part(0x7200_2000, 0x1000, lib),
+        ];
+        let label = |index: usize, addr| region_label(&regions, &regions[index], addr);
+        assert_eq!(label(0, 0x7000_0010), "libgame.so+0x10");
+        assert_eq!(label(1, 0x7000_2010), "libgame.so+0x2010");
+        assert_eq!(label(4, 0x7200_2010), "libgame.so+0x2010");
+        // Its beginning is not mapped: the offset in the file.
+        assert_eq!(label(2, 0x7100_0010), "base.apk+0x4010");
     }
 
     #[test]
