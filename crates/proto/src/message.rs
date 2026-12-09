@@ -138,6 +138,11 @@ pub enum Command {
         #[serde(default)]
         before: u32,
         count: u32,
+        /// For 32-bit ARM code, which of its two encodings to read the
+        /// bytes as. Left out, the daemon goes by the address: an odd one
+        /// means Thumb, otherwise what the function's symbol says.
+        #[serde(default)]
+        mode: Option<CodeMode>,
     },
     /// Names the symbol each address belongs to.
     Symbolize {
@@ -150,6 +155,9 @@ pub enum Command {
         query: String,
         #[serde(default = "default_max_symbols")]
         max: u32,
+        /// Functions only, or data only; both when left out.
+        #[serde(default)]
+        only: Option<SymbolType>,
     },
     /// Text found in `len` bytes of memory at `addr`: runs of at least
     /// `min_len` printable characters, as UTF-8 or as UTF-16.
@@ -327,6 +335,9 @@ pub enum Reply {
     /// The instructions' bytes are in the frame payload.
     Instructions {
         instructions: Vec<Instruction>,
+        /// The encoding the bytes were read as, when the code is 32-bit ARM.
+        #[serde(default)]
+        mode: Option<CodeMode>,
     },
     /// One entry per requested address, `None` where nothing is known.
     Names {
@@ -693,6 +704,26 @@ pub struct SymbolInfo {
     pub name: String,
     pub addr: u64,
     pub size: u64,
+    #[serde(default)]
+    pub kind: SymbolType,
+}
+
+/// What a symbol names: code, or a variable, table or constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolType {
+    #[default]
+    Function,
+    Data,
+}
+
+/// The two encodings of 32-bit ARM code: four bytes an instruction, or
+/// two and four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeMode {
+    Arm,
+    Thumb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

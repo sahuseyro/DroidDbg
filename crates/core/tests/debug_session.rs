@@ -341,7 +341,7 @@ fn breakpoint_stops_the_target_and_hides_its_trap() {
     // A breakpoint the loop never reaches: while the target runs, its trap
     // is in memory and the code it replaced is on record.
     let mut symbols = Symbols::default();
-    let exit = symbols.process(pid).unwrap().find("_exit", 1).0[0].addr;
+    let exit = symbols.process(pid).unwrap().find("_exit", 1, None).0[0].addr;
     let exit_code = read_memory(pid, exit, 4).unwrap();
     session.set_breakpoint(exit).unwrap();
     session.cont().unwrap();

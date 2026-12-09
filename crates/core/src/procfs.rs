@@ -37,6 +37,19 @@ pub fn process_info(pid: i32) -> Result<ProcessInfo> {
     Ok(info)
 }
 
+/// Whether `pid` runs a 32-bit program, as an app built only for older
+/// phones does on a 64-bit Android: its registers, its instructions and
+/// the size of its pointers then differ from this debugger's own.
+pub fn is_32bit(pid: i32) -> bool {
+    use std::io::Read;
+    const CLASS: usize = 4;
+    const CLASS_32: u8 = 1;
+    let mut header = [0u8; CLASS + 1];
+    fs::File::open(format!("/proc/{pid}/exe"))
+        .and_then(|mut exe| exe.read_exact(&mut header))
+        .is_ok_and(|()| header.starts_with(b"\x7fELF") && header[CLASS] == CLASS_32)
+}
+
 /// The group a process is in, from `/proc/pid/cgroup`: the line of the one
 /// hierarchy that can freeze reads `0::/uid_10123/pid_4567`.
 fn group(cgroup: &str) -> Option<&str> {

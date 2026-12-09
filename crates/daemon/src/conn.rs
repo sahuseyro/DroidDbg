@@ -9,11 +9,11 @@ use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
 use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::Symbols;
-use droiddbg_core::{mem, procfs, refs, regs, strings, unwind};
+use droiddbg_core::{arm32, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
-    guard, read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction,
-    ProtoError, Reference, Refers, Reply, Request, Response, ServerMessage, StackFrame, Watchpoint,
-    PROTOCOL_VERSION,
+    guard, read_frame, write_frame, CodeMode, Command, ErrorCode, ErrorInfo, Event, Frame,
+    Instruction, ProtoError, Reference, Refers, Reply, Request, Response, ServerMessage,
+    StackFrame, Watchpoint, PROTOCOL_VERSION,
 };
 
 use crate::{launch, pseudo};
@@ -210,6 +210,7 @@ impl Conn {
         addr: u64,
         before: u32,
         count: u32,
+        mode: Option<CodeMode>,
     ) -> Result<(Reply, Vec<u8>), Fail> {
         if count == 0 || count > MAX_INSTRUCTIONS || before > MAX_INSTRUCTIONS {
             return Err(Fail(
@@ -218,7 +219,33 @@ impl Conn {
             ));
         }
         let arch = Arch::NATIVE;
-        let longest = arch.max_len() as u64;
+        // A 32-bit process has code of its own kind, in one of two
+        // encodings. Asked for, that one; else an odd address means Thumb,
+        // as it does to the processor; else what the function's symbol
+        // says; else Thumb, which is what compilers make for Android.
+        let narrow = if procfs::is_32bit(pid) {
+            let odd = addr & 1 == 1;
+            let mut by_symbol = || self.symbols.process(pid).ok()?.thumb_at(addr & !1);
+            Some(match (mode, odd) {
+                (Some(CodeMode::Arm), _) => arm32::Mode::Arm,
+                (Some(CodeMode::Thumb), _) | (None, true) => arm32::Mode::Thumb,
+                (None, false) => match by_symbol() {
+                    Some(false) => arm32::Mode::Arm,
+                    _ => arm32::Mode::Thumb,
+                },
+            })
+        } else {
+            None
+        };
+        let addr = match narrow {
+            Some(arm32::Mode::Arm) => addr & !3,
+            Some(arm32::Mode::Thumb) => addr & !1,
+            None => addr,
+        };
+        let longest = match narrow {
+            Some(_) => 4,
+            None => arch.max_len() as u64,
+        };
         let fault = || Fail(ErrorCode::MemoryFault, format!("no code at {addr:#x}"));
 
         // Look back no further than the start of the mapping: what lies
@@ -241,16 +268,35 @@ impl Conn {
             return Err(fault());
         }
 
-        let start = disasm::start_before(arch, &bytes[..split], addr, before as usize);
-        let mut decoded = disasm::decode_all(arch, &bytes[(start - low) as usize..split], start);
-        decoded.extend(disasm::decode_run(
-            arch,
-            &bytes[split..],
-            addr,
-            count as usize,
-        ));
-
-        disasm::resolve_pairs(arch, &mut decoded);
+        let decoded = match narrow {
+            Some(mode) => {
+                let start = arm32::start_before(mode, &bytes[..split], addr, before as usize);
+                let lead = &bytes[(start - low) as usize..split];
+                let mut decoded = arm32::decode_run(mode, lead, start, lead.len());
+                decoded.extend(arm32::decode_run(
+                    mode,
+                    &bytes[split..],
+                    addr,
+                    count as usize,
+                ));
+                decoded
+            }
+            None => {
+                let start = disasm::start_before(arch, &bytes[..split], addr, before as usize);
+                let lead = &bytes[(start - low) as usize..split];
+                let mut decoded = disasm::decode_all(arch, lead, start);
+                decoded.extend(disasm::decode_run(
+                    arch,
+                    &bytes[split..],
+                    addr,
+                    count as usize,
+                ));
+                disasm::resolve_pairs(arch, &mut decoded);
+                decoded
+            }
+        };
+        // A pointer is as wide as the process's registers.
+        let pointer = if narrow.is_some() { 4 } else { 8 };
 
         let memory = mem::ProcMem::open(pid, false)?;
         let mut process = self.symbols.process(pid)?;
@@ -271,13 +317,16 @@ impl Conn {
                     }
                     Takes::Pointer => {
                         let mut word = [0u8; 8];
-                        (memory.read(target, &mut word).ok()? == 8).then_some(())?;
+                        let got = memory.read(target, &mut word[..pointer]).ok()?;
+                        (got == pointer).then_some(())?;
                         let addr = u64::from_le_bytes(word);
                         // A number that is no address says nothing here.
                         process.region_at(addr)?;
+                        // A pointer to Thumb code is odd; the code is not.
+                        let named = if narrow.is_some() { addr & !1 } else { addr };
                         Some(Refers::Pointer {
                             addr,
-                            symbol: process.name(addr),
+                            symbol: process.name(named),
                         })
                     }
                 });
@@ -299,7 +348,11 @@ impl Conn {
                 }
             })
             .collect();
-        Ok((Reply::Instructions { instructions }, payload))
+        let mode = narrow.map(|mode| match mode {
+            arm32::Mode::Arm => CodeMode::Arm,
+            arm32::Mode::Thumb => CodeMode::Thumb,
+        });
+        Ok((Reply::Instructions { instructions, mode }, payload))
     }
 
     fn backtrace(&mut self, pid: i32, tid: i32, max: u32) -> Result<(Reply, Vec<u8>), Fail> {
@@ -424,8 +477,31 @@ impl Conn {
         }
     }
 
+    /// Refuses what cannot be done to a 32-bit process yet, instead of
+    /// doing it wrongly: its registers and instructions are not those of
+    /// the 64-bit processes this debugger controls.
+    fn supported(&self, cmd: &Command) -> Result<(), Fail> {
+        let (pid, what) = match cmd {
+            Command::Attach { pid } => (*pid, "attaching to it"),
+            Command::FindRefs { pid, .. } => (*pid, "searching its code for references"),
+            Command::Decompile { pid, .. } => (*pid, "decompiling it"),
+            _ => return Ok(()),
+        };
+        if procfs::is_32bit(pid) {
+            return Err(Fail(
+                ErrorCode::BadRequest,
+                format!(
+                    "process {pid} is 32-bit: {what} is not supported yet. Its memory, \
+                     symbols, strings and disassembly can be read without attaching."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
         self.permitted(&cmd)?;
+        self.supported(&cmd)?;
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
         if let Err(Fail(ErrorCode::NotAttached, _)) = &result {
@@ -521,6 +597,17 @@ impl Conn {
                 let session = launch::launch(&package, sink)
                     .map_err(|why| Fail(ErrorCode::BadRequest, why))?;
                 let pid = session.pid();
+                if procfs::is_32bit(pid) {
+                    // Letting go lets it start as if nothing had happened.
+                    let _ = session.detach();
+                    return Err(Fail(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "{package} runs as a 32-bit process ({pid}), which cannot be \
+                             debugged yet; it was left to start on its own"
+                        ),
+                    ));
+                }
                 let threads = session.threads()?;
                 self.sessions.insert(pid, session);
                 plain(Reply::Launched { pid, threads })
@@ -601,7 +688,8 @@ impl Conn {
                 addr,
                 before,
                 count,
-            } => self.disassemble(pid, addr, before, count),
+                mode,
+            } => self.disassemble(pid, addr, before, count, mode),
             Command::Symbolize { pid, addrs } => {
                 if addrs.len() > MAX_NAMES {
                     return Err(Fail(
@@ -614,9 +702,14 @@ impl Conn {
                     names: addrs.into_iter().map(|a| process.name(a)).collect(),
                 })
             }
-            Command::FindSymbols { pid, query, max } => {
+            Command::FindSymbols {
+                pid,
+                query,
+                max,
+                only,
+            } => {
                 let max = (max as usize).min(MAX_NAMES);
-                let (symbols, truncated) = self.symbols.process(pid)?.find(&query, max);
+                let (symbols, truncated) = self.symbols.process(pid)?.find(&query, max, only);
                 plain(Reply::Symbols { symbols, truncated })
             }
             Command::Strings {

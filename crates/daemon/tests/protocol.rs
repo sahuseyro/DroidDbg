@@ -193,11 +193,17 @@ fn listing_names_strings_and_pointers() {
                 addr: base,
                 before: 0,
                 count: 2,
+                mode: None,
             },
             &[],
         )
         .unwrap();
-    let Reply::Instructions { instructions } = reply.msg else {
+    // This process is no 32-bit ARM one, so no encoding is named.
+    let Reply::Instructions {
+        instructions,
+        mode: None,
+    } = reply.msg
+    else {
         panic!("{:?}", reply.msg);
     };
     assert_eq!(instructions[0].target, Some(base + 16));
@@ -684,11 +690,12 @@ fn code_view_and_breakpoints_over_the_wire() {
                 addr: pc,
                 before: 6,
                 count: 12,
+                mode: None,
             },
             &[],
         )
         .unwrap();
-    let Reply::Instructions { instructions } = listing.msg else {
+    let Reply::Instructions { instructions, .. } = listing.msg else {
         panic!("not a listing");
     };
     assert!(instructions.len() >= 12);
@@ -710,6 +717,7 @@ fn code_view_and_breakpoints_over_the_wire() {
                 pid,
                 query: "_exit".into(),
                 max: 5,
+                only: None,
             },
             &[],
         )
@@ -740,9 +748,10 @@ fn code_view_and_breakpoints_over_the_wire() {
         addr: exit,
         before: 0,
         count: 4,
+        mode: None,
     };
     let before = client.call(disasm_exit.clone(), &[]).unwrap();
-    let Reply::Instructions { instructions } = &before.msg else {
+    let Reply::Instructions { instructions, .. } = &before.msg else {
         panic!("not a listing");
     };
     let symbol = instructions[0].symbol.as_ref().unwrap();

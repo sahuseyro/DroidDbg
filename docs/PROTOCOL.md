@@ -102,9 +102,9 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `set_watchpoint` | `pid`, `addr`, `len` (1, 2, 4 or 8), `access` (`write`) | | `watchpoints` |
 | `remove_watchpoint` | `pid`, `addr` | | `watchpoints` |
 | `watchpoints` | `pid` | | `watchpoints` |
-| `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024) | | `instructions`, their bytes in payload |
+| `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024), `mode` (`arm` or `thumb`, for a 32-bit process; by default an odd `addr` means Thumb, else the function's symbol decides, else Thumb) | | `instructions`, their bytes in payload; `mode` as read, for a 32-bit process |
 | `symbolize` | `pid`, `addrs` (up to 4096) | | `names` |
-| `find_symbols` | `pid`, `query`, `max` (200) | | `symbols` |
+| `find_symbols` | `pid`, `query`, `max` (200), `only` (`function` or `data`; both by default) | | `symbols`, each with its `kind` |
 | `strings` | `pid`, `addr`, `len`, `min_len` (4), `query` (""), `max` (1000) | | `strings` |
 | `find_refs` | `pid`, `addr`, `max` (500) | | `refs` |
 | `patches` | `pid` | | `patches`, bytes in payload |

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
     guard::{kept, KEPT_PACKAGES},
-    Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter,
-    StopInfo, StopReason, SymbolRef, SyscallRecord, ValueKind, WatchAccess,
+    CodeMode, Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Refers, Reply,
+    ScanFilter, StopInfo, StopReason, SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess,
 };
 use serde_json::{json, Value};
 
@@ -115,12 +115,18 @@ const TOOLS: &[Tool] = &[
             ("address", "string", ADDRESS, false),
             ("count", "integer", "Instructions to show, default 24", false),
             ("before", "integer", "Instructions to show before the address, default 0", false),
+            ("mode", "string", "Only for a 32-bit ARM process: arm or thumb, the encoding to read the bytes as. Left out, an odd address means thumb, otherwise the function's symbol decides, and thumb is assumed where there is none", false),
         ],
     },
     Tool {
         name: "find_symbols",
-        about: "Find functions by name in every library the process has loaded. Needs no attach.",
-        params: &[PID, ("query", "string", "Part of the name; Class::method finds C++ members", true), ("max", "integer", "Most results, default 40", false)],
+        about: "Find functions and variables by name in every library the process has loaded. Each line gives the address, the size in bytes, func or data, and the name. Needs no attach.",
+        params: &[
+            PID,
+            ("query", "string", "Part of the name; Class::method finds C++ members", true),
+            ("max", "integer", "Most results, default 40", false),
+            ("kind", "string", "function or data, to list only those", false),
+        ],
     },
     Tool {
         name: "attach",
@@ -733,6 +739,7 @@ impl Server {
             pid,
             query: name.to_string(),
             max: 200,
+            only: None,
         })?
         else {
             return Err("unexpected reply".into());
@@ -791,11 +798,12 @@ impl Server {
         if let Some(place) = place {
             let _ = write!(out, "  ({place})");
         }
-        if let Ok(Reply::Instructions { instructions }) = self.ask(Command::Disasm {
+        if let Ok(Reply::Instructions { instructions, .. }) = self.ask(Command::Disasm {
             pid,
             addr: stop.pc,
             before: 0,
             count: 1,
+            mode: None,
         }) {
             if let Some(insn) = instructions.first() {
                 let _ = write!(out, "\nnext instruction: {}", insn.text);
@@ -973,15 +981,27 @@ impl Server {
         Ok(out)
     }
 
-    fn listing(&mut self, pid: i32, addr: u64, before: u32, count: u32) -> Outcome {
+    fn listing(
+        &mut self,
+        pid: i32,
+        addr: u64,
+        before: u32,
+        count: u32,
+        mode: Option<CodeMode>,
+    ) -> Outcome {
         let cmd = Command::Disasm {
             pid,
             addr,
             before,
             count,
+            mode,
         };
         let (reply, bytes) = self.link()?.call(cmd, &[])?;
-        let Reply::Instructions { instructions } = reply else {
+        let Reply::Instructions {
+            instructions,
+            mode: read_as,
+        } = reply
+        else {
             return Err("unexpected reply".into());
         };
         let pc = self
@@ -1055,6 +1075,17 @@ impl Server {
         if pc.is_some() || !breakpoints.is_empty() {
             out.push_str("(=> is where the thread is, * is a breakpoint)\n");
         }
+        // Nothing in the bytes says which encoding they are in, so a
+        // listing that makes no sense may just have been read as the other.
+        match read_as {
+            Some(CodeMode::Thumb) => out.push_str(
+                "(32-bit ARM code, read as Thumb; if it makes no sense, try mode \"arm\")\n",
+            ),
+            Some(CodeMode::Arm) => out.push_str(
+                "(32-bit ARM code, read as ARM; if it makes no sense, try mode \"thumb\")\n",
+            ),
+            None => {}
+        }
         Ok(out)
     }
 
@@ -1077,15 +1108,31 @@ impl Server {
                 )
             }
         };
-        self.listing(pid, addr, before, count)
+        let mode = match text(args, "mode") {
+            None => None,
+            Some("arm") => Some(CodeMode::Arm),
+            Some("thumb") => Some(CodeMode::Thumb),
+            Some(other) => return Err(format!("mode must be arm or thumb, not {other}")),
+        };
+        self.listing(pid, addr, before, count, mode)
     }
 
     fn find_symbols(&mut self, args: &Value) -> Outcome {
         let pid = pid(args)?;
         let query = text(args, "query").ok_or("query is required")?.to_string();
         let max = number(args, "max")?.unwrap_or(40).clamp(1, 500) as u32;
-        let Reply::Symbols { symbols, truncated } =
-            self.ask(Command::FindSymbols { pid, query, max })?
+        let only = match text(args, "kind") {
+            None => None,
+            Some("function") => Some(SymbolType::Function),
+            Some("data") => Some(SymbolType::Data),
+            Some(other) => return Err(format!("kind must be function or data, not {other}")),
+        };
+        let Reply::Symbols { symbols, truncated } = self.ask(Command::FindSymbols {
+            pid,
+            query,
+            max,
+            only,
+        })?
         else {
             return Err("unexpected reply".into());
         };
@@ -1100,9 +1147,13 @@ impl Server {
             }
         );
         for s in symbols {
+            let kind = match s.kind {
+                SymbolType::Function => "func",
+                SymbolType::Data => "data",
+            };
             let _ = writeln!(
                 out,
-                "{}  {:>6}  {}!{}",
+                "{}  {:>6}  {kind}  {}!{}",
                 hex(s.addr),
                 s.size,
                 s.module,

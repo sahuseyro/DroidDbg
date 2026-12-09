@@ -12,7 +12,7 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef};
+use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef, SymbolType};
 use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
     RelocationTarget, SymbolFlags, SymbolKind,
@@ -42,6 +42,10 @@ struct Symbol {
     size: u64,
     /// As stored in the file; demangled only when shown.
     name: Box<str>,
+    /// A variable, table or constant rather than code.
+    data: bool,
+    /// Code in the Thumb encoding of 32-bit ARM.
+    thumb: bool,
 }
 
 /// The parts of one ELF image the debugger uses.
@@ -61,6 +65,8 @@ struct Module {
     /// what a routine answered, each with its routine's address.
     chosen: Vec<(u64, Box<str>)>,
     answers: Vec<(u64, u64)>,
+    /// Whether the code is 32-bit ARM.
+    arm: bool,
     /// Where a file of compiled Java code has the runtime fill things in.
     filled: Filled,
 }
@@ -139,6 +145,7 @@ fn function_ranges(file: &object::File) -> Vec<(u64, u64)> {
 
 /// The functions and variables `file` gives a name and an address.
 fn defined(file: &object::File) -> Vec<Symbol> {
+    let arm = file.architecture() == object::Architecture::Arm;
     file.symbols()
         .chain(file.dynamic_symbols())
         .filter(|s| {
@@ -148,11 +155,17 @@ fn defined(file: &object::File) -> Vec<Symbol> {
         })
         .filter_map(|s| {
             let name = s.name().ok()?;
+            let data = s.kind() == SymbolKind::Data;
+            // 32-bit ARM marks a function in Thumb code by an odd address;
+            // the function itself is at the even one below.
+            let thumb = arm && !data && s.address() & 1 == 1;
             // `$x` and `$d` only mark where code and data alternate.
             (!name.is_empty() && !name.starts_with('$')).then(|| Symbol {
-                addr: s.address(),
+                addr: s.address() - thumb as u64,
                 size: s.size(),
                 name: name.into(),
+                data,
+                thumb,
             })
         })
         .collect()
@@ -354,6 +367,7 @@ impl Module {
             imports,
             chosen: chosen_at_load(&file),
             answers: answers(&file),
+            arm: file.architecture() == object::Architecture::Arm,
             filled: Filled {
                 methods: stretch(&file, "oatbssmethods"),
                 objects: stretch(&file, "oatbssroots"),
@@ -575,6 +589,17 @@ impl Process<'_> {
         })
     }
 
+    /// Whether the 32-bit ARM code at `addr` is in the Thumb encoding, by
+    /// the symbol of the function it lies in. `None` where no symbol says,
+    /// or the code is not 32-bit ARM.
+    pub fn thumb_at(&mut self, addr: u64) -> Option<bool> {
+        let region = self.region_at(addr)?.clone();
+        let (base, module) = self.module(&region)?;
+        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+        let (symbol, _) = module.lookup(module.vaddr_at(offset)?)?;
+        (module.arm && !symbol.data).then_some(symbol.thumb)
+    }
+
     /// Where the function `addr` lies in starts, as the unwind table of
     /// its file has it: an answer for code that has no symbols left.
     pub fn function_start(&mut self, addr: u64) -> Option<u64> {
@@ -718,7 +743,12 @@ impl Process<'_> {
     /// Symbols whose name contains `query`, best matches first. A query
     /// with `::` in it matches when every part is in the name, which is how
     /// a mangled C++ name holds them.
-    pub fn find(&mut self, query: &str, max: usize) -> (Vec<SymbolInfo>, bool) {
+    pub fn find(
+        &mut self,
+        query: &str,
+        max: usize,
+        only: Option<SymbolType>,
+    ) -> (Vec<SymbolInfo>, bool) {
         let parts: Vec<&str> = query.split("::").filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
             return (Vec::new(), false);
@@ -736,25 +766,34 @@ impl Process<'_> {
             }
             seen.push(key);
             let asked = |name: &str| parts.iter().all(|p| contains_ignore_case(name, p));
-            let mut matches: Vec<(&str, u64, u64)> = module
+            let kind = |symbol: &Symbol| match symbol.data {
+                true => SymbolType::Data,
+                false => SymbolType::Function,
+            };
+            let mut matches: Vec<(&str, u64, u64, SymbolType)> = module
                 .symbols
                 .iter()
                 .filter(|symbol| asked(&symbol.name))
+                .filter(|symbol| only.map_or(true, |only| only == kind(symbol)))
                 .filter_map(|symbol| {
                     let addr = self.placed(&region.path, base, &module, symbol.addr)?;
-                    Some((&*symbol.name, addr, symbol.size))
+                    Some((&*symbol.name, addr, symbol.size, kind(symbol)))
                 })
                 .collect();
             // A name the loader chose a function for is where that
             // function is, not where the routine that chose is.
+            let functions = only != Some(SymbolType::Data);
             for (routine, name) in module.chosen.iter().filter(|(_, name)| asked(name)) {
+                if !functions {
+                    break;
+                }
                 if let Some(addr) = self.settled_on(&region.path, base, &module, *routine, name) {
                     let size = self.function_len(addr).unwrap_or(0);
                     matches.retain(|(other, ..)| other != &&**name);
-                    matches.push((name, addr, size));
+                    matches.push((name, addr, size, SymbolType::Function));
                 }
             }
-            for (stored, addr, size) in matches {
+            for (stored, addr, size, kind) in matches {
                 let name = demangle(stored);
                 let rank = if name.eq_ignore_ascii_case(query) {
                     0
@@ -772,6 +811,7 @@ impl Process<'_> {
                         name,
                         addr,
                         size,
+                        kind,
                     },
                 ));
             }
@@ -864,11 +904,27 @@ mod tests {
         let mut symbols = Symbols::default();
         let mut process = symbols.process(me).unwrap();
 
-        let (found, _) = process.find("getpid", 50);
+        let (found, _) = process.find("getpid", 50, None);
         let exact = &found[0];
         assert_eq!(exact.name, "getpid");
         assert_eq!(exact.addr, libc::getpid as *const () as u64);
-        assert!(process.find("no_such_symbol_anywhere", 5).0.is_empty());
+        assert_eq!(exact.kind, SymbolType::Function);
+        assert!(process
+            .find("no_such_symbol_anywhere", 5, None)
+            .0
+            .is_empty());
+
+        // A variable is told from a function, and either can be left out.
+        let named = |found: &[SymbolInfo], name: &str| found.iter().any(|s| s.name == name);
+        let (data, _) = process.find("_IO_2_1_stdout_", 200, Some(SymbolType::Data));
+        assert!(named(&data, "_IO_2_1_stdout_"));
+        assert!(data.iter().all(|s| s.kind == SymbolType::Data));
+        let (functions, _) = process.find("_IO_2_1_stdout_", 200, Some(SymbolType::Function));
+        assert!(!named(&functions, "_IO_2_1_stdout_"));
+        assert!(!named(
+            &process.find("getpid", 50, Some(SymbolType::Data)).0,
+            "getpid"
+        ));
     }
 
     #[test]
@@ -880,7 +936,7 @@ mod tests {
         // The C library has a strlen for each kind of processor; the one
         // in use is what the name must lead to.
         let in_use = libc::strlen as *const () as u64;
-        let (found, _) = process.find("strlen", 50);
+        let (found, _) = process.find("strlen", 50, None);
         let exact = found.iter().find(|s| s.name == "strlen").expect("strlen");
         assert_eq!(exact.addr, in_use);
     }
@@ -922,6 +978,49 @@ mod tests {
         assert_eq!(slot("stdout"), Some(0x29d0));
         // And those of the plain table beside it as before.
         assert_eq!(slot("strlen"), Some(0x2a10));
+    }
+
+    /// A library for 32-bit ARM made of
+    ///
+    ///   __attribute__((target("thumb"))) int in_thumb(int x) { return x * 3 + 1; }
+    ///   __attribute__((target("arm"))) int in_arm(int x) { return in_thumb(x) + 2; }
+    ///   int a_table[4] = {1, 2, 3, 4};
+    ///
+    /// so with a function in each of the two encodings.
+    const THUMB: &[u8] = include_bytes!("../tests/data/thumb.elf");
+
+    #[test]
+    fn a_32_bit_library_says_which_encoding_each_function_is_in() {
+        use crate::arm32::{decode_run, Mode};
+
+        let module = Module::parse(THUMB).unwrap();
+        assert!(module.arm);
+        let at = |addr| {
+            let (symbol, offset) = module.lookup(addr).unwrap();
+            (&*symbol.name, offset, symbol.thumb, symbol.data)
+        };
+        // The file gives in_thumb the odd address 0x1221; the code is at
+        // the even one, and an address inside it counts from there.
+        assert_eq!(at(0x1220), ("in_thumb", 0, true, false));
+        assert_eq!(at(0x1222), ("in_thumb", 2, true, false));
+        assert_eq!(at(0x1228), ("in_arm", 0, false, false));
+        assert_eq!(at(0x32e8), ("a_table", 0, false, true));
+
+        // Read each as what it is, the code is what was written.
+        let code = |addr: u64, len: usize, mode| {
+            let offset = module.offset_of(addr).unwrap() as usize;
+            let listing = decode_run(mode, &THUMB[offset..offset + len], addr, 8);
+            let text: Vec<String> = listing.into_iter().map(|(_, insn)| insn.text).collect();
+            text.join("; ")
+        };
+        assert_eq!(
+            code(0x1220, 8, Mode::Thumb),
+            "add.w r0, r0, r0, lsl 1; adds r0, 0x1; bx lr"
+        );
+        assert_eq!(
+            code(0x1228, 20, Mode::Arm),
+            "push {fp, lr}; mov fp, sp; bl 0x1260; add r0, r0, 0x2; pop {fp, pc}"
+        );
     }
 
     #[test]

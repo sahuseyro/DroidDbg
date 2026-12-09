@@ -282,7 +282,8 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
   where the decompiler could not tell how many the called function takes.
 - An app started suspended has to be resumed within about ten seconds, or
   Android ends it for not coming up.
-- 32-bit processes cannot be debugged.
+- A 32-bit process can be read but not yet debugged: its memory, symbols,
+  strings and disassembly (ARM and Thumb) work, attaching to it does not.
 - Java code is shown as the machine code it was compiled to, with method,
   class and string names; there is no Java-level stepping yet.
 
@@ -291,7 +292,7 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
 A rooted device on a 64-bit kernel. Any root manager works, as long as it
 provides an `su` that gives uid 0 (Magisk, KernelSU, APatch or your own):
 DroidDbg tries the `su` on PATH first, then the usual install locations.
-32-bit targets are not supported.
+32-bit apps can be looked into but not stopped or stepped.
 
 ## Responsible use
 

@@ -243,9 +243,10 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
                 addr,
                 before: 0,
                 count,
+                mode: None,
             };
             let frame = client.call(cmd, &[])?;
-            if let Reply::Instructions { instructions } = frame.msg {
+            if let Reply::Instructions { instructions, .. } = frame.msg {
                 let mut bytes = frame.payload.as_slice();
                 for insn in instructions {
                     if let Some(symbol) = insn.symbol.as_ref().filter(|s| s.offset == 0) {
@@ -279,7 +280,12 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
             }
         }
         Action::Symbols { pid, query, max } => {
-            let cmd = Command::FindSymbols { pid, query, max };
+            let cmd = Command::FindSymbols {
+                pid,
+                query,
+                max,
+                only: None,
+            };
             if let Reply::Symbols { symbols, truncated } = client.call(cmd, &[])?.msg {
                 for s in &symbols {
                     println!("{:016x} {:>8x}  {}!{}", s.addr, s.size, s.module, s.name);

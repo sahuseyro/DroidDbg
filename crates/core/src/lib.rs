@@ -3,6 +3,7 @@
 //! Everything here works on any Linux kernel, so it is developed and tested
 //! on a desktop and cross-compiled for Android.
 
+pub mod arm32;
 pub mod art;
 pub mod debug;
 pub mod disasm;

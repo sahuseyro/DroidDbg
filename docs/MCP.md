@@ -133,9 +133,9 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `read_memory` | A hex dump of any readable address |
 | `write_memory` | Writes bytes, read-only code included (with `--allow-write`) |
 | `search_memory` | Finds bytes, text or a number |
-| `disassemble` | Instructions at an address or function |
+| `disassemble` | Instructions at an address or function; in a 32-bit process as ARM or Thumb, by the address, the symbol or `mode` |
 | `decompile` | A whole function read back as C, with its calls named and strings shown |
-| `find_symbols` | Functions whose name contains some text |
+| `find_symbols` | Functions and variables whose name contains some text, each marked `func` or `data`; `kind` lists only one of the two |
 | `attach`, `detach` | Starts and ends a debug session; attaching stops the process |
 | `launch` | Restarts an Android app and holds it before any of its own code runs |
 | `status` | Whether the process is stopped, where and why |
