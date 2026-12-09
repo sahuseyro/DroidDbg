@@ -235,6 +235,13 @@ pub enum Command {
         pid: i32,
         addr: u64,
     },
+    /// What the daemon can tell about its own workings, for finding out
+    /// why something about the debugger went wrong. With `pid`, a process
+    /// that is attached to, also the way its latest step-out went.
+    Diagnostics {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
+    },
 }
 
 fn default_min_string() -> u32 {
@@ -366,6 +373,15 @@ pub enum Reply {
     /// its current bytes, in the order of `patches`.
     Patches {
         patches: Vec<Patch>,
+    },
+    Diagnostics {
+        /// What has passed between the daemon and Android about apps
+        /// that do not respond, oldest first, each line with its time.
+        patience: Vec<String>,
+        /// The addresses of the last instructions the latest step-out of
+        /// `pid` went through, oldest first.
+        #[serde(default)]
+        followed: Vec<u64>,
     },
     /// A function as C, worked out from its machine code: a reading of
     /// what the code does, not the source it was built from.

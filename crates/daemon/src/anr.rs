@@ -15,10 +15,11 @@
 //! debugger has left it. An app is therefore still waited for a while
 //! after it was last held, and the monitor is kept that long too.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::launch::CMD;
 
@@ -116,34 +117,108 @@ fn waited_for(name: &str) -> bool {
         .any(|(known, since)| known == name && since.elapsed() < GRACE)
 }
 
+/// What has passed between this and Android, kept for [`report`].
+static RECORD: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// How many lines of that are kept.
+const RECORD_LINES: usize = 80;
+
+fn record(what: String) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (hours, minutes, seconds) = (now / 3600 % 24, now / 60 % 60, now % 60);
+    eprintln!("droiddbgd: {what}");
+    let mut kept = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() == RECORD_LINES {
+        kept.pop_front();
+    }
+    kept.push_back(format!("{hours:02}:{minutes:02}:{seconds:02} UTC  {what}"));
+}
+
+/// What has passed between this and Android of late, oldest first, for
+/// finding out why an app was offered for closing after all.
+pub fn report() -> Vec<String> {
+    let mut lines: Vec<String> = {
+        let kept = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter().cloned().collect()
+    };
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted = running.wanted;
+    lines.push(match &mut running.monitor {
+        None if !cfg!(target_os = "android") => "now: this is not Android, nothing is asked".into(),
+        None => format!("now: no monitor is running; {wanted} clients have something attached"),
+        Some(child) => match child.try_wait() {
+            Ok(None) => format!(
+                "now: the monitor runs as process {}; {wanted} clients have something attached",
+                child.id()
+            ),
+            Ok(Some(status)) => format!("now: the monitor has ended, {status}"),
+            Err(e) => format!("now: the monitor cannot be asked after: {e}"),
+        },
+    });
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, since) in held.iter() {
+        lines.push(format!(
+            "waited for: {name}, last held {} s ago",
+            since.elapsed().as_secs()
+        ));
+    }
+    lines
+}
+
 fn monitor() -> Option<Child> {
-    let mut child = Command::new(CMD)
+    let mut child = match Command::new(CMD)
         .args(["activity", "monitor"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| eprintln!("droiddbgd: cannot ask Android to wait for stopped apps: {e}"))
-        .ok()?;
+    {
+        Ok(child) => child,
+        Err(e) => {
+            record(format!("the monitor could not be started: {e}"));
+            return None;
+        }
+    };
+    record(format!("started the monitor as process {}", child.id()));
     let (mut input, output) = (child.stdin.take()?, child.stdout.take()?);
+    if let Some(errors) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                record(format!("the monitor complained: {line}"));
+            }
+        });
+    }
     std::thread::spawn(move || {
         let mut heard = Heard::default();
         for line in BufReader::new(output).lines() {
             let Ok(line) = line else { break };
+            // What it says of an app's processor time is long, and of no
+            // use here; the rest is what it reports and what it asks.
+            let said = line.trim();
+            if ["**", "processName:", "Waiting", "Monitoring", "annotation:"]
+                .iter()
+                .any(|start| said.starts_with(start))
+            {
+                record(format!("Android: {said}"));
+            }
             if let Some(answer) = heard.answer(&line, &waited_for) {
-                eprintln!(
-                    "droiddbgd: Android asked about {}: answered {}",
+                record(format!(
+                    "Android asked about {}: answered {}",
                     heard.process,
                     if answer == "w" { "wait" } else { "carry on" }
-                );
+                ));
                 if writeln!(input, "{answer}")
                     .and_then(|_| input.flush())
                     .is_err()
                 {
+                    record("the answer could not be given: the monitor is gone".into());
                     break;
                 }
             }
         }
+        record("the monitor's output has ended".into());
     });
     Some(child)
 }

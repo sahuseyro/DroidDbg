@@ -152,6 +152,7 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `strings` | The text in a module or in all of memory, optionally filtered |
 | `find_references` | The calls, jumps, code and pointers that lead to an address |
 | `patches`, `revert_patch` | What `write_memory` changed, and the way back |
+| `diagnostics` | The debugger about itself, for reporting a fault in it: what Android asked about apps that do not respond and what it was answered, and the way the latest step out went |
 | `value_search`, `value_refine` | Finds a number, then keeps the places that changed, stayed, rose or fell |
 | `trace_syscalls`, `syscall_log` | Logs the system calls the process makes, and reads the log |
 

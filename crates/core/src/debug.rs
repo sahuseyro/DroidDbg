@@ -14,7 +14,7 @@
 //! bytes are back, so memory reads show real code and a single-step never
 //! has to step around a trap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -146,7 +146,8 @@ enum Cmd {
     Continue(Reply<()>),
     Step(i32, Reply<StopInfo>),
     StepOver(i32, Reply<Option<StopInfo>>),
-    StepOut(i32, Reply<()>),
+    StepOut(i32, bool, Reply<()>),
+    Followed(Reply<Vec<u64>>),
     RunTo(u64, Reply<()>),
     SetBreakpoint(u64, Reply<Vec<u64>>),
     RemoveBreakpoint(u64, Reply<Vec<u64>>),
@@ -222,6 +223,7 @@ impl Session {
                     mem: None,
                     narrow: false,
                     delivered: Vec::new(),
+                    followed: VecDeque::new(),
                     sink,
                 };
                 let begun = begin(&mut engine).map(|()| engine.pid);
@@ -310,8 +312,18 @@ impl Session {
 
     /// Runs `tid` until the function it is in has returned, then reports a
     /// stop through the event sink. Calls on the way are stepped over.
-    pub fn step_out(&self, tid: i32) -> Result<()> {
-        self.call(|r| Cmd::StepOut(tid, r))
+    ///
+    /// `at_entry` says the thread stands on the function's first
+    /// instruction, where the return address is still where a call leaves
+    /// it; the step-out then also ends on the thread being back there.
+    pub fn step_out(&self, tid: i32, at_entry: bool) -> Result<()> {
+        self.call(|r| Cmd::StepOut(tid, at_entry, r))
+    }
+
+    /// The addresses of the last instructions the latest step-out went
+    /// through, oldest first.
+    pub fn followed(&self) -> Result<Vec<u64>> {
+        self.call(Cmd::Followed)
     }
 
     /// Resumes all threads until one of them reaches `addr`.
@@ -451,7 +463,15 @@ struct Trace {
     floor: u64,
     /// Instructions stepped so far.
     steps: u32,
+    /// Where the function returns to, known when the step-out was asked
+    /// for at its first instruction: being there again with the stack as
+    /// it was is the return, whatever it was made with.
+    home: Option<u64>,
 }
+
+/// How many of the latest instructions of a step-out are kept, to show
+/// which way one went that ended where it should not have.
+const FOLLOWED: usize = 48;
 
 /// The most instructions a step-out follows before it gives up. All the
 /// while the target stands still but for the one thread, so a function
@@ -485,6 +505,8 @@ struct Engine {
     /// Signals given to a thread while it was stepped, until the stop
     /// that ends the step reports them.
     delivered: Vec<DeliveredSignal>,
+    /// Where the latest step-out went, instruction by instruction.
+    followed: VecDeque<u64>,
     sink: EventSink,
 }
 
@@ -769,17 +791,22 @@ impl Engine {
                 let _ = reply.send(result);
                 return self.flow();
             }
-            Cmd::StepOut(tid, reply) => {
+            Cmd::StepOut(tid, at_entry, reply) => {
                 self.end_stepping();
                 let result = self.raw_regs(tid).map(|raw| {
+                    self.followed.clear();
                     self.trace = Some(Trace {
                         tid,
                         in_call: false,
                         floor: raw[regs::SP],
                         steps: 0,
+                        home: at_entry.then(|| self.return_address(&raw)).flatten(),
                     });
                 });
                 let _ = reply.send(result);
+            }
+            Cmd::Followed(reply) => {
+                let _ = reply.send(Ok(self.followed.iter().copied().collect()));
             }
             Cmd::RunTo(addr, reply) => {
                 self.end_stepping();
@@ -1585,6 +1612,19 @@ impl Engine {
         }
     }
 
+    /// Where a thread standing on a function's first instruction returns
+    /// to: what the call that brought it there left for it.
+    fn return_address(&self, raw: &[u64; regs::WORDS]) -> Option<u64> {
+        if cfg!(target_arch = "aarch64") {
+            // x30, and lr of a 32-bit thread without the bit for Thumb.
+            let lr = raw[regs::narrow::LR];
+            return Some(if self.narrow { lr & !1 } else { lr });
+        }
+        let mut word = [0u8; 8];
+        let mem = ProcMem::open(self.pid, false).ok()?;
+        (mem.read(raw[regs::SP], &mut word).ok()? == 8).then(|| u64::from_le_bytes(word))
+    }
+
     /// One move of a step-out. Returns the stop that ends it, or `None`
     /// while it goes on.
     fn trace_step(&mut self, tid: i32) -> Result<Option<StopInfo>> {
@@ -1595,12 +1635,23 @@ impl Engine {
             // Nothing readable here to step through.
             return Ok(Some(self.stop_info(tid, StopReason::Trap, 0)));
         };
+        if self.followed.len() == FOLLOWED {
+            self.followed.pop_front();
+        }
+        self.followed.push_back(pc);
         let floor = match &mut self.trace {
             Some(trace) => {
                 trace.steps += 1;
                 if trace.steps > TRACE_STEPS {
                     // Not a finished step: the function has not returned.
                     return Ok(Some(self.stop_info(tid, StopReason::Interrupt, 0)));
+                }
+                // Back where the function was called from, with nothing
+                // of it left on the stack. On x86 the return address was
+                // on the stack itself, and is off it now.
+                let above = raw[regs::SP] >= trace.floor + cfg!(target_arch = "x86_64") as u64;
+                if trace.steps > 1 && trace.home == Some(pc) && above {
+                    return Ok(Some(self.stop_info(tid, StopReason::Trap, 0)));
                 }
                 trace.floor
             }

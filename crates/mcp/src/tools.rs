@@ -248,6 +248,11 @@ const TOOLS: &[Tool] = &[
         params: &[PID, ("address", "string", ADDRESS, true)],
     },
     Tool {
+        name: "diagnostics",
+        about: "What the debugger can tell about its own workings, for reporting a fault in the debugger itself rather than studying a program: what passed between it and Android about apps that do not respond (whether Android asked, and what it was answered), and, with pid, the instructions the latest step out of that process went through.",
+        params: &[("pid", "integer", "An attached process whose latest step out to show", false)],
+    },
+    Tool {
         name: "patches",
         about: "List the memory changes made with write_memory that are still in place, with the original bytes and the bytes there now.",
         params: &[PID],
@@ -703,6 +708,7 @@ impl Server {
             "strings" => self.strings(args),
             "find_references" => self.find_references(args),
             "decompile" => self.decompile(args),
+            "diagnostics" => self.diagnostics(args),
             "patches" => self.patches(args),
             "revert_patch" => self.revert_patch(args),
             "value_search" => self.value_search(args),
@@ -1330,6 +1336,37 @@ impl Server {
         Ok(out)
     }
 
+    fn diagnostics(&mut self, args: &Value) -> Outcome {
+        let pid = number(args, "pid")?.map(|pid| pid as i32);
+        let Reply::Diagnostics { patience, followed } = self.ask(Command::Diagnostics { pid })?
+        else {
+            return Err("unexpected reply".into());
+        };
+        let mut out = String::from(
+            "Between the debugger and Android, about apps that do not respond (oldest first):\n",
+        );
+        for line in &patience {
+            let _ = writeln!(out, "  {line}");
+        }
+        let Some(pid) = pid else {
+            return Ok(out);
+        };
+        if followed.is_empty() {
+            let _ = write!(out, "\nNo step out of process {pid} has been followed.");
+            return Ok(out);
+        }
+        let places = self.locate(pid, &followed)?;
+        let _ = writeln!(
+            out,
+            "\nThe last {} instructions the latest step out of process {pid} went through:",
+            followed.len()
+        );
+        for (addr, place) in followed.iter().zip(places) {
+            let _ = writeln!(out, "  {}  {}", hex(*addr), place.unwrap_or_default());
+        }
+        Ok(out)
+    }
+
     fn registers(&mut self, args: &Value) -> Outcome {
         let pid = pid(args)?;
         let tid = self.tid(pid, args)?;
@@ -1355,8 +1392,10 @@ impl Server {
             } else {
                 let _ = write!(out, "{:>8} = {:#018x}", register.name, register.value);
             }
-            // Small numbers that happen to be mapped low are not worth naming.
-            if let Some(place) = place.filter(|_| register.value > 0xffff) {
+            // Small numbers that happen to be mapped low are not worth
+            // naming, and the flags are not an address at all.
+            let flags = matches!(register.name.as_str(), "pstate" | "cpsr" | "eflags");
+            if let Some(place) = place.filter(|_| register.value > 0xffff && !flags) {
                 let _ = write!(out, "  -> {place}");
             }
             out.push('\n');

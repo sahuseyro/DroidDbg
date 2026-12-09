@@ -456,15 +456,17 @@ fn step_out_stops_in_the_caller() {
     // Step into a call, then ask to be taken back out of it.
     let (call, insn) = step_to(&session, pid, InstructionKind::Call);
     let sp = session.regs(pid).unwrap().sp;
-    session.step(pid).unwrap();
-    session.step_out(pid).unwrap();
+    let entry = session.step(pid).unwrap().pc;
+    session.step_out(pid, true).unwrap();
     let stop = next_stop(&rx);
     assert_eq!(stop.reason, StopReason::Trap);
     assert_eq!(stop.pc, call + insn.len as u64);
     assert_eq!(session.regs(pid).unwrap().sp, sp);
+    // The way it went is kept, from the function's first instruction on.
+    assert_eq!(session.followed().unwrap().first(), Some(&entry));
 
     // Interrupting a step-out that cannot finish leaves the target stopped.
-    session.step_out(pid).unwrap();
+    session.step_out(pid, false).unwrap();
     session.interrupt().unwrap();
     assert!(session.threads().unwrap()[0].stopped);
 }
@@ -522,17 +524,23 @@ fn step_out_of_a_function_that_was_jumped_to_ends_in_the_caller_of_the_first() {
 
     session.run_to(at("inner")).unwrap();
     assert_eq!(next_stop(&rx).pc, at("inner"));
-    session.step_out(pid).unwrap();
+    session.step_out(pid, false).unwrap();
     let stop = next_stop(&rx);
     assert_eq!(stop.reason, StopReason::Trap);
     let main = at("main");
     assert!((main..main + 64).contains(&stop.pc), "{:#x}", stop.pc);
+    // Told that it stands on the first instruction, it ends the same.
+    session.run_to(at("inner")).unwrap();
+    next_stop(&rx);
+    session.step_out(pid, true).unwrap();
+    let told = next_stop(&rx);
+    assert_eq!((told.reason, told.pc), (StopReason::Trap, stop.pc));
     // And from a few instructions in, where it has made room for itself.
     session.run_to(at("inner")).unwrap();
     next_stop(&rx);
     session.step(pid).unwrap();
     session.step(pid).unwrap();
-    session.step_out(pid).unwrap();
+    session.step_out(pid, false).unwrap();
     let again = next_stop(&rx);
     assert_eq!((again.reason, again.pc), (StopReason::Trap, stop.pc));
 }

@@ -134,6 +134,7 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `scan_refine` | `pid`, `filter`, `max` (200) | the value, for `equal` | `scan_set`, values in payload |
 | `scan_clear` | `pid` | | `done` |
 | `trace_syscalls` | `pid`, `enabled`, `only` ([]) | | `done` |
+| `diagnostics` | `pid` (none) | | `diagnostics`: `patience`, lines on what passed between the daemon and Android about apps that do not respond; `followed`, the addresses of the last instructions the latest `step_out` of `pid` went through |
 
 `read_mem` returns fewer bytes than asked when the range runs into unmapped
 memory, and fails with `memory_fault` only if the first byte is unreadable.

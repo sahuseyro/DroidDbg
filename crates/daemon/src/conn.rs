@@ -715,7 +715,12 @@ impl Conn {
                 None => plain(Reply::Done {}),
             },
             Command::StepOut { pid, tid } => {
-                self.session(pid)?.step_out(tid)?;
+                let pc = self.session(pid)?.regs(tid)?.pc;
+                let at_entry = self
+                    .symbols
+                    .process(pid)
+                    .is_ok_and(|mut process| process.name(pc).is_some_and(|s| s.offset == 0));
+                self.session(pid)?.step_out(tid, at_entry)?;
                 plain(Reply::Done {})
             }
             Command::RunTo { pid, addr } => {
@@ -845,6 +850,16 @@ impl Conn {
                 plain(Reply::Done {})
             }
             Command::Decompile { pid, addr } => self.decompile(pid, addr),
+            Command::Diagnostics { pid } => {
+                let followed = pid
+                    .and_then(|pid| self.sessions.get(&pid))
+                    .and_then(|session| session.followed().ok())
+                    .unwrap_or_default();
+                plain(Reply::Diagnostics {
+                    patience: anr::report(),
+                    followed,
+                })
+            }
         }
     }
 }
