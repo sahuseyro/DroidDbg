@@ -446,7 +446,17 @@ struct Trace {
     tid: i32,
     /// Running to the return of a call; `pump` reports when it is back.
     in_call: bool,
+    /// The stack pointer when the step-out was asked for. The function
+    /// keeps what is its own below this.
+    floor: u64,
+    /// Instructions stepped so far.
+    steps: u32,
 }
+
+/// The most instructions a step-out follows before it gives up. All the
+/// while the target stands still but for the one thread, so a function
+/// that never returns, such as a thread's main loop, has to end somewhere.
+const TRACE_STEPS: u32 = 200_000;
 
 struct Engine {
     pid: i32,
@@ -761,13 +771,14 @@ impl Engine {
             }
             Cmd::StepOut(tid, reply) => {
                 self.end_stepping();
-                let result = self.stopped_tracee(tid).map(|_| ());
-                if result.is_ok() {
+                let result = self.raw_regs(tid).map(|raw| {
                     self.trace = Some(Trace {
                         tid,
                         in_call: false,
+                        floor: raw[regs::SP],
+                        steps: 0,
                     });
-                }
+                });
                 let _ = reply.send(result);
             }
             Cmd::RunTo(addr, reply) => {
@@ -1540,6 +1551,7 @@ impl Engine {
             Some(Trace {
                 tid,
                 in_call: false,
+                ..
             }) => tid,
             _ => return Flow::Run,
         };
@@ -1583,19 +1595,57 @@ impl Engine {
             // Nothing readable here to step through.
             return Ok(Some(self.stop_info(tid, StopReason::Trap, 0)));
         };
+        let floor = match &mut self.trace {
+            Some(trace) => {
+                trace.steps += 1;
+                if trace.steps > TRACE_STEPS {
+                    // Not a finished step: the function has not returned.
+                    return Ok(Some(self.stop_info(tid, StopReason::Interrupt, 0)));
+                }
+                trace.floor
+            }
+            None => 0,
+        };
+        let next = pc + insn.len as u64;
         match insn.kind {
-            InstructionKind::Return => self.step(tid).map(Some),
+            InstructionKind::Return => {
+                let stop = self.step(tid)?;
+                // One made on a condition that did not hold has only gone
+                // on to the next instruction, and the function with it.
+                let stayed = stop.reason == StopReason::Trap && stop.pc & !1 == next;
+                Ok((!stayed).then_some(stop))
+            }
             _ if run => {
                 let condition = Condition {
                     tid: Some(tid),
                     min_sp: raw[regs::SP],
                 };
-                self.set_temporary(pc + insn.len as u64 + thumb as u64, condition)?;
+                self.set_temporary(next + thumb as u64, condition)?;
                 if let Some(trace) = &mut self.trace {
                     trace.in_call = true;
                 }
                 self.resume_all();
                 Ok(None)
+            }
+            // Older 32-bit code also returns with the address taken off
+            // the stack into a register and jumped to. That looks like a
+            // jump to another function, which the step-out follows, but
+            // for where it lands: just after a call, with nothing of the
+            // function left on the stack.
+            InstructionKind::Jump if self.narrow && insn.text.starts_with("bx") => {
+                let stop = self.step(tid)?;
+                if stop.reason != StopReason::Trap {
+                    return Ok(Some(stop));
+                }
+                let raw = self.raw_regs(tid)?;
+                let back = raw[regs::PC] | self.in_thumb(&raw) as u64;
+                let mem = ProcMem::open(self.pid, false).ok();
+                let read = |addr: u64, buf: &mut [u8]| {
+                    mem.as_ref()
+                        .is_some_and(|mem| mem.read(addr, buf).ok() == Some(buf.len()))
+                };
+                let returned = raw[regs::SP] >= floor && arm32::follows_call(back, &read);
+                Ok(returned.then_some(stop))
             }
             _ => {
                 let stop = self.step(tid)?;

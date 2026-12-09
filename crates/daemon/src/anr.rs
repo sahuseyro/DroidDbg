@@ -53,6 +53,7 @@ fn monitor() -> Option<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map_err(|e| eprintln!("droiddbgd: cannot ask Android to wait for stopped apps: {e}"))
         .ok()?;
     let (mut input, output) = (child.stdin.take()?, child.stdout.take()?);
     std::thread::spawn(move || {
@@ -60,6 +61,11 @@ fn monitor() -> Option<Child> {
         for line in BufReader::new(output).lines() {
             let Ok(line) = line else { break };
             if let Some(answer) = heard.answer(&line, &held_here) {
+                eprintln!(
+                    "droiddbgd: Android asked about {}: answered {}",
+                    heard.process,
+                    if answer == "w" { "wait" } else { "carry on" }
+                );
                 if writeln!(input, "{answer}")
                     .and_then(|_| input.flush())
                     .is_err()
@@ -74,7 +80,6 @@ fn monitor() -> Option<Child> {
 
 /// Whether a process called `name` is stopped and started by this one.
 fn held_here(name: &str) -> bool {
-    let me = std::process::id().to_string();
     let Ok(processes) = std::fs::read_dir("/proc") else {
         return false;
     };
@@ -87,9 +92,18 @@ fn held_here(name: &str) -> bool {
                 status
                     .lines()
                     .filter_map(|line| line.strip_prefix("TracerPid:"))
-                    .any(|tracer| tracer.trim() == me)
+                    .any(|tracer| is_thread_here(tracer.trim()))
             })
     })
+}
+
+/// Whether `tid` is a thread of this process. What the kernel names as a
+/// process's tracer is the one thread that attached to it, and each debug
+/// session has a thread of its own for that.
+fn is_thread_here(tid: &str) -> bool {
+    tid != "0"
+        && tid.bytes().all(|b| b.is_ascii_digit())
+        && std::path::Path::new("/proc/self/task").join(tid).exists()
 }
 
 /// What the monitor has said since it last wanted an answer.
@@ -129,6 +143,25 @@ impl Heard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_a_session_is_attached_to_counts_as_held() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!held_here("sleep"));
+        let session =
+            droiddbg_core::debug::Session::attach(child.id() as i32, Box::new(|_| {})).unwrap();
+        assert!(held_here("sleep"));
+        assert!(!held_here("no-such-program"));
+        session.detach().unwrap();
+        assert!(!held_here("sleep"));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn only_an_app_held_here_is_waited_for() {

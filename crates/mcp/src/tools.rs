@@ -1535,12 +1535,25 @@ impl Server {
                             .targets
                             .get(&pid)
                             .and_then(|t| t.stop.as_ref())
-                            .map(|s| s.tid);
-                        if let Some(other) = other {
-                            let whose = if other == tid {
-                                "something else stopped it first".to_string()
-                            } else {
+                            .map(|s| (s.tid, s.reason));
+                        if other.is_none() && kind == "out" {
+                            last.push_str(
+                                "\nUntil the function returns, the thread is followed through it \
+                                 one instruction at a time while the other threads are held \
+                                 still, so the app is as good as stopped meanwhile; only calls \
+                                 the function makes run freely. After 200000 instructions \
+                                 without a return the step out gives up by itself.",
+                            );
+                        }
+                        if let Some((other, reason)) = other {
+                            let whose = if other != tid {
                                 format!("thread {other} stopped first")
+                            } else if reason == StopReason::Interrupt && kind == "out" {
+                                "the function did not return within 200000 instructions, as \
+                                 one that loops for as long as its thread lives never does"
+                                    .to_string()
+                            } else {
+                                "something else stopped it first".to_string()
                             };
                             let _ = write!(
                                 last,

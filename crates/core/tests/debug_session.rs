@@ -469,6 +469,74 @@ fn step_out_stops_in_the_caller() {
     assert!(session.threads().unwrap()[0].stopped);
 }
 
+/// A program built for the test from `source`, running, and where its
+/// functions are. `None` where there is no C compiler to build it with.
+fn compiled(name: &str, source: &str) -> Option<(Target, impl Fn(&str) -> u64)> {
+    let dir = std::env::temp_dir().join(format!("droiddbg-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (code, program) = (dir.join("test.c"), dir.join("test"));
+    std::fs::write(&code, source).unwrap();
+    let built = Command::new("cc")
+        .args(["-O2", "-static", "-fno-pie", "-no-pie", "-o"])
+        .arg(&program)
+        .arg(&code)
+        .status();
+    if !built.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: no C compiler that builds a static program");
+        return None;
+    }
+    let names = Command::new("nm").arg(&program).output().unwrap().stdout;
+    let names = String::from_utf8(names).unwrap();
+    let child = Command::new(&program).stdin(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = std::fs::remove_dir_all(&dir);
+    let at = move |function: &str| {
+        names
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let addr = u64::from_str_radix(words.next()?, 16).ok()?;
+                (words.nth(1)? == function).then_some(addr)
+            })
+            .next()
+            .unwrap_or_else(|| panic!("no function {function}"))
+    };
+    Some((Target(child), at))
+}
+
+#[test]
+fn step_out_of_a_function_that_was_jumped_to_ends_in_the_caller_of_the_first() {
+    // `outer` ends by jumping to `inner` rather than calling it, so that
+    // `inner` returns straight to `main`.
+    let source = "
+        __attribute__((noinline)) int inner(int x) { volatile int y = x; return y + 1; }
+        __attribute__((noinline)) int outer(int x) { return inner(x + 1); }
+        int main(void) { volatile int sum = 0; for (;;) sum += outer(sum); }
+    ";
+    let Some((target, at)) = compiled("tail", source) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    session.run_to(at("inner")).unwrap();
+    assert_eq!(next_stop(&rx).pc, at("inner"));
+    session.step_out(pid).unwrap();
+    let stop = next_stop(&rx);
+    assert_eq!(stop.reason, StopReason::Trap);
+    let main = at("main");
+    assert!((main..main + 64).contains(&stop.pc), "{:#x}", stop.pc);
+    // And from a few instructions in, where it has made room for itself.
+    session.run_to(at("inner")).unwrap();
+    next_stop(&rx);
+    session.step(pid).unwrap();
+    session.step(pid).unwrap();
+    session.step_out(pid).unwrap();
+    let again = next_stop(&rx);
+    assert_eq!((again.reason, again.pc), (StopReason::Trap, stop.pc));
+}
+
 #[test]
 fn registers_can_be_changed() {
     let target = Target::spawn();

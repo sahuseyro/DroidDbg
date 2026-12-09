@@ -376,7 +376,9 @@ reading its response.
   for one of them. For any other instruction the reply is `stopped`; for
   these two it is `done` and a `stopped` event follows. `run_to` runs until the given thread
   reaches `addr`. `step_out` runs until the current function returns, by
-  stepping over everything up to and including its return instruction.
+  stepping over everything up to and including its return instruction;
+  a function that has not returned after 200000 instructions is given
+  up on, with a stop of reason `interrupt`.
   All three end early, with the usual event, if a breakpoint or a signal
   stops the target first, and `interrupt` cancels them.
 - Watchpoints use the processor's debug registers, so there are at most

@@ -37,11 +37,36 @@ fn classify(text: &str) -> InstructionKind {
     let (mnemonic, operands) = text.split_once(' ').unwrap_or((text, ""));
     // Thumb marks the width of some instructions: `b.w`, `bl.w`.
     let mnemonic = mnemonic.split('.').next().unwrap_or(mnemonic);
+    // A call or a return made on a condition is one still: `blne`, and
+    // `bxls lr`, which is how the functions that make system calls come
+    // back. Only these are looked at, since `bls` is a jump on a
+    // condition and not a call on one.
+    let mnemonic = match mnemonic
+        .len()
+        .checked_sub(2)
+        .map(|at| mnemonic.split_at(at))
+    {
+        Some((plain, condition))
+            if CONDITIONS.contains(&condition)
+                && matches!(
+                    plain,
+                    "bl" | "blx" | "bx" | "pop" | "ldm" | "ldmia" | "mov" | "ldr"
+                ) =>
+        {
+            plain
+        }
+        _ => mnemonic,
+    };
     let loads_pc = operands.split(['{', ',', ' ', '}']).any(|r| r == "pc");
+    let into_pc = operands.trim_start().starts_with("pc,");
     match mnemonic {
         "bl" | "blx" => InstructionKind::Call,
         "bx" if operands.trim() == "lr" => InstructionKind::Return,
+        "mov" if into_pc && operands.trim_end().ends_with("lr") => InstructionKind::Return,
+        // The one register a function saved, taken back off the stack.
+        "ldr" if into_pc && operands.contains("[sp]") => InstructionKind::Return,
         "b" | "bx" | "tbb" | "tbh" => InstructionKind::Jump,
+        "mov" | "ldr" if into_pc => InstructionKind::Jump,
         "cbz" | "cbnz" => InstructionKind::Branch,
         // How a function that saved lr comes back.
         "pop" | "ldm" | "ldmia" if loads_pc => InstructionKind::Return,
@@ -693,6 +718,29 @@ mod tests {
             None
         );
         assert_eq!(saved_at_start(Mode::Thumb, &thumb(&[0xb580, 0xbd80])), None);
+    }
+
+    #[test]
+    fn calls_and_returns_on_a_condition_are_calls_and_returns() {
+        let kind = |word: u32| {
+            let insn = decode(Mode::Arm, &word.to_le_bytes(), 0x1000);
+            (insn.kind, insn.text)
+        };
+        // bxls lr, popeq {r4, pc}, mov pc, lr, ldr pc, [sp], #4.
+        for word in [0x912f_ff1e, 0x08bd_8010, 0xe1a0_f00e, 0xe49d_f004] {
+            assert_eq!(kind(word).0, InstructionKind::Return, "{:?}", kind(word));
+        }
+        // blne, blxne r3.
+        for word in [0x1b00_000a, 0x112f_ff33] {
+            assert_eq!(kind(word).0, InstructionKind::Call, "{:?}", kind(word));
+        }
+        // bls and ble only jump; bx r3 and ldr pc, [ip, #8]! go elsewhere.
+        for word in [0x9a00_0001, 0xda00_0001] {
+            assert_eq!(kind(word).0, InstructionKind::Branch, "{:?}", kind(word));
+        }
+        for word in [0xe12f_ff13, 0xe5bc_f008] {
+            assert_eq!(kind(word).0, InstructionKind::Jump, "{:?}", kind(word));
+        }
     }
 
     #[test]
