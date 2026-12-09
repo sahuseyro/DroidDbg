@@ -952,13 +952,16 @@ mod tests {
 
     #[test]
     fn work_that_does_not_end_or_dies_is_an_error() {
-        let limit = Duration::from_millis(200);
+        // Work that ends is given long: a copy that dies leaves a record
+        // of its memory behind first, which takes the longer the more
+        // the tests beside this one have had the process load.
+        let limit = Duration::from_secs(20);
         assert_eq!(apart(limit, || Ok("done".into())), Ok("done".into()));
         assert_eq!(apart(limit, || Err("no".into())), Err("no".into()));
         // More than a pipe holds at once.
         let long = "x".repeat(1 << 20);
         assert_eq!(apart(limit, || Ok(long.clone())), Ok(long.clone()));
-        let late = apart(limit, || loop {
+        let late = apart(Duration::from_millis(200), || loop {
             std::thread::sleep(Duration::from_secs(1));
         });
         assert!(late.unwrap_err().contains("did not finish"));
