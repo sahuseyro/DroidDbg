@@ -26,6 +26,7 @@ use droiddbg_proto::{
 };
 use libc::{c_int, c_long, pid_t};
 
+use crate::arm32;
 use crate::disasm::{self, Arch, Decoded};
 use crate::mem::ProcMem;
 pub use crate::spawn::Told;
@@ -161,6 +162,7 @@ impl Session {
     ) -> Result<Session> {
         Session::open(sink, move |engine| {
             engine.pid = spawn::catch(parent, wait, start, &*tell)?;
+            engine.narrow = cfg!(target_arch = "aarch64") && procfs::is_32bit(engine.pid);
             // It is left where it was recognised, in a stop.
             engine.threads.insert(engine.pid, Tracee::new(true));
             Ok(())
@@ -190,6 +192,7 @@ impl Session {
                     calls_since: Instant::now(),
                     quiet: 0,
                     mem: None,
+                    narrow: false,
                     sink,
                 };
                 let begun = begin(&mut engine).map(|()| engine.pid);
@@ -386,6 +389,8 @@ struct Breakpoint {
     temporary: Option<Condition>,
     /// The code the trap replaced, while the trap is in memory.
     saved: Option<Vec<u8>>,
+    /// In a 32-bit ARM target, whether the code there is Thumb.
+    thumb: bool,
 }
 
 /// Which arrivals at a temporary breakpoint end the step.
@@ -432,11 +437,51 @@ struct Engine {
     quiet: u32,
     /// The target's memory, kept open for reading paths while logging.
     mem: Option<ProcMem>,
+    /// Whether the target is a 32-bit ARM process, which a 64-bit Android
+    /// runs for apps built only for older phones. Its registers are half
+    /// as wide and its code is ARM or Thumb; an address given for a
+    /// breakpoint then says which by its lowest bit, as a pointer to a
+    /// function does.
+    narrow: bool,
     sink: EventSink,
 }
 
+/// A code address as given, split into where the code is and, for a 32-bit
+/// ARM target, whether it is Thumb code.
+fn code_at(narrow: bool, addr: u64) -> (u64, bool) {
+    if narrow {
+        (addr & !1, addr & 1 == 1)
+    } else {
+        (addr, false)
+    }
+}
+
+fn mode(thumb: bool) -> arm32::Mode {
+    if thumb {
+        arm32::Mode::Thumb
+    } else {
+        arm32::Mode::Arm
+    }
+}
+
 impl Engine {
+    /// The instruction that stands in for the one at `addr` while a
+    /// breakpoint is there; `code` is what is at `addr` now.
+    fn trap(&self, thumb: bool, code: &[u8]) -> &'static [u8] {
+        if self.narrow {
+            arm32::trap(mode(thumb), code)
+        } else {
+            Arch::NATIVE.trap()
+        }
+    }
+
+    /// Whether the thread whose registers are `raw` runs Thumb code.
+    fn in_thumb(&self, raw: &[u64; regs::WORDS]) -> bool {
+        self.narrow && raw[regs::narrow::CPSR] & regs::narrow::THUMB != 0
+    }
+
     fn attach_all(&mut self) -> Result<()> {
+        self.narrow = cfg!(target_arch = "aarch64") && procfs::is_32bit(self.pid);
         // Threads can be created while we attach; rescan until a pass finds
         // nothing new.
         loop {
@@ -586,6 +631,13 @@ impl Engine {
     }
 
     fn trace_syscalls(&mut self, enabled: bool, only: Vec<String>) -> Result<()> {
+        if self.narrow && enabled {
+            return Err(Error::BadRequest(
+                "system calls of a 32-bit process cannot be logged yet: they are numbered \
+                 differently"
+                    .into(),
+            ));
+        }
         if let Some(unknown) = only.iter().find(|n| syscalls::number(n).is_none()) {
             return Err(Error::BadRequest(format!(
                 "no system call is named {unknown}"
@@ -1001,21 +1053,25 @@ impl Engine {
     /// Writes the trap for the breakpoint at `addr`, keeping what it
     /// replaces. A breakpoint whose page has gone away stays unarmed.
     fn arm(&mut self, addr: u64) {
-        let trap = Arch::NATIVE.trap();
-        let Some(breakpoint) = self.breakpoints.get_mut(&addr) else {
+        let Some(breakpoint) = self.breakpoints.get(&addr) else {
             return;
         };
         if breakpoint.saved.is_some() {
             return;
         }
+        let thumb = breakpoint.thumb;
         let Ok(mem) = ProcMem::open(self.pid, true) else {
             return;
         };
-        let mut original = vec![0u8; trap.len()];
-        if mem.read(addr, &mut original).ok() == Some(trap.len())
-            && mem.write(addr, trap).ok() == Some(trap.len())
-        {
-            breakpoint.saved = Some(original);
+        // How long the trap is can depend on what it replaces.
+        let mut original = vec![0u8; 4];
+        let seen = mem.read(addr, &mut original).unwrap_or(0);
+        let trap = self.trap(thumb, &original[..seen]);
+        original.truncate(trap.len());
+        if seen >= trap.len() && mem.write(addr, trap).ok() == Some(trap.len()) {
+            if let Some(breakpoint) = self.breakpoints.get_mut(&addr) {
+                breakpoint.saved = Some(original);
+            }
         }
     }
 
@@ -1045,7 +1101,13 @@ impl Engine {
 
     /// Fails unless an instruction can be read at `addr`.
     fn check_code(&self, addr: u64) -> Result<()> {
-        let mut probe = vec![0u8; Arch::NATIVE.trap().len()];
+        // The shortest instruction of the target, or of the trap for it.
+        let shortest = if self.narrow {
+            2
+        } else {
+            Arch::NATIVE.trap().len()
+        };
+        let mut probe = vec![0u8; shortest];
         match ProcMem::open(self.pid, false)?.read(addr, &mut probe) {
             Ok(n) if n == probe.len() => Ok(()),
             _ => Err(Error::MemoryFault { addr }),
@@ -1072,6 +1134,7 @@ impl Engine {
     }
 
     fn set_breakpoint(&mut self, addr: u64) -> Result<()> {
+        let (addr, thumb) = code_at(self.narrow, addr);
         self.check_code(addr)?;
         let running = self.threads.values().any(|t| !t.stopped);
         let mut armed = false;
@@ -1080,6 +1143,7 @@ impl Engine {
                 user: false,
                 temporary: None,
                 saved: None,
+                thumb,
             });
             let was_user = std::mem::replace(&mut breakpoint.user, true);
             // Readable code is not always writable: a shared mapping, such
@@ -1107,6 +1171,7 @@ impl Engine {
     }
 
     fn remove_breakpoint(&mut self, addr: u64) -> Result<()> {
+        let (addr, _) = code_at(self.narrow, addr);
         if !self.breakpoints.get(&addr).is_some_and(|b| b.user) {
             return Err(Error::BadRequest(format!("no breakpoint at {addr:#x}")));
         }
@@ -1125,6 +1190,7 @@ impl Engine {
     /// Sets the breakpoint a step or run-to stops at. Only called while
     /// the target is stopped.
     fn set_temporary(&mut self, addr: u64, condition: Condition) -> Result<()> {
+        let (addr, thumb) = code_at(self.narrow, addr);
         self.check_code(addr)?;
         self.breakpoints
             .entry(addr)
@@ -1132,6 +1198,7 @@ impl Engine {
                 user: false,
                 temporary: None,
                 saved: None,
+                thumb,
             })
             .temporary = Some(condition);
         Ok(())
@@ -1319,10 +1386,28 @@ impl Engine {
     }
 
     fn set_reg(&mut self, tid: i32, name: &str, value: u64) -> Result<Registers> {
-        let index = regs::index(name)
+        let index = if self.narrow {
+            regs::narrow::index(name)
+        } else {
+            regs::index(name)
+        };
+        let index = index
             .ok_or_else(|| Error::BadRequest(format!("there is no register called {name}")))?;
+        if self.narrow && value > u32::MAX as u64 {
+            return Err(Error::BadRequest(format!(
+                "{value:#x} does not fit a register of a 32-bit process"
+            )));
+        }
         let mut raw = self.raw_regs(tid)?;
         raw[index] = value;
+        if self.narrow && index == regs::PC {
+            // Going to an odd address is how this processor enters Thumb
+            // code; the program counter itself is always even.
+            raw[regs::PC] = value & !1;
+            if value & 1 == 1 {
+                raw[regs::narrow::CPSR] |= regs::narrow::THUMB;
+            }
+        }
         self.write_regs(tid, &mut raw)?;
         self.regs(tid)
     }
@@ -1347,12 +1432,18 @@ impl Engine {
     /// The instruction at `addr`, if its bytes can be read, and whether it
     /// is one to run to its end instead of stepping: a call, or a system
     /// call, which may wait for a thread that a step would hold still.
-    fn instruction_at(&self, addr: u64) -> Option<(Decoded, bool)> {
+    fn instruction_at(&self, addr: u64, thumb: bool) -> Option<(Decoded, bool)> {
         let mut bytes = vec![0u8; Arch::NATIVE.max_len()];
         let n = ProcMem::open(self.pid, false)
             .ok()?
             .read(addr, &mut bytes)
             .ok()?;
+        if self.narrow {
+            let insn = arm32::decode(mode(thumb), &bytes[..n], addr);
+            let run =
+                insn.kind == InstructionKind::Call || arm32::is_syscall(mode(thumb), &bytes[..n]);
+            return Some((insn, run));
+        }
         let insn = disasm::decode(Arch::NATIVE, &bytes[..n], addr);
         let run =
             insn.kind == InstructionKind::Call || disasm::is_syscall(Arch::NATIVE, &bytes[..n]);
@@ -1364,13 +1455,15 @@ impl Engine {
     fn step_over(&mut self, tid: i32) -> Result<Option<StopInfo>> {
         let raw = self.raw_regs(tid)?;
         let pc = raw[regs::PC];
-        match self.instruction_at(pc) {
+        let thumb = self.in_thumb(&raw);
+        match self.instruction_at(pc, thumb) {
             Some((insn, true)) => {
                 let condition = Condition {
                     tid: Some(tid),
                     min_sp: raw[regs::SP],
                 };
-                self.set_temporary(pc + insn.len as u64, condition)?;
+                // The call comes back to code of the kind it was made from.
+                self.set_temporary(pc + insn.len as u64 + thumb as u64, condition)?;
                 self.resume_all();
                 Ok(None)
             }
@@ -1422,7 +1515,8 @@ impl Engine {
     fn trace_step(&mut self, tid: i32) -> Result<Option<StopInfo>> {
         let raw = self.raw_regs(tid)?;
         let pc = raw[regs::PC];
-        let Some((insn, run)) = self.instruction_at(pc) else {
+        let thumb = self.in_thumb(&raw);
+        let Some((insn, run)) = self.instruction_at(pc, thumb) else {
             // Nothing readable here to step through.
             return Ok(Some(self.stop_info(tid, StopReason::Trap, 0)));
         };
@@ -1433,7 +1527,7 @@ impl Engine {
                     tid: Some(tid),
                     min_sp: raw[regs::SP],
                 };
-                self.set_temporary(pc + insn.len as u64, condition)?;
+                self.set_temporary(pc + insn.len as u64 + thumb as u64, condition)?;
                 if let Some(trace) = &mut self.trace {
                     trace.in_call = true;
                 }
@@ -1459,6 +1553,28 @@ impl Engine {
     /// The register words of a stopped thread, as the kernel lays them out.
     fn raw_regs(&mut self, tid: i32) -> Result<[u64; regs::WORDS]> {
         self.stopped_tracee(tid)?;
+        if self.narrow {
+            // The kernel gives a 32-bit thread's registers in their own
+            // layout, whoever asks.
+            let mut kernel = [0u32; regs::narrow::KERNEL_WORDS];
+            let mut iov = libc::iovec {
+                iov_base: kernel.as_mut_ptr().cast(),
+                iov_len: std::mem::size_of_val(&kernel),
+            };
+            ptrace(
+                PTRACE_GETREGSET,
+                tid,
+                NT_PRSTATUS,
+                &mut iov as *mut _ as usize,
+            )
+            .map_err(|e| Error::from_io("read registers", tid, e))?;
+            if iov.iov_len != std::mem::size_of_val(&kernel) {
+                return Err(Error::BadRequest(format!(
+                    "thread {tid} does not have the registers of a 32-bit one"
+                )));
+            }
+            return Ok(regs::narrow::to_raw(&kernel));
+        }
         let mut raw = [0u64; regs::WORDS];
         let mut iov = libc::iovec {
             iov_base: raw.as_mut_ptr().cast(),
@@ -1476,9 +1592,17 @@ impl Engine {
 
     fn write_regs(&mut self, tid: i32, raw: &mut [u64; regs::WORDS]) -> Result<()> {
         self.stopped_tracee(tid)?;
-        let mut iov = libc::iovec {
-            iov_base: raw.as_mut_ptr().cast(),
-            iov_len: std::mem::size_of_val(raw),
+        let mut kernel = regs::narrow::to_kernel(raw);
+        let mut iov = if self.narrow {
+            libc::iovec {
+                iov_base: kernel.as_mut_ptr().cast(),
+                iov_len: std::mem::size_of_val(&kernel),
+            }
+        } else {
+            libc::iovec {
+                iov_base: raw.as_mut_ptr().cast(),
+                iov_len: std::mem::size_of_val(raw),
+            }
         };
         ptrace(
             PTRACE_SETREGSET,
@@ -1491,7 +1615,12 @@ impl Engine {
     }
 
     fn regs(&mut self, tid: i32) -> Result<Registers> {
-        Ok(regs::from_raw(&self.raw_regs(tid)?))
+        let raw = self.raw_regs(tid)?;
+        Ok(if self.narrow {
+            regs::narrow::from_raw(&raw)
+        } else {
+            regs::from_raw(&raw)
+        })
     }
 
     fn pc(&mut self, tid: i32) -> u64 {
@@ -1501,7 +1630,10 @@ impl Engine {
     /// Executes one instruction on `tid`. An atomic sequence counts as one:
     /// it cannot be stepped through, so it is run to wherever it leaves.
     fn step(&mut self, tid: i32) -> Result<StopInfo> {
-        let planted = self.atomic_exits(tid).and_then(|exits| self.plant(&exits));
+        let thumb = self.raw_regs(tid).is_ok_and(|raw| self.in_thumb(&raw));
+        let planted = self
+            .atomic_exits(tid)
+            .and_then(|exits| self.plant(&exits, thumb));
         let request = if planted.is_some() {
             PTRACE_CONT
         } else {
@@ -1517,25 +1649,31 @@ impl Engine {
     /// Where the atomic sequence `tid` is about to enter can leave, if it
     /// is about to enter one.
     fn atomic_exits(&mut self, tid: i32) -> Option<Vec<u64>> {
-        let pc = self.raw_regs(tid).ok()?[regs::PC];
+        let raw = self.raw_regs(tid).ok()?;
+        let pc = raw[regs::PC];
         let mut bytes = vec![0u8; disasm::ATOMIC_SEQUENCE_BYTES];
         let n = ProcMem::open(self.pid, false)
             .ok()?
             .read(pc, &mut bytes)
             .ok()?;
+        if self.narrow {
+            let mode = mode(self.in_thumb(&raw));
+            return arm32::atomic_sequence_exits(mode, &bytes[..n], pc);
+        }
         disasm::atomic_sequence_exits(Arch::NATIVE, &bytes[..n], pc)
     }
 
     /// Writes a trap at each address for the length of one step and
     /// returns the code they replace, or `None` if not all could be written.
-    fn plant(&self, addrs: &[u64]) -> Option<Vec<(u64, Vec<u8>)>> {
-        let trap = Arch::NATIVE.trap();
+    fn plant(&self, addrs: &[u64], thumb: bool) -> Option<Vec<(u64, Vec<u8>)>> {
         let mem = ProcMem::open(self.pid, true).ok()?;
         let mut planted = Vec::new();
         for &addr in addrs {
-            let mut original = vec![0u8; trap.len()];
-            let written = mem.read(addr, &mut original).ok() == Some(trap.len())
-                && mem.write(addr, trap).ok() == Some(trap.len());
+            let mut original = vec![0u8; 4];
+            let seen = mem.read(addr, &mut original).unwrap_or(0);
+            let trap = self.trap(thumb, &original[..seen]);
+            original.truncate(trap.len());
+            let written = seen >= trap.len() && mem.write(addr, trap).ok() == Some(trap.len());
             if !written {
                 self.unplant(&planted);
                 return None;

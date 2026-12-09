@@ -8,7 +8,7 @@ use droiddbg_core::debug::Session;
 use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
 use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
-use droiddbg_core::symbols::Symbols;
+use droiddbg_core::symbols::{Process, Symbols};
 use droiddbg_core::{arm32, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
     guard, read_frame, write_frame, CodeMode, Command, ErrorCode, ErrorInfo, Event, Frame,
@@ -221,18 +221,15 @@ impl Conn {
         let arch = Arch::NATIVE;
         // A 32-bit process has code of its own kind, in one of two
         // encodings. Asked for, that one; else an odd address means Thumb,
-        // as it does to the processor; else what the function's symbol
-        // says; else Thumb, which is what compilers make for Android.
+        // as it does to the processor; else what a thread stopped there
+        // runs, the function's symbol says, or the bytes look like.
         let narrow = if procfs::is_32bit(pid) {
             let odd = addr & 1 == 1;
-            let mut by_symbol = || self.symbols.process(pid).ok()?.thumb_at(addr & !1);
             Some(match (mode, odd) {
                 (Some(CodeMode::Arm), _) => arm32::Mode::Arm,
                 (Some(CodeMode::Thumb), _) | (None, true) => arm32::Mode::Thumb,
-                (None, false) => match by_symbol() {
-                    Some(false) => arm32::Mode::Arm,
-                    _ => arm32::Mode::Thumb,
-                },
+                (None, false) if self.is_thumb(pid, addr) => arm32::Mode::Thumb,
+                (None, false) => arm32::Mode::Arm,
             })
         } else {
             None
@@ -367,6 +364,28 @@ impl Conn {
                 .iter()
                 .any(|r| r.executable() && (r.start..r.end).contains(&addr))
         };
+        if regs.arch == "arm" {
+            let lr = regs.values.iter().find(|r| r.name == "lr");
+            let mut lr = lr.map_or(0, |r| r.value);
+            // Once a function has made a call of its own, the link
+            // register points back into that function, not to its caller.
+            let function =
+                |process: &mut Process, addr: u64| process.name(addr).map(|s| (s.module, s.name));
+            let here = function(&mut process, regs.pc);
+            if here.is_some() && here == function(&mut process, lr & !1) {
+                lr = 0;
+            }
+            let max = (max as usize).clamp(1, MAX_FRAMES);
+            let frames = arm32::backtrace(regs.pc, regs.sp, lr, &read, &is_code, max)
+                .into_iter()
+                .map(|(pc, sp)| StackFrame {
+                    pc,
+                    sp,
+                    symbol: process.name(pc),
+                })
+                .collect();
+            return Ok((Reply::Frames { frames }, Vec::new()));
+        }
         let highest = regions.iter().map(|r| r.end).max().unwrap_or(u64::MAX);
         let target = unwind::Target {
             read: &read,
@@ -482,7 +501,6 @@ impl Conn {
     /// the 64-bit processes this debugger controls.
     fn supported(&self, cmd: &Command) -> Result<(), Fail> {
         let (pid, what) = match cmd {
-            Command::Attach { pid } => (*pid, "attaching to it"),
             Command::FindRefs { pid, .. } => (*pid, "searching its code for references"),
             Command::Decompile { pid, .. } => (*pid, "decompiling it"),
             _ => return Ok(()),
@@ -490,13 +508,48 @@ impl Conn {
         if procfs::is_32bit(pid) {
             return Err(Fail(
                 ErrorCode::BadRequest,
-                format!(
-                    "process {pid} is 32-bit: {what} is not supported yet. Its memory, \
-                     symbols, strings and disassembly can be read without attaching."
-                ),
+                format!("process {pid} is 32-bit: {what} is not supported yet"),
             ));
         }
         Ok(())
+    }
+
+    /// Whether the 32-bit ARM code at `addr` in `pid` is Thumb: what a
+    /// thread stopped right there runs, else what the symbol of its
+    /// function says, else what the bytes look like.
+    fn is_thumb(&mut self, pid: i32, addr: u64) -> bool {
+        const CPSR_THUMB: u64 = 1 << 5;
+        if let Some(session) = self.sessions.get(&pid) {
+            let stopped = session.threads().unwrap_or_default();
+            for thread in stopped.iter().filter(|t| t.stopped).take(256) {
+                let Ok(regs) = session.regs(thread.tid) else {
+                    continue;
+                };
+                if regs.pc == addr {
+                    let cpsr = regs.values.iter().find(|r| r.name == "cpsr");
+                    return cpsr.is_some_and(|r| r.value & CPSR_THUMB != 0);
+                }
+            }
+        }
+        let by_symbol = self
+            .symbols
+            .process(pid)
+            .ok()
+            .and_then(|mut process| process.thumb_at(addr));
+        if let Some(thumb) = by_symbol {
+            return thumb;
+        }
+        let code = self.read_code(pid, addr & !3, 16).unwrap_or_default();
+        arm32::guess(&code) == arm32::Mode::Thumb
+    }
+
+    /// A code address as the debug session wants it: for a 32-bit ARM
+    /// process, with the lowest bit saying whether the code is Thumb.
+    fn code_address(&mut self, pid: i32, addr: u64) -> u64 {
+        if !procfs::is_32bit(pid) || addr & 1 == 1 {
+            return addr;
+        }
+        addr | self.is_thumb(pid, addr) as u64
     }
 
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
@@ -597,17 +650,6 @@ impl Conn {
                 let session = launch::launch(&package, sink)
                     .map_err(|why| Fail(ErrorCode::BadRequest, why))?;
                 let pid = session.pid();
-                if procfs::is_32bit(pid) {
-                    // Letting go lets it start as if nothing had happened.
-                    let _ = session.detach();
-                    return Err(Fail(
-                        ErrorCode::BadRequest,
-                        format!(
-                            "{package} runs as a 32-bit process ({pid}), which cannot be \
-                             debugged yet; it was left to start on its own"
-                        ),
-                    ));
-                }
                 let threads = session.threads()?;
                 self.sessions.insert(pid, session);
                 plain(Reply::Launched { pid, threads })
@@ -671,12 +713,18 @@ impl Conn {
                 plain(Reply::Done {})
             }
             Command::RunTo { pid, addr } => {
+                self.session(pid)?;
+                let addr = self.code_address(pid, addr);
                 self.session(pid)?.run_to(addr)?;
                 plain(Reply::Done {})
             }
-            Command::SetBreakpoint { pid, addr } => plain(Reply::Breakpoints {
-                addrs: self.session(pid)?.set_breakpoint(addr)?,
-            }),
+            Command::SetBreakpoint { pid, addr } => {
+                self.session(pid)?;
+                let addr = self.code_address(pid, addr);
+                plain(Reply::Breakpoints {
+                    addrs: self.session(pid)?.set_breakpoint(addr)?,
+                })
+            }
             Command::RemoveBreakpoint { pid, addr } => plain(Reply::Breakpoints {
                 addrs: self.session(pid)?.remove_breakpoint(addr)?,
             }),

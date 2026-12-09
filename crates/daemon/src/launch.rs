@@ -40,20 +40,35 @@ fn opening_screen<'a>(answer: &'a str, package: &str) -> Option<&'a str> {
     })
 }
 
-/// The process apps for this processor are started from.
-fn zygote() -> Option<ProcessInfo> {
+/// Whether what the system says of a package makes it a 32-bit app: one
+/// whose own libraries are built for 32-bit ARM only. An app without
+/// libraries of its own runs as whatever the device prefers.
+fn is_narrow(dump: &str) -> bool {
+    dump.lines()
+        .filter_map(|line| line.trim().strip_prefix("primaryCpuAbi="))
+        .next()
+        .is_some_and(|abi| abi.starts_with("armeabi"))
+}
+
+/// The process apps are started from: the one for 64-bit apps, or with
+/// `narrow` the one for 32-bit apps.
+fn zygote(narrow: bool) -> Option<ProcessInfo> {
     let all = procfs::list_processes().ok()?;
     let named = |name: &str| {
         all.iter()
             .find(|process| process.ppid == 1 && process.cmdline == name)
             .cloned()
     };
+    let is_64 = |process: &ProcessInfo| {
+        std::fs::read_link(format!("/proc/{}/exe", process.pid))
+            .is_ok_and(|program| program.to_string_lossy().ends_with("64"))
+    };
+    if narrow {
+        // Beside one for 64-bit apps it is plainly called zygote.
+        return named("zygote").filter(|process| !is_64(process));
+    }
     // A system that runs apps of one word size only has but one.
-    named("zygote64").or_else(|| {
-        let only = named("zygote")?;
-        let program = std::fs::read_link(format!("/proc/{}/exe", only.pid)).ok()?;
-        program.to_string_lossy().ends_with("64").then_some(only)
-    })
+    named("zygote64").or_else(|| named("zygote").filter(is_64))
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -74,8 +89,12 @@ pub fn launch(package: &str, sink: EventSink) -> Result<Session, String> {
     let uid = std::fs::metadata(format!("/data/data/{package}"))
         .map(|data| data.uid())
         .map_err(|_| format!("no app called {package} is installed"))?;
-    let zygote =
-        zygote().ok_or("no process that starts 64-bit apps was found: is this Android?")?;
+    let narrow = is_narrow(&run(CMD, &["package", "dump", package]).unwrap_or_default());
+    let zygote = zygote(narrow).ok_or(if narrow {
+        "this is a 32-bit app, and no process that starts those was found"
+    } else {
+        "no process that starts 64-bit apps was found: is this Android?"
+    })?;
     let asked = run(
         CMD,
         &[
@@ -112,7 +131,18 @@ pub fn launch(package: &str, sink: EventSink) -> Result<Session, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_package, opening_screen};
+    use super::{is_narrow, is_package, opening_screen};
+
+    #[test]
+    fn an_app_with_32_bit_libraries_only_is_a_32_bit_app() {
+        let dump = "  Package [com.example.game] (1a2b3c):\n    userId=10234\n    \
+                    primaryCpuAbi=armeabi-v7a\n    secondaryCpuAbi=null\n";
+        assert!(is_narrow(dump));
+        assert!(!is_narrow("    primaryCpuAbi=arm64-v8a\n"));
+        // No libraries of its own, or nothing known: the usual kind.
+        assert!(!is_narrow("    primaryCpuAbi=null\n"));
+        assert!(!is_narrow(""));
+    }
 
     #[test]
     fn only_the_name_of_an_app_is_taken() {

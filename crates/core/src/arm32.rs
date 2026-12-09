@@ -281,9 +281,292 @@ pub fn start_before(mode: Mode, bytes: &[u8], addr: u64, before: usize) -> u64 {
     }
 }
 
+fn half(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32)
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Whether a Thumb instruction that starts with `first` is four bytes long.
+fn long_thumb(first: u32) -> bool {
+    matches!(first >> 11, 0b11101..=0b11111)
+}
+
+/// The instruction a software breakpoint replaces the one at the start of
+/// `code` with: an undefined one the kernel reports as a breakpoint. In
+/// Thumb code it is as long as what it replaces, so that a run of
+/// instructions made conditional together stays in step.
+pub fn trap(mode: Mode, code: &[u8]) -> &'static [u8] {
+    match mode {
+        Mode::Arm => &[0xf0, 0x01, 0xf0, 0xe7],
+        Mode::Thumb if half(code, 0).is_some_and(long_thumb) => &[0xf0, 0xf7, 0x00, 0xa0],
+        Mode::Thumb => &[0x01, 0xde],
+    }
+}
+
+/// Whether the instruction at the start of `bytes` enters the kernel.
+pub fn is_syscall(mode: Mode, bytes: &[u8]) -> bool {
+    match mode {
+        // svc, on any condition but "never".
+        Mode::Arm => {
+            word(bytes, 0).is_some_and(|w| w & 0x0f00_0000 == 0x0f00_0000 && w >> 28 != 15)
+        }
+        Mode::Thumb => half(bytes, 0).is_some_and(|h| h & 0xff00 == 0xdf00),
+    }
+}
+
+/// Which encoding code without a symbol is more likely in. Nearly every
+/// ARM instruction runs always, which its top four bits say; a run of
+/// Thumb instructions seldom has those bits in those places.
+pub fn guess(code: &[u8]) -> Mode {
+    let words = code.chunks_exact(4).take(4);
+    let total = words.len();
+    let always = words.filter(|w| w[3] >> 4 == 0xe).count();
+    if total > 0 && always * 4 >= total * 3 {
+        Mode::Arm
+    } else {
+        Mode::Thumb
+    }
+}
+
+/// Whether `addr`, as a pointer with its lowest bit saying Thumb, is where
+/// a call returns to: the instruction just before it is a call.
+pub fn follows_call(addr: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> bool {
+    let mut before = [0u8; 4];
+    let Some(start) = (addr & !1).checked_sub(4) else {
+        return false;
+    };
+    if !read(start, &mut before) {
+        return false;
+    }
+    if addr & 1 == 0 {
+        let word = u32::from_le_bytes(before);
+        // bl on a condition, blx to an address, blx to a register.
+        return (word & 0x0f00_0000 == 0x0b00_0000 && word >> 28 != 15)
+            || word & 0xfe00_0000 == 0xfa00_0000
+            || word & 0x0fff_fff0 == 0x012f_ff30;
+    }
+    let (first, second) = (
+        u16::from_le_bytes([before[0], before[1]]) as u32,
+        u16::from_le_bytes([before[2], before[3]]) as u32,
+    );
+    // bl or blx to an address, four bytes; blx to a register, two.
+    (first >> 11 == 0b11110 && second & 0xc000 == 0xc000) || second & 0xff87 == 0x4780
+}
+
+/// The calls a stopped 32-bit thread is inside, innermost first, each as
+/// where it runs and the stack pointer there. Beyond the innermost, which
+/// the registers give, these are the words on the stack that point to
+/// just after a call: 32-bit code has no chain of frames to follow, so a
+/// word left over from an earlier call can show up as one too many.
+pub fn backtrace(
+    pc: u64,
+    sp: u64,
+    lr: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+    is_code: &dyn Fn(u64) -> bool,
+    max: usize,
+) -> Vec<(u64, u64)> {
+    /// How far up the stack to look, in words.
+    const REACH: u64 = 4096;
+    let returns = |word: u64| is_code(word & !1) && follows_call(word, read);
+    let mut frames = vec![(pc, sp)];
+    if returns(lr) {
+        frames.push((lr & !1, sp));
+    }
+    for index in 0..REACH {
+        if frames.len() >= max {
+            break;
+        }
+        let at = sp + index * 4;
+        let mut word = [0u8; 4];
+        if !read(at, &mut word) {
+            break;
+        }
+        let word = u32::from_le_bytes(word) as u64;
+        // What the link register already gave is not given twice in a row.
+        if returns(word) && frames.last().map(|f| f.0) != Some(word & !1) {
+            frames.push((word & !1, at + 4));
+        }
+    }
+    frames.truncate(max.max(1));
+    frames
+}
+
+/// The longest load-exclusive to store-exclusive sequence looked for.
+const ATOMIC_SEQUENCE_MAX: usize = 16;
+
+/// How many bytes [`atomic_sequence_exits`] wants to see.
+pub const ATOMIC_SEQUENCE_BYTES: usize = (ATOMIC_SEQUENCE_MAX + 1) * 4;
+
+/// Whether the instruction at the start of `bytes` loads or stores
+/// exclusively: `Some(true)` for a load, `Some(false)` for a store.
+fn exclusive(mode: Mode, bytes: &[u8]) -> Option<bool> {
+    match mode {
+        Mode::Arm => {
+            let w = word(bytes, 0)?;
+            // ldrex and strex, and their byte, half and double forms.
+            match w & 0x0f90_0ff0 {
+                0x0190_0f90 => Some(true),
+                0x0180_0f90 => Some(false),
+                _ => None,
+            }
+        }
+        Mode::Thumb => {
+            let (first, second) = (half(bytes, 0)?, half(bytes, 2)?);
+            let sized = matches!((second >> 4) & 0xf, 4 | 5 | 7);
+            match first & 0xfff0 {
+                0xe850 => Some(true),
+                0xe840 => Some(false),
+                0xe8d0 if sized => Some(true),
+                0xe8c0 if sized => Some(false),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// If `bytes`, which start at `addr`, begin a load-exclusive to
+/// store-exclusive sequence, returns every address it can leave through:
+/// the instruction after the store, and where branches lead out of it.
+/// Such a sequence cannot be single-stepped: each step drops the
+/// reservation, the store fails and the code tries again for ever.
+pub fn atomic_sequence_exits(mode: Mode, bytes: &[u8], addr: u64) -> Option<Vec<u64>> {
+    if !exclusive(mode, bytes)? {
+        return None;
+    }
+    let mut targets = Vec::new();
+    let mut offset = decode(mode, bytes, addr).len as usize;
+    for _ in 0..ATOMIC_SEQUENCE_MAX {
+        let rest = bytes.get(offset..)?;
+        let at = addr + offset as u64;
+        let insn = decode(mode, rest, at);
+        if exclusive(mode, rest) == Some(false) {
+            let end = at + insn.len as u64;
+            let mut exits = vec![end];
+            for target in targets {
+                if !(addr..end).contains(&target) && !exits.contains(&target) {
+                    exits.push(target);
+                }
+            }
+            return Some(exits);
+        }
+        match insn.kind {
+            InstructionKind::Other => {}
+            InstructionKind::Branch => targets.push(insn.target?),
+            // Not a sequence a compiler writes; leave it to a plain step.
+            _ => return None,
+        }
+        offset += insn.len as usize;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_breakpoint_is_as_long_as_what_it_replaces() {
+        assert_eq!(trap(Mode::Arm, &[0; 4]).len(), 4);
+        // push {r7, lr} is two bytes; push.w {r4-r11, lr} is four.
+        assert_eq!(trap(Mode::Thumb, &[0x80, 0xb5]), &[0x01, 0xde]);
+        assert_eq!(trap(Mode::Thumb, &[0x2d, 0xe9, 0xf0, 0x4f]).len(), 4);
+    }
+
+    #[test]
+    fn system_calls_and_encodings_are_told_apart() {
+        // svc 0 in each encoding.
+        assert!(is_syscall(Mode::Arm, &0xef00_0000u32.to_le_bytes()));
+        assert!(!is_syscall(Mode::Arm, &0xe92d_4bf0u32.to_le_bytes()));
+        assert!(is_syscall(Mode::Thumb, &[0x00, 0xdf]));
+        assert!(!is_syscall(Mode::Thumb, &[0x80, 0xb5]));
+
+        // push; mov; bl; add as ARM, and the Thumb function of the tests.
+        let arm: Vec<u8> = [0xe92d_4800u32, 0xe1a0_b00d, 0xeb00_000a, 0xe280_0002]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(guess(&arm), Mode::Arm);
+        let thumb: Vec<u8> = [
+            0xeb00u16, 0x0040, 0x3001, 0x4770, 0xb580, 0xf000, 0xf801, 0xbd80,
+        ]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+        assert_eq!(guess(&thumb), Mode::Thumb);
+    }
+
+    #[test]
+    fn the_stack_is_searched_for_where_calls_return_to() {
+        // Code at 0x1000: a Thumb bl.w (4 bytes) then a 2-byte instruction;
+        // at 0x2000: an ARM bl. A stack at 0x8000.
+        let mut memory = std::collections::BTreeMap::new();
+        let mut put = |addr: u64, bytes: &[u8]| {
+            for (i, b) in bytes.iter().enumerate() {
+                memory.insert(addr + i as u64, *b);
+            }
+        };
+        put(0x1000, &[0x00, 0xf0, 0x01, 0xf8, 0x80, 0xbd]);
+        put(0x2000, &0xeb00_000au32.to_le_bytes());
+        put(0x2004, &0xe280_0002u32.to_le_bytes());
+        let stack: [u32; 6] = [7, 0x1005, 0x1003, 0x9999, 0x2004, 0];
+        for (i, word) in stack.iter().enumerate() {
+            put(0x8000 + i as u64 * 4, &word.to_le_bytes());
+        }
+        let read = |addr: u64, buf: &mut [u8]| {
+            buf.iter_mut()
+                .enumerate()
+                .all(|(i, b)| memory.get(&(addr + i as u64)).map(|v| *b = *v).is_some())
+        };
+        let is_code = |addr: u64| (0x1000..0x3000).contains(&addr);
+
+        // Just after the Thumb call, and just after the ARM one; 0x1003
+        // points into code but not to after a call, 7 and 0x9999 to none.
+        assert!(follows_call(0x1005, &read));
+        assert!(!follows_call(0x1003, &read));
+        assert!(follows_call(0x2004, &read));
+        let frames = backtrace(0x1100, 0x8000, 0, &read, &is_code, 16);
+        assert_eq!(
+            frames,
+            [(0x1100, 0x8000), (0x1004, 0x8008), (0x2004, 0x8014)]
+        );
+        // A link register that holds a return address comes second, once.
+        let frames = backtrace(0x1100, 0x8000, 0x1005, &read, &is_code, 2);
+        assert_eq!(frames, [(0x1100, 0x8000), (0x1004, 0x8000)]);
+    }
+
+    #[test]
+    fn an_atomic_sequence_is_run_to_where_it_leaves() {
+        // ldrex r1, [r0]; add r1, r1, #1; strex r2, r1, [r0]; cmp r2, #0; bne
+        let add: Vec<u8> = [
+            0xe190_1f9fu32,
+            0xe281_1001,
+            0xe180_2f91,
+            0xe352_0000,
+            0x1aff_fffa,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        assert_eq!(
+            atomic_sequence_exits(Mode::Arm, &add, 0x1000),
+            Some(vec![0x100c])
+        );
+        // The same in Thumb: ldrex r1, [r0]; adds r1, #1; strex r2, r1, [r0]
+        let add: Vec<u8> = [0xe850u16, 0x1f00, 0x3101, 0xe840, 0x1200, 0x2a00]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        assert_eq!(
+            atomic_sequence_exits(Mode::Thumb, &add, 0x1000),
+            Some(vec![0x100a])
+        );
+        // What starts with something else is stepped as usual.
+        assert_eq!(atomic_sequence_exits(Mode::Arm, &add[4..], 0x1000), None);
+    }
 
     fn arm(word: u32) -> Decoded {
         decode(Mode::Arm, &word.to_le_bytes(), 0x1000)

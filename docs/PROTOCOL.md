@@ -20,6 +20,24 @@ Three transports carry the same frames:
   listens; a phone is seldom reachable from outside, and this way it speaks
   only to the one place its owner named. See [Remote clients](#remote-clients).
 
+## 32-bit processes
+
+A 64-bit Android runs apps built only for older phones as 32-bit ARM
+processes. The daemon debugs those too, and the differences show in a few
+places:
+
+- `regs` answers with `arch` `arm` and the registers `r0` to `r12`, `sp`,
+  `lr`, `pc` and `cpsr`. `set_reg` takes those names, and `r13` to `r15`.
+  Setting `pc` to an odd address enters Thumb code, as a jump there would.
+- Code is ARM or Thumb, and nothing in the bytes says which. An address
+  given to `set_breakpoint` or `run_to` means Thumb when it is odd;
+  an even one is decided as for `disasm`. Breakpoints are listed by the
+  even address the code is at.
+- `backtrace` has no chain of frames to follow: after the innermost frame
+  it gives the words on the stack that point to just after a call, so a
+  word left from an earlier call can appear as a frame too many.
+- `trace_syscalls`, `find_refs` and `decompile` fail with `bad_request`.
+
 ## Remote clients
 
 The client and the daemon share a 32-byte key, written as 64 hexadecimal
@@ -102,7 +120,7 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `set_watchpoint` | `pid`, `addr`, `len` (1, 2, 4 or 8), `access` (`write`) | | `watchpoints` |
 | `remove_watchpoint` | `pid`, `addr` | | `watchpoints` |
 | `watchpoints` | `pid` | | `watchpoints` |
-| `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024), `mode` (`arm` or `thumb`, for a 32-bit process; by default an odd `addr` means Thumb, else the function's symbol decides, else Thumb) | | `instructions`, their bytes in payload; `mode` as read, for a 32-bit process |
+| `disasm` | `pid`, `addr`, `before` (0), `count` (1 to 1024), `mode` (`arm` or `thumb`, for a 32-bit process; by default an odd `addr` means Thumb, else what a thread stopped there runs, the function's symbol or the look of the bytes decides) | | `instructions`, their bytes in payload; `mode` as read, for a 32-bit process |
 | `symbolize` | `pid`, `addrs` (up to 4096) | | `names` |
 | `find_symbols` | `pid`, `query`, `max` (200), `only` (`function` or `data`; both by default) | | `symbols`, each with its `kind` |
 | `strings` | `pid`, `addr`, `len`, `min_len` (4), `query` (""), `max` (1000) | | `strings` |
@@ -317,7 +335,8 @@ reading its response.
   loaded. The zygote and every other process it starts meanwhile are
   released again. It fails with `bad_request` when the package is not
   installed, has no launcher entry, or no process appears within 20
-  seconds; apps that run as 32-bit processes are not supported. From here
+  seconds. An app whose libraries are 32-bit is caught from the process
+  that starts those. From here
   the session behaves like an attached one, and `detach` lets the app run.
   Android itself kills a new app process that has not reported in after
   about ten seconds, so the time to look around before the first `continue`

@@ -115,7 +115,7 @@ const TOOLS: &[Tool] = &[
             ("address", "string", ADDRESS, false),
             ("count", "integer", "Instructions to show, default 24", false),
             ("before", "integer", "Instructions to show before the address, default 0", false),
-            ("mode", "string", "Only for a 32-bit ARM process: arm or thumb, the encoding to read the bytes as. Left out, an odd address means thumb, otherwise the function's symbol decides, and thumb is assumed where there is none", false),
+            ("mode", "string", "Only for a 32-bit ARM process: arm or thumb, the encoding to read the bytes as. Left out, an odd address means thumb; otherwise what the thread stopped there runs, the function's symbol or the look of the bytes decides. In such a process registers are r0 to r12, sp, lr, pc and cpsr, and an odd address given for a breakpoint means Thumb code", false),
         ],
     },
     Tool {
