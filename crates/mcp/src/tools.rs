@@ -5,12 +5,13 @@
 //! and given in hexadecimal; wherever an address is expected a function
 //! name works too.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
-    Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter,
-    StopInfo, StopReason, SymbolRef, SyscallRecord, ValueKind, WatchAccess,
+    Command, ExitStatus, Instruction, MapRegion, Patch, ProcessInfo, RefKind, Refers, Reply,
+    ScanFilter, StopInfo, StopReason, SymbolRef, SyscallRecord, ValueKind, WatchAccess,
 };
 use serde_json::{json, Value};
 
@@ -18,9 +19,82 @@ use crate::link::{Link, Transport};
 
 type Outcome = Result<String, String>;
 
+/// What the assistant is kept from doing unless the person who started the
+/// server allowed it. An assistant can be wrong, and the daemon behind this
+/// server usually runs as root.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guard {
+    /// Memory and registers may be changed.
+    pub write: bool,
+    /// Processes the system itself depends on may be stopped and changed.
+    pub system: bool,
+    /// How long a process may stay stopped with no tool called before it is
+    /// let go; never if `None`.
+    pub hold: Option<Duration>,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Guard {
+            write: false,
+            system: false,
+            hold: Some(Duration::from_secs(60)),
+        }
+    }
+}
+
+/// The tools that change the program being looked at.
+const WRITE_TOOLS: &[&str] = &["write_memory", "set_register"];
+
+/// Apps whose restart or freeze takes the device, or the way back, with it.
+const KEPT_PACKAGES: &[&str] = &[
+    "android",
+    "com.android.systemui",
+    "com.android.phone",
+    "io.github.sahuseyro.droiddbg",
+    "com.topjohnwu.magisk",
+    "me.weishu.kernelsu",
+    "me.bmax.apatch",
+];
+
+/// The first uid Android gives to an installed app, within each user.
+const FIRST_APP_ID: u32 = 10_000;
+const IDS_PER_USER: u32 = 100_000;
+
+/// Why `pid` is not for an assistant to stop or change, if it is not.
+fn kept(processes: &[ProcessInfo], pid: i32) -> Option<&'static str> {
+    if pid == 1 {
+        return Some("it is init, the first process of the system");
+    }
+    let process = processes.iter().find(|p| p.pid == pid)?;
+    let program = process.cmdline.rsplit('/').next().unwrap_or("");
+    if process.name.starts_with("droiddbg") || program.starts_with("droiddbg") {
+        return Some("it is part of DroidDbg itself");
+    }
+    let android = processes
+        .iter()
+        .any(|p| p.name == "system_server" || p.name.starts_with("zygote"));
+    if !android {
+        return None;
+    }
+    if process.uid % IDS_PER_USER < FIRST_APP_ID {
+        return Some("it is a system process, not an app");
+    }
+    let package = process.cmdline.split(':').next().unwrap_or("");
+    if KEPT_PACKAGES.contains(&package) {
+        return Some("the device, or access to it, depends on this app");
+    }
+    None
+}
+
 pub struct Server {
     transport: Transport,
     link: Option<Link>,
+    guard: Guard,
+    /// Since when each stopped process has been waiting for a tool call.
+    held: HashMap<i32, Instant>,
+    /// What happened between tool calls, told with the next answer.
+    notices: Vec<String>,
 }
 
 /// One tool: its name, what it is for, and its parameters as
@@ -258,10 +332,12 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
-/// The tool list in the shape `tools/list` returns.
-pub fn definitions() -> Value {
+/// The tool list in the shape `tools/list` returns, without the tools
+/// `guard` rules out.
+pub fn definitions(guard: &Guard) -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
+        .filter(|tool| guard.write || !WRITE_TOOLS.contains(&tool.name))
         .map(|tool| {
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
@@ -501,10 +577,85 @@ fn exit_text(status: ExitStatus) -> String {
 }
 
 impl Server {
-    pub fn new(transport: Transport) -> Self {
+    pub fn new(transport: Transport, guard: Guard) -> Self {
         Server {
             transport,
             link: None,
+            guard,
+            held: HashMap::new(),
+            notices: Vec::new(),
+        }
+    }
+
+    pub fn guard(&self) -> &Guard {
+        &self.guard
+    }
+
+    /// Called now and then while no tool is running: lets go of every
+    /// process that has been stopped for too long with nothing asked of it,
+    /// so that a forgotten session does not leave an app frozen.
+    pub fn idle(&mut self) {
+        let Some(hold) = self.guard.hold else { return };
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        link.listen(Duration::ZERO);
+        let stopped: Vec<i32> = link
+            .targets
+            .iter()
+            .filter(|(_, target)| target.stop.is_some() && target.exited.is_none())
+            .map(|(pid, _)| *pid)
+            .collect();
+        self.held.retain(|pid, _| stopped.contains(pid));
+        let now = Instant::now();
+        for pid in stopped {
+            let since = *self.held.entry(pid).or_insert(now);
+            if now.duration_since(since) < hold {
+                continue;
+            }
+            self.held.remove(&pid);
+            let _ = link.call(Command::Detach { pid }, &[]);
+            link.targets.remove(&pid);
+            self.notices.push(format!(
+                "Note: process {pid} was left stopped for {} seconds with no tool called, so it \
+                 was detached and is running again. Its breakpoints and watchpoints are gone. \
+                 Attach again to go on.",
+                hold.as_secs()
+            ));
+        }
+    }
+
+    /// Why `pid` may not be stopped or changed, as an error for the
+    /// assistant, if the guard says so.
+    fn check_process(&mut self, pid: i32, what: &str) -> Result<(), String> {
+        if self.guard.system {
+            return Ok(());
+        }
+        let Reply::Processes { processes } = self.ask(Command::ListProcesses {})? else {
+            return Err("unexpected reply".into());
+        };
+        match kept(&processes, pid) {
+            Some(why) => Err(format!(
+                "Refused to {what} process {pid}: {why}. Stopping or changing it can freeze or \
+                 restart the whole device. Reading it is still possible. Only the person who \
+                 started this server can allow more, with --allow-system."
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs one tool. `Err` is a message for the assistant, not a crash.
+    pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
+        let outcome = self.run(name, args);
+        // Whatever was stopped has just been attended to.
+        self.held.clear();
+        if self.notices.is_empty() {
+            return outcome;
+        }
+        let notes = std::mem::take(&mut self.notices).join("\n");
+        match outcome {
+            Ok(text) => Ok(format!("{notes}\n\n{text}")),
+            Err(text) => Err(format!("{notes}\n\n{text}")),
         }
     }
 
@@ -515,8 +666,14 @@ impl Server {
         Ok(self.link.as_mut().expect("just opened"))
     }
 
-    /// Runs one tool. `Err` is a message for the assistant, not a crash.
-    pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
+    fn run(&mut self, name: &str, args: &Value) -> Outcome {
+        if WRITE_TOOLS.contains(&name) && !self.guard.write {
+            return Err(format!(
+                "{name} is switched off: this server was started without permission to change \
+                 the programs it looks at. Only the person who started it can allow that, with \
+                 --allow-write."
+            ));
+        }
         match name {
             "list_processes" => self.list_processes(args),
             "memory_map" => self.memory_map(args),
@@ -772,6 +929,7 @@ impl Server {
 
     fn write_memory(&mut self, args: &Value) -> Outcome {
         let pid = pid(args)?;
+        self.check_process(pid, "write to")?;
         let addr = self.address(pid, args.get("address"))?;
         let bytes = parse_hex_bytes(text(args, "hex").ok_or("hex is required")?)?;
         match self
@@ -954,6 +1112,7 @@ impl Server {
 
     fn attach(&mut self, args: &Value) -> Outcome {
         let pid = pid(args)?;
+        self.check_process(pid, "attach to")?;
         let Reply::Threads { threads } = self.ask(Command::Attach { pid })? else {
             return Err("unexpected reply".into());
         };
@@ -967,6 +1126,12 @@ impl Server {
             .and_then(Value::as_str)
             .ok_or("package is required")?
             .to_string();
+        if !self.guard.system && KEPT_PACKAGES.contains(&package.as_str()) {
+            return Err(format!(
+                "Refused to restart {package}: the device, or access to it, depends on this \
+                 app. Only the person who started this server can allow it, with --allow-system."
+            ));
+        }
         let launched = self.ask(Command::Launch {
             package: package.clone(),
         })?;
@@ -1718,5 +1883,71 @@ impl Server {
             let _ = write!(out, "\n{text}");
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: i32, uid: u32, name: &str, cmdline: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid: 1,
+            uid,
+            name: name.into(),
+            cmdline: cmdline.into(),
+            rss_kb: 1,
+        }
+    }
+
+    #[test]
+    fn what_a_phone_depends_on_is_kept() {
+        let phone = [
+            process(1, 0, "init", "/system/bin/init"),
+            process(600, 0, "zygote64", "zygote64"),
+            process(900, 1000, "system_server", "system_server"),
+            process(950, 1000, "surfaceflinger", "/system/bin/surfaceflinger"),
+            process(1200, 10_150, "com.example.app", "com.example.app"),
+            process(1300, 1_010_150, "com.example.app", "com.example.app:remote"),
+            process(1400, 10_090, "ndroid.systemui", "com.android.systemui"),
+            process(1500, 10_200, "pjohnwu.magisk", "com.topjohnwu.magisk:root"),
+            process(
+                1600,
+                10_210,
+                "useyro.droiddbg",
+                "io.github.sahuseyro.droiddbg",
+            ),
+            process(1700, 0, "droiddbgd", "/data/local/tmp/droiddbgd"),
+            process(
+                1800,
+                99_010,
+                "ocessService0",
+                "com.android.chrome:sandboxed_process0",
+            ),
+        ];
+        for pid in [1, 600, 900, 950, 1400, 1500, 1600, 1700] {
+            assert!(kept(&phone, pid).is_some(), "{pid}");
+        }
+        // Apps, in any user and isolated or not, are what there is to debug.
+        for pid in [1200, 1300, 1800] {
+            assert_eq!(kept(&phone, pid), None, "{pid}");
+        }
+        // A process that is not there is the daemon's to refuse.
+        assert_eq!(kept(&phone, 4242), None);
+    }
+
+    #[test]
+    fn a_desktop_keeps_only_init_and_the_debugger() {
+        let desktop = [
+            process(1, 0, "systemd", "/sbin/init"),
+            process(300, 0, "sshd", "/usr/sbin/sshd"),
+            process(400, 1000, "sh", "sh"),
+            process(500, 1000, "droiddbg-mcp", "target/debug/droiddbg-mcp"),
+        ];
+        assert!(kept(&desktop, 1).is_some());
+        assert!(kept(&desktop, 500).is_some());
+        assert_eq!(kept(&desktop, 300), None);
+        assert_eq!(kept(&desktop, 400), None);
     }
 }

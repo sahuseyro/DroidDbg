@@ -17,7 +17,12 @@ struct Mcp {
 }
 
 impl Mcp {
+    /// A server that may change what it looks at, as most tests need.
     fn start(name: &str) -> Mcp {
+        Mcp::with(name, &["--allow-write"])
+    }
+
+    fn with(name: &str, options: &[&str]) -> Mcp {
         let addr = format!("@droiddbg-mcp-test-{}-{name}", std::process::id());
         let listener = bind(&addr).expect("bind");
         // SAFETY: geteuid has no preconditions.
@@ -31,6 +36,7 @@ impl Mcp {
             )
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_droiddbg-mcp"))
+            .args(options)
             .args(["--socket", &addr])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -360,4 +366,103 @@ fn a_debugging_session_through_tools() {
     assert!(mcp.ok("detach", json!({"pid": pid})).contains("Detached"));
     let (_, failed) = mcp.tool("registers", json!({"pid": pid}));
     assert!(failed);
+}
+
+/// The pid tracing `pid`, 0 if none.
+fn tracer(pid: i32) -> i32 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("TracerPid:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn looks_but_does_not_break_unless_allowed() {
+    let mut mcp = Mcp::with("guard", &[]);
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    // The tools that change the target are neither offered nor carried out.
+    let list = mcp.rpc("tools/list", json!({}));
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"read_memory") && names.contains(&"attach"));
+    assert!(!names.contains(&"write_memory") && !names.contains(&"set_register"));
+    let map = mcp.ok("memory_map", json!({"pid": pid, "filter": "[stack]"}));
+    let stack = map.lines().find(|line| line.contains("[stack]")).unwrap();
+    let addr = format!("0x{}", stack.split('-').next().unwrap().trim());
+    let before = mcp.ok(
+        "read_memory",
+        json!({"pid": pid, "address": addr, "length": 8}),
+    );
+    let (text, failed) = mcp.tool(
+        "write_memory",
+        json!({"pid": pid, "address": addr, "hex": "ff ff ff ff ff ff ff ff"}),
+    );
+    assert!(failed && text.contains("--allow-write"), "{text}");
+    let (text, failed) = mcp.tool(
+        "set_register",
+        json!({"pid": pid, "name": "pc", "value": "0"}),
+    );
+    assert!(failed && text.contains("--allow-write"), "{text}");
+    assert_eq!(
+        mcp.ok(
+            "read_memory",
+            json!({"pid": pid, "address": addr, "length": 8})
+        ),
+        before
+    );
+
+    // What the system stands on is not stopped.
+    let (text, failed) = mcp.tool("attach", json!({"pid": 1}));
+    assert!(failed && text.contains("--allow-system"), "{text}");
+    assert_eq!(tracer(1), 0);
+    let (text, failed) = mcp.tool("launch", json!({"package": "com.android.systemui"}));
+    assert!(failed && text.contains("--allow-system"), "{text}");
+
+    // An ordinary process is still there to be debugged.
+    assert!(mcp.ok("attach", json!({"pid": pid})).contains("stopped"));
+    mcp.ok("detach", json!({"pid": pid}));
+}
+
+#[test]
+fn a_forgotten_process_is_let_go() {
+    let mut mcp = Mcp::with("hold", &["--hold-seconds", "2"]);
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    // Tools called in time keep it stopped.
+    mcp.ok("attach", json!({"pid": pid}));
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(1200));
+        assert!(!mcp.ok("status", json!({"pid": pid})).starts_with("Running"));
+    }
+    assert_ne!(tracer(pid), 0);
+
+    // Silence does not.
+    thread::sleep(Duration::from_millis(3500));
+    assert_eq!(tracer(pid), 0);
+    let (text, _) = mcp.tool("registers", json!({"pid": pid}));
+    assert!(text.contains("left stopped for 2 seconds"), "{text}");
+    // Said once, and the process can be taken up again.
+    let again = mcp.ok("attach", json!({"pid": pid}));
+    assert!(
+        !again.contains("left stopped") && again.contains("stopped"),
+        "{again}"
+    );
+
+    // A process that runs is not let go: it is not frozen.
+    mcp.ok("resume", json!({"pid": pid}));
+    thread::sleep(Duration::from_millis(3500));
+    assert_ne!(tracer(pid), 0);
+    assert!(mcp.ok("status", json!({"pid": pid})).starts_with("Running"));
+    mcp.ok("detach", json!({"pid": pid}));
 }

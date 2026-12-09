@@ -240,6 +240,11 @@ repository registers it in `.mcp.json`, so an assistant opened here can
 debug processes on the same machine. [docs/MCP.md](docs/MCP.md) lists the
 tools and shows how to point it at a phone.
 
+An assistant can be wrong, so the server lets it look but not break: unless
+you start it with more, it cannot change memory or registers, cannot stop
+the processes the device depends on, and lets go of a process it left
+stopped. The setup keeps root itself away from the assistant.
+
 To have an assistant set it up by itself, tell it: "Read
 https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
 

@@ -44,7 +44,27 @@ as root, or lower `ptrace_scope`, to reach others.
 
 ### Against a phone
 
-The server has to reach a daemon running as root on the device. Two ways:
+The server has to reach a daemon running as root on the device. The safer
+way keeps root away from the assistant: you start the daemon yourself, tell
+it which user may connect, and the server only connects.
+
+```sh
+# Once after each boot, typed by you. UID is what `id -u` prints in the
+# terminal the assistant runs in (2000 for adb).
+su -c 'setsid /data/local/tmp/droiddbgd --allow-uid UID >/dev/null 2>&1 &'
+
+# The assistant's server:
+droiddbg-mcp --socket @droiddbg
+```
+
+Allow the root request once, not permanently, and the assistant never holds
+root: it can do what the tools below do and nothing else. From a computer,
+`adb forward localabstract:droiddbg-host localabstract:droiddbg` brings the
+socket over, and the server connects to `@droiddbg-host`.
+
+The other way lets the server start the daemon. It is simpler, but the
+terminal the assistant runs in then holds root, and an assistant that can
+run commands there can run any command as root:
 
 ```sh
 # The assistant runs on the phone itself, for example in Termux.
@@ -62,6 +82,22 @@ connects to a daemon that is already running instead.
 > phone setups above use nothing the app does not already use, but they have
 > not been tried on a device yet.
 
+## What the assistant is kept from
+
+An assistant can be wrong, so by default the server lets it look but not
+break:
+
+| Default | To change it |
+| --- | --- |
+| `write_memory` and `set_register` are neither offered nor carried out | `--allow-write` |
+| It cannot attach to, write to or restart what the device depends on: `init`, Android's system processes (every process that is not an app), the root manager, the system UI, DroidDbg itself | `--allow-system` |
+| A process left stopped for 60 seconds with no tool called is detached and runs on; the next answer says so | `--hold-seconds N`, 0 for never |
+
+These options go before `--socket` or `--spawn`. They limit the tools of
+this server and nothing else: an assistant whose terminal holds root does
+not need DroidDbg to do damage, which is why the setup above keeps root
+away from it.
+
 ## Tools
 
 Addresses are hexadecimal. Wherever a tool takes an address it also takes a
@@ -72,7 +108,7 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `list_processes` | Running processes, optionally filtered by name |
 | `memory_map` | The regions of a process, optionally filtered |
 | `read_memory` | A hex dump of any readable address |
-| `write_memory` | Writes bytes, read-only code included |
+| `write_memory` | Writes bytes, read-only code included (with `--allow-write`) |
 | `search_memory` | Finds bytes, text or a number |
 | `disassemble` | Instructions at an address or function |
 | `decompile` | A whole function read back as C, with its calls named and strings shown |
@@ -80,7 +116,7 @@ function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 | `attach`, `detach` | Starts and ends a debug session; attaching stops the process |
 | `launch` | Restarts an Android app and holds it before any of its own code runs |
 | `status` | Whether the process is stopped, where and why |
-| `registers`, `set_register` | Reads the registers of a thread, changes one |
+| `registers`, `set_register` | Reads the registers of a thread, changes one (with `--allow-write`) |
 | `backtrace` | The chain of calls that led to the current instruction |
 | `stack` | The words on the stack, with pointers and return addresses named |
 | `step` | Steps into, over or out, once or several times |

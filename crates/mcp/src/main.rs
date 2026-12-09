@@ -11,11 +11,17 @@ mod tools;
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use link::Transport;
-use tools::Server;
+use tools::{Guard, Server};
+
+/// How often, between requests, stopped processes are looked after.
+const IDLE_LOOK: Duration = Duration::from_millis(500);
 
 const USAGE: &str = "\
 droiddbg-mcp - lets an AI assistant drive the DroidDbg debugger
@@ -31,10 +37,22 @@ OPTIONS:
                           namespace, as in @droiddbg.
     --spawn <CMD>...      Start the daemon with this command and talk to it
                           over its standard streams. Everything after
-                          --spawn is the command, for example:
+                          --spawn is the command, so it comes last:
                           --spawn su -c 'droiddbgd --stdio'
     -V, --version         Print version
     -h, --help            Print help
+
+An assistant can be wrong, so by default it may look but not break:
+
+    --allow-write         Offer write_memory and set_register, which change
+                          the program being looked at.
+    --allow-system        Let it attach to, write to and restart what the
+                          device depends on: init, Android's system
+                          processes, the root manager, DroidDbg itself.
+    --hold-seconds <N>    Detach from a process that has been stopped for N
+                          seconds with no tool called, so that a forgotten
+                          session does not leave an app frozen. Default 60;
+                          0 never detaches.
 ";
 
 const INSTRUCTIONS: &str = "\
@@ -47,7 +65,11 @@ lead from a text to the code that uses it; value_search and value_refine find wh
 is kept; trace_syscalls and syscall_log show the files and sockets a process touches; patches \
 and revert_patch undo memory writes. Attaching stops the process, \
 so do not leave it attached longer than needed. Addresses are hexadecimal, and function names \
-are accepted wherever an address is.";
+are accepted wherever an address is. The person who started this server decides how far it \
+goes: unless they allowed more, memory and registers cannot be changed, the processes the \
+device depends on cannot be stopped, and a process left stopped with no tool called is \
+detached after a while. When a tool says it was refused for one of these reasons, tell the \
+person; do not look for another way to do it.";
 
 /// The protocol revision answered with when the client asks for one this
 /// server does not know.
@@ -68,6 +90,7 @@ fn default_daemon() -> Vec<String> {
 
 fn main() -> ExitCode {
     let mut transport = Transport::Spawn(default_daemon());
+    let mut guard = Guard::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -83,6 +106,13 @@ fn main() -> ExitCode {
                 Some(addr) => transport = Transport::Socket(addr),
                 None => return usage_error("--socket needs an address"),
             },
+            "--allow-write" => guard.write = true,
+            "--allow-system" => guard.system = true,
+            "--hold-seconds" => match args.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(0) => guard.hold = None,
+                Some(seconds) => guard.hold = Some(Duration::from_secs(seconds)),
+                None => return usage_error("--hold-seconds needs a number of seconds"),
+            },
             "--spawn" => {
                 let command: Vec<String> = args.by_ref().collect();
                 if command.is_empty() {
@@ -94,11 +124,28 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut server = Server::new(transport);
-    let stdin = std::io::stdin();
+    let mut server = Server::new(transport, guard);
+    // Requests are read on a thread of their own, so that the time between
+    // two of them can be used to look after what was left stopped.
+    let (tx, requests) = mpsc::channel();
+    thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    loop {
+        let line = match requests.recv_timeout(IDLE_LOOK) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                server.idle();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -146,7 +193,7 @@ fn handle(server: &mut Server, message: &Value) -> Option<Value> {
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools::definitions()}),
+        "tools/list" => json!({"tools": tools::definitions(server.guard())}),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let empty = json!({});
