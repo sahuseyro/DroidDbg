@@ -73,7 +73,7 @@ const TID: (&str, &str, &str, bool) = (
     false,
 );
 const ADDRESS: &str =
-    "Address as hex (\"0x7b2c4d1000\"), or a function name, optionally with an offset (\"malloc+0x10\")";
+    "Address as hex (\"0x7b2c4d1000\"), a function name, optionally with an offset (\"malloc+0x10\"), or a place in a file as the tools print it (\"libgame.so+0x2010\"), which stays right when the program is started again";
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -759,6 +759,9 @@ impl Server {
             ),
             None => (given, 0),
         };
+        if let Some(addr) = self.in_file(pid, name, offset)? {
+            return Ok(addr);
+        }
         let name = name.rsplit('!').next().unwrap_or(name);
         let Reply::Symbols { symbols, .. } = self.ask(Command::FindSymbols {
             pid,
@@ -776,11 +779,64 @@ impl Server {
             .ok_or_else(|| format!("no function is called exactly {name}; try find_symbols"))
     }
 
+    /// Where in memory the place a label such as `libgame.so+0x2010` names
+    /// is now: the way back from what [`Tools::locate`] gives, which holds
+    /// from one run of the program to the next. `None` when no file in
+    /// memory goes by the name.
+    fn in_file(&mut self, pid: i32, name: &str, offset: u64) -> Result<Option<u64>, String> {
+        let Reply::Maps { regions } = self.ask(Command::Maps { pid })? else {
+            return Err("unexpected reply".into());
+        };
+        let file = name.split('@').next().unwrap_or(name);
+        let parts: Vec<&MapRegion> = regions
+            .iter()
+            .filter(|r| r.path.starts_with('/') && r.path.rsplit('/').next() == Some(file))
+            .collect();
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let Reply::Names { images, .. } = self.ask(Command::Symbolize {
+            pid,
+            addrs: parts.iter().map(|r| r.start).collect(),
+        })?
+        else {
+            return Err("unexpected reply".into());
+        };
+        // A program may have the file in memory a second time just to read
+        // it: the copy that is run is the one to take.
+        let found = parts
+            .iter()
+            .zip(&images)
+            .filter_map(|(part, image)| {
+                let image = image.as_ref().filter(|image| image.module == name)?;
+                let into = offset.checked_sub(image.addr)?;
+                (into < part.end - part.start).then(|| {
+                    let rank = (!part.perms.contains('x'), !part.perms.contains('w'));
+                    (rank, part.start + into)
+                })
+            })
+            .min()
+            .map(|(_, addr)| addr);
+        // A daemon from before it told of files, or a file that is no
+        // library: count as the label was counted.
+        let known = images.iter().any(Option::is_some);
+        let found = found.or_else(|| {
+            parts.iter().filter(|_| !known).find_map(|part| {
+                let into = offset.checked_sub(distance(&regions, part, part.start))?;
+                (into < part.end - part.start).then(|| part.start + into)
+            })
+        });
+        found
+            .map(Some)
+            .ok_or_else(|| format!("{name} has nothing in memory at {offset:#x}"))
+    }
+
     /// Names addresses: the function when a symbol covers it, otherwise
-    /// the file and offset, or nothing for what is not mapped.
+    /// the file and the address the file gives the place, or nothing for
+    /// what is not mapped.
     fn locate(&mut self, pid: i32, addrs: &[u64]) -> Result<Vec<Option<String>>, String> {
         let addrs: Vec<u64> = addrs.iter().map(|&addr| untagged(addr)).collect();
-        let Reply::Names { names } = self.ask(Command::Symbolize {
+        let Reply::Names { names, images } = self.ask(Command::Symbolize {
             pid,
             addrs: addrs.clone(),
         })?
@@ -790,12 +846,14 @@ impl Server {
         let Reply::Maps { regions } = self.ask(Command::Maps { pid })? else {
             return Err("unexpected reply".into());
         };
+        let mut images = images.into_iter();
         Ok(addrs
             .iter()
             .zip(names)
-            .map(|(&addr, symbol)| match symbol {
-                Some(symbol) => Some(symbol_label(&symbol)),
-                None => regions
+            .map(|(&addr, symbol)| match (symbol, images.next().flatten()) {
+                (Some(symbol), _) => Some(symbol_label(&symbol)),
+                (None, Some(image)) => Some(format!("{}+{:#x}", image.module, image.addr)),
+                (None, None) => regions
                     .iter()
                     .find(|r| (r.start..r.end).contains(&addr))
                     .map(|r| region_label(&regions, r, addr)),

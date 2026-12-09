@@ -815,7 +815,8 @@ impl Conn {
                 }
                 let mut process = self.symbols.process(pid)?;
                 plain(Reply::Names {
-                    names: addrs.into_iter().map(|a| process.name(a)).collect(),
+                    names: addrs.iter().map(|&a| process.name(a)).collect(),
+                    images: addrs.iter().map(|&a| process.image(a)).collect(),
                 })
             }
             Command::FindSymbols {

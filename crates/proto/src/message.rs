@@ -349,6 +349,10 @@ pub enum Reply {
     /// One entry per requested address, `None` where nothing is known.
     Names {
         names: Vec<Option<SymbolRef>>,
+        /// One entry per requested address as well: the library or
+        /// program it lies in, whether or not a symbol covers it.
+        #[serde(default)]
+        images: Vec<Option<ImageRef>>,
     },
     Symbols {
         symbols: Vec<SymbolInfo>,
@@ -730,6 +734,18 @@ pub struct SymbolRef {
     /// Demangled symbol name.
     pub name: String,
     pub offset: u64,
+}
+
+/// An address expressed as a library or program plus the address the
+/// file itself gives the place, which is what a disassembler opened on
+/// the file shows, and stays the same from one run to the next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// File name of the module, without its directory. For a library
+    /// loaded from inside another file, an APK, that file's name, `@` and
+    /// the offset in it the library starts at: `base.apk@0x4000`.
+    pub module: String,
+    pub addr: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

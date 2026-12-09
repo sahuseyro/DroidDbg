@@ -126,6 +126,14 @@ away from it.
 Addresses are hexadecimal. Wherever a tool takes an address it also takes a
 function name, optionally with an offset, as in `malloc` or `open+0x1c`.
 
+An address no symbol covers is printed as the file it lies in and the
+address the file itself gives the place, as in `libgame.so+0x2010`: what a
+disassembler opened on the file shows, counted from the one base for every
+part of the library. A library loaded from inside an APK goes by the APK's
+name and where in it the library starts, as in `base.apk@0x4000+0x2010`.
+Such a label is taken wherever an address is, and unlike the address it
+stays right when the program is started again.
+
 | Tool | What it does |
 | --- | --- |
 | `list_processes` | Running processes, optionally filtered by name |

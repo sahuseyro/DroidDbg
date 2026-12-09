@@ -314,6 +314,23 @@ fn a_debugging_session_through_tools() {
         json!({"pid": pid, "address": "_exit", "count": 4}),
     );
     assert!(listing.contains("_exit:"), "{listing}");
+    // So does a place in a file: a library's first bytes say what it is,
+    // and so do the ones just before its code, a page or more further on.
+    let map = mcp.ok("memory_map", json!({"pid": pid, "filter": "libc"}));
+    let libc = map
+        .split_whitespace()
+        .find_map(|word| word.rsplit('/').next().filter(|name| name.contains(".so")))
+        .unwrap_or_else(|| panic!("{map}"));
+    let head = mcp.ok(
+        "read_memory",
+        json!({"pid": pid, "address": format!("{libc}+0x0"), "length": 16}),
+    );
+    assert!(head.contains(".ELF"), "{head}");
+    let (text, failed) = mcp.tool(
+        "read_memory",
+        json!({"pid": pid, "address": format!("{libc}+0xffffffffff"), "length": 16}),
+    );
+    assert!(failed && text.contains("nothing in memory"), "{text}");
 
     // Registers need an attach, and the failure says so instead of crashing.
     let (text, failed) = mcp.tool("registers", json!({"pid": pid}));

@@ -736,9 +736,16 @@ fn code_view_and_breakpoints_over_the_wire() {
             &[],
         )
         .unwrap();
-    let Reply::Names { names } = named.msg else {
+    let Reply::Names { names, images } = named.msg else {
         panic!("not names");
     };
+    // The file's own addresses: one apart, as the two in memory are, and
+    // in the file the symbol is in.
+    let image = |index: usize| images[index].clone().unwrap();
+    assert_eq!(image(0).module, names[0].as_ref().unwrap().module);
+    assert_eq!(image(1).addr, image(0).addr + 1);
+    assert!(image(0).addr <= exit);
+    assert_eq!(images[2], None);
     assert_eq!(names[0].as_ref().unwrap().name, "_exit");
     assert_eq!(names[1].as_ref().unwrap().offset, 1);
     assert_eq!(names[2], None);

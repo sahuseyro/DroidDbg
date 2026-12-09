@@ -12,7 +12,7 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef, SymbolType};
+use droiddbg_proto::{ImageRef, MapRegion, SymbolInfo, SymbolRef, SymbolType};
 use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
     RelocationTarget, SymbolFlags, SymbolKind,
@@ -402,6 +402,19 @@ impl Module {
             .map(|s| offset - s.offset + s.vaddr)
     }
 
+    /// As [`Module::vaddr_at`], for memory as well that the file only
+    /// lends its page to: what follows a part's last byte in the file is
+    /// still that part.
+    fn vaddr_near(&self, offset: u64) -> Option<u64> {
+        self.vaddr_at(offset).or_else(|| {
+            self.segments
+                .iter()
+                .filter(|s| s.offset <= offset)
+                .max_by_key(|s| s.offset)
+                .map(|s| offset - s.offset + s.vaddr)
+        })
+    }
+
     fn offset_of(&self, vaddr: u64) -> Option<u64> {
         self.segments
             .iter()
@@ -593,6 +606,22 @@ impl Process<'_> {
             module: short_name(&region.path).to_string(),
             name: symbol.name.to_string(),
             offset,
+        })
+    }
+
+    /// The library or program `addr` lies in, and the address the file
+    /// itself gives the place.
+    pub fn image(&mut self, addr: u64) -> Option<ImageRef> {
+        let region = self.region_at(addr)?.clone();
+        let (base, module) = self.module(&region)?;
+        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+        let name = short_name(&region.path);
+        Some(ImageRef {
+            module: match base {
+                0 => name.to_string(),
+                base => format!("{name}@{base:#x}"),
+            },
+            addr: module.vaddr_near(offset)?,
         })
     }
 
