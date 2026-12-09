@@ -39,7 +39,12 @@ places:
   gives up to eight more frames from the words on the stack that point to
   just after a call, each with `guessed` set: a word left from an earlier
   call can appear as a frame too many.
-- `trace_syscalls`, `find_refs` and `decompile` fail with `bad_request`.
+- `decompile` reads ARM and Thumb code alike. Which of the two a function
+  is in is taken from its symbol, or from the look of its first bytes
+  where it has none; an odd `addr` is read as the even one below it. What
+  the runtime keeps for code compiled from Java is not used, so such code
+  is read without the names of the methods it calls.
+- `trace_syscalls` and `find_refs` fail with `bad_request`.
 
 ## Remote clients
 

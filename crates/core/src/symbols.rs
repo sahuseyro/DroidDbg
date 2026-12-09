@@ -262,9 +262,9 @@ fn packed_relocations(file: &object::File) -> Vec<(u64, object::SymbolIndex)> {
     const BY_ADDEND: i64 = 4;
     const HAS_ADDEND: i64 = 8;
     let mut found = Vec::new();
-    if !file.is_64() {
-        return found;
-    }
+    // Where the number of the symbol starts in what a relocation says of
+    // itself: a 32-bit file leaves eight bits below it, a 64-bit one 32.
+    let symbol_from = if file.is_64() { 32 } else { 8 };
     for section in file.sections() {
         let Some(mut data) = section
             .data()
@@ -308,8 +308,8 @@ fn packed_relocations(file: &object::File) -> Vec<(u64, object::SymbolIndex)> {
                     if has(HAS_ADDEND) && !has(BY_ADDEND) {
                         sleb128(data)?;
                     }
-                    // The upper half is the symbol; none is number 0.
-                    let symbol = (info as u64 >> 32) as usize;
+                    // The upper part is the symbol; none is number 0.
+                    let symbol = (info as u64 >> symbol_from) as usize;
                     if symbol != 0 {
                         found.push((offset, object::SymbolIndex(symbol)));
                     }

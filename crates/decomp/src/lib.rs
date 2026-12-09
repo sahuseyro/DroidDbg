@@ -19,6 +19,11 @@ use libz_sys as _;
 pub enum Arch {
     X86_64,
     Aarch64,
+    /// 32-bit ARM, as a 64-bit ARM machine also runs it. `thumb` says the
+    /// function to read is in the Thumb instruction set.
+    Arm {
+        thumb: bool,
+    },
 }
 
 impl Arch {
@@ -37,8 +42,17 @@ impl Arch {
         let id: &[u8] = match self {
             Arch::X86_64 => b"x86:LE:64:default:gcc\0",
             Arch::Aarch64 => b"AARCH64:LE:64:v8A:default\0",
+            Arch::Arm { .. } => b"ARM:LE:32:v8:default\0",
         };
         CStr::from_bytes_with_nul(id).expect("ends in its only NUL")
+    }
+
+    /// Where the stand-ins for system calls are: addresses no code lives at.
+    fn syscalls(self) -> u64 {
+        match self {
+            Arch::Arm { .. } => SYSCALLS_NARROW,
+            _ => SYSCALLS,
+        }
     }
 }
 
@@ -99,6 +113,9 @@ const DECLARATIONS: &str = concat!(
 
 /// Where the stand-ins for system calls are: an address no code lives at.
 const SYSCALLS: u64 = 0xffff_ffff_0000_0000;
+/// The same for a 32-bit target, whose addresses end below that: the
+/// lowest pages, which no program is given.
+const SYSCALLS_NARROW: u64 = 0x1000;
 /// How far apart two of them are; as in `decomp.cc`.
 const SYSCALL_STEP: u64 = 4;
 const SYSCALL_COUNT: u64 = 0x1000;
@@ -108,7 +125,12 @@ const SYSCALL_COUNT: u64 = 0x1000;
 /// are asked about that function at an address this tells apart. The name
 /// to give is the kernel's, such as `openat`; it is shown as `sys_openat`.
 pub fn syscall_number(addr: u64) -> Option<u32> {
-    let offset = addr.checked_sub(SYSCALLS)?;
+    let base = if addr < SYSCALLS {
+        SYSCALLS_NARROW
+    } else {
+        SYSCALLS
+    };
+    let offset = addr.checked_sub(base)?;
     (offset % SYSCALL_STEP == 0 && offset / SYSCALL_STEP < SYSCALL_COUNT)
         .then_some((offset / SYSCALL_STEP) as u32)
 }
@@ -121,6 +143,7 @@ extern "C" {
     fn ddbg_decompile(
         specdir: *const c_char,
         language: *const c_char,
+        thumb: c_int,
         entry: u64,
         constant: *const u64,
         ranges: c_int,
@@ -349,12 +372,13 @@ fn in_this_process(
         ddbg_decompile(
             spec.as_ptr(),
             arch.language().as_ptr(),
+            c_int::from(arch == Arch::Arm { thumb: true }),
             entry,
             constant.as_ptr(),
             (constant.len() / 2) as c_int,
             DECLARATIONS.as_ptr().cast(),
             held.as_ptr(),
-            SYSCALLS,
+            arch.syscalls(),
             read_target,
             name_target,
             returns_target,
@@ -392,14 +416,23 @@ const SPEC: &[(&str, &[u8])] = spec_files![
     "x86.ldefs",
     "x86-64.pspec",
     "x86-64-gcc.cspec",
-    "x86-64.sla"
+    "x86-64.sla",
+    "ARM.ldefs",
+    "ARMt.pspec",
+    "ARM.cspec",
+    "ARM8_le.sla"
 ];
+/// And of the 32-bit processor a 64-bit ARM machine also runs programs of.
 #[cfg(target_arch = "aarch64")]
 const SPEC: &[(&str, &[u8])] = spec_files![
     "AARCH64.ldefs",
     "AARCH64.pspec",
     "AARCH64.cspec",
-    "AARCH64.sla"
+    "AARCH64.sla",
+    "ARM.ldefs",
+    "ARMt.pspec",
+    "ARM.cspec",
+    "ARM8_le.sla"
 ];
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SPEC: &[(&str, &[u8])] = &[];
@@ -460,6 +493,10 @@ mod tests {
             // What copies a file descriptor on x86-64, an `int` in C.
             if let Some(32) = syscall_number(addr) {
                 return Some("dup".into());
+            }
+            // What ends a program, by its number on 32-bit ARM.
+            if let (Some(248), true) = (syscall_number(addr), addr < 0x1_0000) {
+                return Some("exit_group".into());
             }
             // And one the decompiler is told nothing about.
             if let Some(999) = syscall_number(addr) {
@@ -523,10 +560,11 @@ mod tests {
         let (code, longest) = match arch {
             Arch::X86_64 => (SAMPLE_X86, 0x30),
             Arch::Aarch64 => (SAMPLE_A64, 0x28),
+            Arch::Arm { .. } => unreachable!("the sample is not built for it"),
         };
         let names: &'static [(u64, &'static str)] = match arch {
             Arch::X86_64 => &[(BASE, "count_spaces"), (BASE + 0x30, "longest")],
-            Arch::Aarch64 => &[(BASE, "count_spaces"), (BASE + 0x28, "longest")],
+            Arch::Aarch64 | Arch::Arm { .. } => &[(BASE, "count_spaces"), (BASE + 0x28, "longest")],
         };
         let entry = if function == "longest" {
             BASE + longest
@@ -569,6 +607,7 @@ mod tests {
         let (code, entry) = match arch {
             Arch::X86_64 => (SAMPLE_X86, BASE + 0x30),
             Arch::Aarch64 => (SAMPLE_A64, BASE + 0x28),
+            Arch::Arm { .. } => unreachable!("the sample is not built for it"),
         };
         let names: &'static [(u64, &'static str)] = match callee {
             "strlen" => &[(BASE, "strlen")],
@@ -705,6 +744,68 @@ mod tests {
         assert!(!c.contains("func_0x"), "{c}");
     }
 
+    /// What clang -O2 makes for 32-bit ARM, once in each of its two
+    /// instruction sets, of
+    ///
+    ///   static int scale(int x) { return x * 3 + 1; }
+    ///   int total(const int *values, int count) {
+    ///     int sum = 0;
+    ///     for (int i = 0; i < count; i++) sum += scale(values[i]);
+    ///     return sum;
+    ///   }
+    ///
+    /// followed by `leave`, which asks the kernel for call 248 with what
+    /// it was handed. The code is loaded at 0x10000.
+    const TOTAL_THUMB: &[u8] = include_bytes!("../tests/data/total.thumb.bin");
+    const TOTAL_ARM: &[u8] = include_bytes!("../tests/data/total.arm.bin");
+
+    #[test]
+    fn code_of_a_32_bit_arm_program_is_read_in_either_instruction_set() {
+        type Names = &'static [(u64, &'static str)];
+        let sets: [(bool, &'static [u8], Names); 2] = [
+            (
+                true,
+                TOTAL_THUMB,
+                &[
+                    (0x1_0000, "total"),
+                    (0x1_002c, "scale"),
+                    (0x1_0034, "leave"),
+                ],
+            ),
+            (
+                false,
+                TOTAL_ARM,
+                &[
+                    (0x1_0000, "total"),
+                    (0x1_0044, "scale"),
+                    (0x1_0050, "leave"),
+                ],
+            ),
+        ];
+        for (thumb, code, names) in sets {
+            let mut image = Image {
+                base: 0x1_0000,
+                code,
+                names,
+                aborts: None,
+            };
+            let arch = Arch::Arm { thumb };
+            let c = decompile(&bundled(), arch, 0x1_0000, &mut image).unwrap();
+            println!("{c}");
+            assert!(c.contains("int total("), "{arch:?}: {c}");
+            assert!(c.contains("*param_1,int param_2)"), "{arch:?}: {c}");
+            assert!(c.contains("scale(*"), "{arch:?}: {c}");
+            assert!(c.contains("do {") || c.contains("for ("), "{arch:?}: {c}");
+            assert!(!c.contains("halt_baddata"), "{arch:?}: {c}");
+
+            // The kernel is asked by a number in r7.
+            let c = decompile(&bundled(), arch, names[2].0, &mut image).unwrap();
+            println!("{c}");
+            assert!(c.contains("sys_exit_group(param_1)"), "{arch:?}: {c}");
+            assert!(!c.contains("software_interrupt"), "{arch:?}: {c}");
+        }
+    }
+
     #[test]
     fn work_that_does_not_end_or_dies_is_an_error() {
         let limit = Duration::from_millis(200);
@@ -755,6 +856,7 @@ mod tests {
             let plain = match arch {
                 Arch::X86_64 => "syscall()",
                 Arch::Aarch64 => "CallSupervisor(0)",
+                Arch::Arm { .. } => "software_interrupt(0)",
             };
             assert!(c.contains(plain), "{arch:?}: {c}");
             assert!(!c.contains("0xffffffff"), "{arch:?}: {c}");
@@ -828,6 +930,7 @@ mod tests {
             let names: &'static [(u64, &'static str)] = match arch {
                 Arch::X86_64 => &[(BASE + 0x1c, "facebook::jni::Environment::current")],
                 Arch::Aarch64 => &[(BASE + 0x28, "facebook::jni::Environment::current")],
+                Arch::Arm { .. } => unreachable!("the sample is not built for it"),
             };
             assert_eq!(names[0].0, BASE + current);
             let mut image = Image {

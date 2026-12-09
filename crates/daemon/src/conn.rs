@@ -217,8 +217,17 @@ impl Conn {
                     })
             })
             .collect();
-        let found = pseudo::decompile(Arch::NATIVE, &memory, &hidden, &mut process, &threads, addr)
-            .map_err(|why| Fail(ErrorCode::Internal, format!("cannot decompile: {why}")))?;
+        let narrow = procfs::is_32bit(pid);
+        let found = pseudo::decompile(
+            Arch::NATIVE,
+            &memory,
+            &hidden,
+            &mut process,
+            &threads,
+            narrow,
+            addr,
+        )
+        .map_err(|why| Fail(ErrorCode::Internal, format!("cannot decompile: {why}")))?;
         Ok((
             Reply::Pseudocode {
                 entry: found.entry,
@@ -523,7 +532,6 @@ impl Conn {
     fn supported(&self, cmd: &Command) -> Result<(), Fail> {
         let (pid, what) = match cmd {
             Command::FindRefs { pid, .. } => (*pid, "searching its code for references"),
-            Command::Decompile { pid, .. } => (*pid, "decompiling it"),
             _ => return Ok(()),
         };
         if procfs::is_32bit(pid) {

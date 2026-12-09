@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use droiddbg_core::arm32;
 use droiddbg_core::art::{self, Art, Thing};
 use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::mem::ProcMem;
@@ -72,6 +73,9 @@ pub fn unhide(data: &mut [u8], addr: u64, hidden: &[(u64, Vec<u8>)]) {
 
 struct Live<'a, 'p> {
     arch: Arch,
+    /// Whether the target is a 32-bit ARM program, whatever the machine:
+    /// its addresses are four bytes wide and its code is not `arch`'s.
+    narrow: bool,
     memory: &'a ProcMem,
     hidden: &'a [(u64, Vec<u8>)],
     process: &'a mut Process<'p>,
@@ -91,8 +95,22 @@ struct Live<'a, 'p> {
 
 impl Live<'_, '_> {
     fn pointer_at(&mut self, addr: u64) -> Option<u64> {
+        if self.narrow {
+            let mut word = [0u8; 4];
+            return (self.read(addr, &mut word) == 4).then(|| u32::from_le_bytes(word) as u64);
+        }
         let mut word = [0u8; 8];
         (self.read(addr, &mut word) == 8).then(|| u64::from_le_bytes(word))
+    }
+
+    /// The address of the function a pointer to code leads to. In a 32-bit
+    /// ARM program the lowest bit of such a pointer says which instruction
+    /// set the function is in, and is no part of where it is.
+    fn code_at(&self, pointer: u64) -> u64 {
+        match self.narrow {
+            true => pointer & !1,
+            false => pointer,
+        }
     }
 
     /// The name of the symbol that starts at exactly `addr`.
@@ -116,6 +134,10 @@ impl Live<'_, '_> {
         let arch = self.arch;
         let mut code = [0u8; 32];
         let got = self.read(addr, &mut code);
+        if self.narrow {
+            let slot = arm32::stub_slot(&code[..got], addr)?;
+            return self.pointer_at(slot).map(|to| self.code_at(to));
+        }
         let mut run = disasm::decode_run(arch, &code[..got], addr, STUB);
         disasm::resolve_pairs(arch, &mut run);
         let mut slot = None;
@@ -145,7 +167,11 @@ impl Live<'_, '_> {
         }
         let region = self.process.region_at(value)?;
         let (writable, executable) = (region.writable(), region.executable());
-        if let Some(name) = self.symbol_at(value) {
+        let named = match executable {
+            true => self.code_at(value),
+            false => value,
+        };
+        if let Some(name) = self.symbol_at(named) {
             return Some(format!("&{}", in_code(&name)));
         }
         match self.art.thing(value) {
@@ -188,7 +214,8 @@ impl Live<'_, '_> {
             let in_name =
                 start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
             // Small numbers are counts and offsets; no mapping starts so low.
-            if in_name || !(5..=16).contains(&digits) || in_remark(text, start) {
+            let most = if self.narrow { 8 } else { 16 };
+            if in_name || !(5..=most).contains(&digits) || in_remark(text, start) {
                 continue;
             }
             let Ok(value) = u64::from_str_radix(&text[start + 2..end], 16) else {
@@ -209,7 +236,8 @@ impl Live<'_, '_> {
     /// `DAT_55ad068ff450` Ghidra itself writes for data that has none. What
     /// compiled Java keeps with its thread goes by how far into it it is.
     fn name_globals(&mut self, text: &str) -> String {
-        name_globals(text, |addr| match addr.checked_sub(THREAD) {
+        let digits = if self.narrow { 8 } else { 16 };
+        name_globals(text, digits, |addr| match addr.checked_sub(THREAD) {
             Some(offset) if offset < THREAD_LEN && !self.thread.is_empty() => {
                 Some(format!("thread_0x{offset:x}"))
             }
@@ -363,9 +391,12 @@ fn name_java_calls(text: &str, mut method: impl FnMut(u64) -> Option<String>) ->
     out
 }
 
-fn name_globals(text: &str, mut symbol_at: impl FnMut(u64) -> Option<String>) -> String {
+fn name_globals(
+    text: &str,
+    digits_of_an_address: usize,
+    mut symbol_at: impl FnMut(u64) -> Option<String>,
+) -> String {
     {
-        const DIGITS: usize = 16;
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
         let mut copied = 0;
@@ -373,7 +404,7 @@ fn name_globals(text: &str, mut symbol_at: impl FnMut(u64) -> Option<String>) ->
         while let Some(found) = text[pos..].find("Ram") {
             let digits = pos + found + 3;
             pos = digits;
-            let end = digits + DIGITS;
+            let end = digits + digits_of_an_address;
             let Some(Ok(addr)) = text
                 .get(digits..end)
                 .map(|hex| u64::from_str_radix(hex, 16))
@@ -414,7 +445,9 @@ impl Live<'_, '_> {
         let Some(len) = self.process.function_len(addr) else {
             return true;
         };
-        if len > MAX_SCANNED {
+        // Code of a 32-bit ARM program is not this machine's to take apart
+        // here: it is taken to return unless its name says otherwise.
+        if len > MAX_SCANNED || self.narrow {
             return true;
         }
         let mut code = vec![0u8; len as usize];
@@ -484,9 +517,13 @@ const NEVER_RETURN: &[&str] = &[
 
 /// What the kernel calls the system call of this number on this processor,
 /// or a name made of the number for one it has none for.
-fn syscall_name(number: u32) -> String {
-    match syscalls::Sysno::new(number as usize) {
-        Some(known) => known.name().to_string(),
+fn syscall_name(number: u32, narrow: bool) -> String {
+    let known = match narrow {
+        true => syscalls::arm::Sysno::new(number as usize).map(|known| known.name()),
+        false => syscalls::Sysno::new(number as usize).map(|known| known.name()),
+    };
+    match known {
+        Some(name) => name.to_string(),
         None => format!("syscall_{number}"),
     }
 }
@@ -512,7 +549,7 @@ impl Target for Live<'_, '_> {
 
     fn name(&mut self, addr: u64) -> Option<String> {
         if let Some(number) = droiddbg_decomp::syscall_number(addr) {
-            return Some(syscall_name(number));
+            return Some(syscall_name(number, self.narrow));
         }
         if let Some(name) = self.symbol_at(addr) {
             return Some(name);
@@ -523,7 +560,8 @@ impl Target for Live<'_, '_> {
 
     fn returns(&mut self, addr: u64) -> bool {
         if let Some(number) = droiddbg_decomp::syscall_number(addr) {
-            return !matches!(syscall_name(number).as_str(), "exit" | "exit_group");
+            let name = syscall_name(number, self.narrow);
+            return !matches!(name.as_str(), "exit" | "exit_group");
         }
         // What is called through a stub is the function it leads to.
         let addr = match self.symbol_at(addr) {
@@ -758,23 +796,40 @@ pub fn decompile(
     hidden: &[(u64, Vec<u8>)],
     process: &mut Process<'_>,
     threads: &[(i32, u64)],
+    narrow: bool,
     addr: u64,
 ) -> Result<Pseudocode, String> {
-    let language = match arch {
-        Arch::Aarch64 => droiddbg_decomp::Arch::Aarch64,
-        Arch::X86_64 => droiddbg_decomp::Arch::X86_64,
-    };
+    // Which instruction set a pointer to 32-bit ARM code says is not part
+    // of where the code is.
+    let addr = if narrow { addr & !1 } else { addr };
     // Of the starts a symbol and the unwind table give, the nearer one: a
     // stripped file's symbols are few, and far from most of its code.
     let by_symbol = process.name(addr).map(|s| addr - s.offset);
     let by_unwind = process.function_start(addr);
     let entry = by_symbol.max(by_unwind).unwrap_or(addr);
     let symbol = process.name(entry).filter(|s| s.offset == 0);
+    let language = match (narrow, arch) {
+        (true, _) => {
+            // Its file says which of the two sets a function is in; where
+            // that has no name for it, the code itself has to.
+            let thumb = process.thumb_at(entry).unwrap_or_else(|| {
+                let mut code = [0u8; 16];
+                let got = memory.read(entry & !3, &mut code).unwrap_or(0);
+                unhide(&mut code[..got], entry & !3, hidden);
+                arm32::guess(&code[..got]) == arm32::Mode::Thumb
+            });
+            droiddbg_decomp::Arch::Arm { thumb }
+        }
+        (false, Arch::Aarch64) => droiddbg_decomp::Arch::Aarch64,
+        (false, Arch::X86_64) => droiddbg_decomp::Arch::X86_64,
+    };
     let slots = process.imports(entry);
     let mut art = Art::new(memory);
-    let java = process
-        .region_at(entry)
-        .is_some_and(|region| is_compiled_java(&region.path));
+    // What the runtime keeps for compiled Java is laid out for 64 bits.
+    let java = !narrow
+        && process
+            .region_at(entry)
+            .is_some_and(|region| is_compiled_java(&region.path));
     let (thread, filled) = match java {
         true => (
             thread_entries(memory, process, threads),
@@ -784,6 +839,7 @@ pub fn decompile(
     };
     let mut live = Live {
         arch,
+        narrow,
         memory,
         hidden,
         process,
@@ -794,6 +850,7 @@ pub fn decompile(
     };
     for (slot, name) in slots {
         if let Some(found) = live.pointer_at(slot).filter(|found| *found != 0) {
+            let found = live.code_at(found);
             live.imports.entry(found).or_insert(name);
         }
     }
@@ -909,7 +966,7 @@ mod tests {
         let text = "  pcVar1 = pcRam000055ad068ff450;\n  \
                     uRam000055ad068ff458._4_4_ = 1;\n  \
                     return _iRam000055ad068ff460 + program0x1;";
-        let named = name_globals(text, |addr| {
+        let named = name_globals(text, 16, |addr| {
             (addr == 0x55ad068ff450).then(|| "stackp".into())
         });
         assert_eq!(

@@ -356,6 +356,40 @@ pub fn guess(code: &[u8]) -> Mode {
     }
 }
 
+/// Where the stub at `addr` takes the address it jumps to from, if `code`
+/// read there is one of the stubs a linker makes for calling a function of
+/// another file. They are ARM code of a few fixed shapes, with or without
+/// a step from Thumb in front.
+pub fn stub_slot(code: &[u8], addr: u64) -> Option<u64> {
+    // `bx pc; nop`, which goes on in ARM at the next word.
+    if code.starts_with(&[0x78, 0x47, 0xc0, 0x46]) {
+        return stub_slot(&code[4..], addr + 4);
+    }
+    let w: Vec<u32> = code
+        .chunks_exact(4)
+        .take(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    // A number an instruction holds as eight bits turned to their place.
+    let turned = |insn: u32| (insn & 0xff).rotate_right((insn >> 8 & 0xf) * 2) as u64;
+    let pc = addr + 8;
+    match w.as_slice() {
+        // add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!
+        [a, b, c, ..]
+            if a & 0xffff_f000 == 0xe28f_c000
+                && b & 0xffff_f000 == 0xe28c_c000
+                && c & 0xffff_f000 == 0xe5bc_f000 =>
+        {
+            Some((pc + turned(*a) + turned(*b) + (c & 0xfff) as u64) & 0xffff_ffff)
+        }
+        // ldr ip, [pc, #4]; add ip, ip, pc; ldr pc, [ip]; and how far
+        [0xe59f_c004, 0xe08c_c00f, 0xe59c_f000, far] => {
+            Some((*far as u64 + addr + 12) & 0xffff_ffff)
+        }
+        _ => None,
+    }
+}
+
 /// Whether `addr`, as a pointer with its lowest bit saying Thumb, is where
 /// a call returns to: the instruction just before it is a call.
 pub fn follows_call(addr: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> bool {
@@ -658,6 +692,27 @@ pub fn atomic_sequence_exits(mode: Mode, bytes: &[u8], addr: u64) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stub_says_where_it_takes_its_target_from() {
+        // As the linker of the Android NDK made it, for `puts`, whose
+        // address the loader was to put at 0x24f0.
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let stub = words(&[0xe28f_c600, 0xe28c_ca01, 0xe5bc_f0e8, 0xd4d4_d4d4]);
+        assert_eq!(stub_slot(&stub, 0x1400), Some(0x24f0));
+        // The same reached from Thumb.
+        let mut stepped = vec![0x78, 0x47, 0xc0, 0x46];
+        stepped.extend_from_slice(&stub);
+        assert_eq!(stub_slot(&stepped, 0x13fc), Some(0x24f0));
+        // And the long kind, with how far it is in a word of its own.
+        let long = words(&[0xe59f_c004, 0xe08c_c00f, 0xe59c_f000, 0x0000_1000]);
+        assert_eq!(stub_slot(&long, 0x2000), Some(0x300c));
+        // A function is not a stub.
+        let function = words(&[0xe92d_4c70, 0xe28d_b010, 0xe351_0001, 0xba00_0009]);
+        assert_eq!(stub_slot(&function, 0x1_0000), None);
+    }
 
     #[test]
     fn a_breakpoint_is_as_long_as_what_it_replaces() {

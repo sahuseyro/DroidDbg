@@ -13,4 +13,5 @@ droiddbg-decomp.workspace = true
 droiddbg-proto.workspace = true
 libc.workspace = true
 serde_json.workspace = true
-syscalls = { version = "0.8", default-features = false }
+# The table of 32-bit ARM as well: a 64-bit ARM machine runs its programs.
+syscalls = { version = "0.8", default-features = false, features = ["arm"] }

@@ -101,6 +101,27 @@ class ProcessArchitecture : public SleighArchitecture {
     decodeProto(decoder);
   }
 
+  // The same for a 32-bit ARM machine: arguments in r0 to r5, the answer
+  // in r0.
+  void addNarrowKernelCalls(void) {
+    if (hasModel("syscall")) return;
+    std::ostringstream xml;
+    const char *word = "<pentry minsize=\"1\" maxsize=\"4\" extension=\"zero\"><register name=\"r";
+    xml << "<prototype name=\"syscall\" extrapop=\"0\" stackshift=\"0\"><input>";
+    for (int i = 0; i < 6; ++i) xml << word << i << "\"/></pentry>";
+    xml << "</input><output>" << word << "0\"/></pentry></output><unaffected>";
+    for (int i = 1; i <= 12; ++i) xml << "<register name=\"r" << i << "\"/>";
+    xml << "<register name=\"sp\"/><register name=\"lr\"/></unaffected></prototype>";
+    std::istringstream text(xml.str());
+    XmlDecode decoder(this);
+    decoder.ingestStream(text);
+    decodeProto(decoder);
+  }
+
+  // Whether the code is for a 32-bit processor, on which C's `long` is as
+  // wide as its `int`.
+  bool narrow(void) const { return getTarget().compare(0, 4, "ARM:") == 0; }
+
  protected:
   void buildLoader(DocumentStorage &) override {
     collectSpecFiles(*errorstream);
@@ -118,11 +139,13 @@ class ProcessArchitecture : public SleighArchitecture {
     types->setCoreType("byte", 1, TYPE_UINT, false);
     types->setCoreType("ushort", 2, TYPE_UINT, false);
     types->setCoreType("uint", 4, TYPE_UINT, false);
-    types->setCoreType("ulong", 8, TYPE_UINT, false);
+    // Where `long` is no wider than `int` it is declared as another name
+    // for it, and what is eight bytes wide goes by the name C has for that.
+    types->setCoreType(narrow() ? "ulonglong" : "ulong", 8, TYPE_UINT, false);
     types->setCoreType("sbyte", 1, TYPE_INT, false);
     types->setCoreType("short", 2, TYPE_INT, false);
     types->setCoreType("int", 4, TYPE_INT, false);
-    types->setCoreType("long", 8, TYPE_INT, false);
+    types->setCoreType(narrow() ? "longlong" : "long", 8, TYPE_INT, false);
     types->setCoreType("float", 4, TYPE_FLOAT, false);
     types->setCoreType("double", 8, TYPE_FLOAT, false);
     types->setCoreType("float10", 10, TYPE_FLOAT, false);
@@ -265,7 +288,7 @@ bool from_syscalls(const Varnode *vn, uint64_t syscalls, int depth) {
 // is read as a call to the function at that address plus SYSCALL_STEP times
 // its number; `*unnumbered` is then set when the number of one could not be
 // told, which leaves such a call unreadable.
-std::string decompile(const char *specdir, const char *language, uint64_t entry,
+std::string decompile(const char *specdir, const char *language, int thumb, uint64_t entry,
                       const uint64_t *constant, int ranges, const char *declared,
                       const char *held, uint64_t syscalls, bool *unnumbered,
                       ddbg_read_fn read, ddbg_name_fn name, ddbg_returns_fn returns,
@@ -283,7 +306,25 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   arch.image->ctx = ctx;
 
   const bool arm = std::string(language).compare(0, 7, "AARCH64") == 0;
-  if (syscalls != 0) {
+  const bool narrow = arch.narrow();
+  if (narrow) {
+    // Which of its two instruction sets a 32-bit ARM function is in is
+    // not in its code. A change of set at a jump or call that names where
+    // it goes is followed from there by the processor description itself.
+    // The description itself says ARM for all of memory, which is what a
+    // default would not be seen behind.
+    AddrSpace *code = arch.getDefaultCodeSpace();
+    arch.context->setVariableRegion("TMode", Address(code, 0), Address(code, code->getHighest()),
+                                    thumb ? 1 : 0);
+  }
+  if (syscalls != 0 && narrow) {
+    arch.addNarrowKernelCalls();
+    std::ostringstream code;
+    code << "local dest:4 = 0x" << std::hex << syscalls << " + r7 * " << std::dec << SYSCALL_STEP
+         << "; call [dest];";
+    std::vector<std::string> inputs{"imm"};
+    arch.userops.manualCallOtherFixup("software_interrupt", "", inputs, code.str(), &arch);
+  } else if (syscalls != 0) {
     // The kernel is asked by number, in a register: a call to whatever
     // stands at the place that number gives says the same, and is one the
     // decompiler can name and follow the arguments of.
@@ -340,6 +381,10 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   };
 
   const Declarations &known = declarations(declared);
+  if (narrow) {
+    declare(arch, "typedef int long;");
+    declare(arch, "typedef uint ulong;");
+  }
   for (const std::string &type : known.types) declare(arch, type);
 
   // Makes the function at `addr` known: by its name, or as Ghidra would
@@ -480,7 +525,7 @@ std::string decompile(const char *specdir, const char *language, uint64_t entry,
   // whatever else it takes: read again knowing that, the calls it makes of
   // the runtime through it go by their names.
   FuncProto &proto = fd->getFuncProto();
-  const VarnodeData &first_taken = arch.translate->getRegister(arm ? "x0" : "RDI");
+  const VarnodeData &first_taken = arch.translate->getRegister(narrow ? "r0" : arm ? "x0" : "RDI");
   if (fd->getName().compare(0, 5, "Java_") == 0 && !proto.isInputLocked() && proto.numParams() > 0 &&
       proto.getParam(0)->getAddress() == first_taken.getAddr()) {
     try {
@@ -580,10 +625,11 @@ extern "C" {
 // hexadecimal after it. A system call is read as a call to the
 // function at `syscalls` plus four times its number, which `name` is then
 // asked about as about any other; with 0, or where the number of one cannot
-// be told, system calls are left as the processor's own operation. Returns 0
+// be told, system calls are left as the processor's own operation. `thumb`
+// says, for 32-bit ARM code, that the function is in Thumb. Returns 0
 // and the C text in `*out`, or 1 and what went wrong in `*out`. Either is
 // freed with ddbg_free. Not safe to call from two threads at once.
-int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
+int ddbg_decompile(const char *specdir, const char *language, int thumb, uint64_t entry,
                    const uint64_t *constant, int ranges, const char *declared,
                    const char *held, uint64_t syscalls, ddbg_read_fn read, ddbg_name_fn name,
                    ddbg_returns_fn returns, ddbg_starts_fn starts, ddbg_starts_fn named_in_c,
@@ -592,7 +638,7 @@ int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
     bool unnumbered = false;
     std::string text;
     try {
-      text = decompile(specdir, language, entry, constant, ranges, declared, held, syscalls,
+      text = decompile(specdir, language, thumb, entry, constant, ranges, declared, held, syscalls,
                        &unnumbered, read, name, returns, starts, named_in_c, ctx);
     } catch (const LowlevelError &) {
       // Read the plain way, a function says what is wrong with it.
@@ -600,7 +646,7 @@ int ddbg_decompile(const char *specdir, const char *language, uint64_t entry,
       unnumbered = true;
     }
     if (unnumbered) {
-      text = decompile(specdir, language, entry, constant, ranges, declared, held, 0, &unnumbered,
+      text = decompile(specdir, language, thumb, entry, constant, ranges, declared, held, 0, &unnumbered,
                        read, name, returns, starts, named_in_c, ctx);
     }
     *out = copy(text);

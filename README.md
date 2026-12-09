@@ -283,8 +283,9 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
 - An app started suspended has to be resumed within about ten seconds, or
   Android ends it for not coming up.
 - 32-bit ARM apps can be debugged (breakpoints, stepping, registers,
-  starting suspended, ARM and Thumb disassembly), with less than 64-bit
-  ones get: no decompiler, no search for references, no system call log,
+  starting suspended, ARM and Thumb disassembly, the decompiler), with less
+  than 64-bit ones get: no search for references, no system call log, no
+  names for what code compiled from Java calls,
   and where a library has no unwinding table the call stack is guessed
   from the return addresses on the stack. This part has had the least testing on
   real devices.
