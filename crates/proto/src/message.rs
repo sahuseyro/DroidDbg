@@ -505,6 +505,10 @@ pub struct ProcessInfo {
     /// Resident memory in KiB; 0 for kernel threads.
     #[serde(default)]
     pub rss_kb: u64,
+    /// Whether the system has frozen it, as Android does to an app in the
+    /// background: it then runs no code at all until it is thawed.
+    #[serde(default)]
+    pub frozen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

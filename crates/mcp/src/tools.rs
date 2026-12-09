@@ -617,6 +617,24 @@ impl Server {
         }
     }
 
+    /// A warning when the system has frozen `pid`, empty when it has not:
+    /// waiting on a frozen process is waiting for nothing.
+    fn frozen_note(&mut self, pid: i32) -> &'static str {
+        let frozen = match self.ask(Command::ListProcesses {}) {
+            Ok(Reply::Processes { processes }) => {
+                processes.iter().any(|p| p.pid == pid && p.frozen)
+            }
+            _ => false,
+        };
+        if frozen {
+            "Frozen by Android: the app is in the background and runs no code at all, so no \
+             breakpoint is reached and no system call is made. Ask the person to open the app \
+             and keep it on screen. Reading its memory works as it is."
+        } else {
+            ""
+        }
+    }
+
     /// Runs one tool. `Err` is a message for the assistant, not a crash.
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
         let outcome = self.run(name, args);
@@ -834,10 +852,11 @@ impl Server {
             };
             let _ = writeln!(
                 out,
-                "{:6} {:6} {:9.1}  {name}",
+                "{:6} {:6} {:9.1}  {name}{}",
                 p.pid,
                 p.uid,
-                p.rss_kb as f64 / 1024.0
+                p.rss_kb as f64 / 1024.0,
+                if p.frozen { "  (frozen)" } else { "" }
             );
         }
         if processes.len() > 200 {
@@ -995,6 +1014,9 @@ impl Server {
                 }
                 if symbol.offset == 0 {
                     let _ = writeln!(out, "{}:", symbol.name);
+                } else if out.lines().count() <= 1 {
+                    // A listing that starts inside a function says which.
+                    let _ = writeln!(out, "{}+{:#x}:", symbol.name, symbol.offset);
                 }
             }
             let mark = match (pc == Some(*addr), breakpoints.contains(addr)) {
@@ -1097,7 +1119,10 @@ impl Server {
             return Err("unexpected reply".into());
         };
         let stopped = self.now_stopped(pid, threads.len())?;
-        Ok(format!("Attached to {stopped}"))
+        Ok(match self.frozen_note(pid) {
+            "" => format!("Attached to {stopped}"),
+            note => format!("Attached to {stopped}\n\n{note}"),
+        })
     }
 
     fn launch(&mut self, args: &Value) -> Outcome {
@@ -1177,7 +1202,10 @@ impl Server {
         match (stopped, last) {
             (true, Some(stop)) => out.push_str(&self.describe_stop(pid, &stop)?),
             (true, None) => out.push_str("Stopped."),
-            (false, _) => out.push_str("Running."),
+            (false, _) => match self.frozen_note(pid) {
+                "" => out.push_str("Running."),
+                note => out.push_str(note),
+            },
         }
         let _ = write!(out, "\n\n{} threads:", threads.len());
         for t in threads.iter().take(64) {
@@ -1854,9 +1882,14 @@ impl Server {
             out.push('\n');
         }
         if lines.is_empty() {
-            out.push_str(
-                "(none: the process may be stopped, blocked, or not logged; see trace_syscalls and status)\n",
-            );
+            match self.frozen_note(pid) {
+                "" => out.push_str(
+                    "(none: the process may be stopped, blocked, or not logged; see trace_syscalls and status)\n",
+                ),
+                note => {
+                    let _ = writeln!(out, "(none) {note}");
+                }
+            }
         }
         // A stop or an exit that came in meanwhile is worth knowing about.
         if let Some(text) = self.report(pid)? {

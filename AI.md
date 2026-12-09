@@ -24,7 +24,11 @@ the person saying so in their own words.
   apart is the point of this setup.
 - Install only the files named here, and only from the release page of
   `sahuseyro/DroidDbg`. Check them against `SHA256SUMS`.
-- Do not add `--allow-write` or `--allow-system` to the server's options.
+- Do not add `--allow-write` or `--allow-system` to the server's options
+  on your own. If the person asks, in their own words, that you be able to
+  change an app's memory or registers, add `--allow-write` and restart the
+  server; with the remote method they must also pick "Look and change" in
+  the app, since each side decides for itself. Never add `--allow-system`.
   They are for the person to add, by hand, if they want them.
 - The address line you will hand over ends in a secret key. Give it to the
   person you are working for and to no one else; do not put it in a file

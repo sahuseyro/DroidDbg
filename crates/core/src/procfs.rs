@@ -33,7 +33,30 @@ pub fn process_info(pid: i32) -> Result<ProcessInfo> {
         .ok()
         .and_then(|statm| parse_statm_rss_kb(&statm, page_size()))
         .unwrap_or(0);
+    info.frozen = frozen(pid);
     Ok(info)
+}
+
+/// The group a process is in, from `/proc/pid/cgroup`: the line of the one
+/// hierarchy that can freeze reads `0::/uid_10123/pid_4567`.
+fn group(cgroup: &str) -> Option<&str> {
+    cgroup.lines().find_map(|line| line.strip_prefix("0::"))
+}
+
+/// Whether a group's `cgroup.events` says it is frozen.
+fn says_frozen(events: &str) -> bool {
+    events.lines().any(|line| line.trim() == "frozen 1")
+}
+
+/// Whether the system has frozen `pid`. Android freezes the apps it keeps
+/// in the background; a frozen process runs nothing until it is thawed.
+pub fn frozen(pid: i32) -> bool {
+    let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    group(&cgroup)
+        .and_then(|group| fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.events")).ok())
+        .is_some_and(|events| says_frozen(&events))
 }
 
 /// `/proc/pid/statm` is `size resident shared ...`, counted in pages.
@@ -74,6 +97,7 @@ fn parse_status(pid: i32, status: &str) -> ProcessInfo {
         name: String::new(),
         cmdline: String::new(),
         rss_kb: 0,
+        frozen: false,
     };
     for line in status.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -144,6 +168,17 @@ pub fn parse_maps_line(line: &str) -> Option<MapRegion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frozen_group_is_told_from_one_that_runs() {
+        let cgroup = "1:cpuset:/top-app\n0::/uid_10123/pid_4567\n";
+        assert_eq!(group(cgroup), Some("/uid_10123/pid_4567"));
+        assert_eq!(group("1:cpuset:/top-app\n"), None);
+        assert!(says_frozen("populated 1\nfrozen 1\n"));
+        assert!(!says_frozen("populated 1\nfrozen 0\n"));
+        // This test itself runs, so it is not frozen.
+        assert!(!frozen(std::process::id() as i32));
+    }
 
     #[test]
     fn parses_file_backed_region() {

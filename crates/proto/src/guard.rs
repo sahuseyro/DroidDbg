@@ -59,6 +59,7 @@ mod tests {
             name: name.into(),
             cmdline: cmdline.into(),
             rss_kb: 1,
+            frozen: false,
         }
     }
 
