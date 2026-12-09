@@ -14,10 +14,11 @@ use std::sync::Arc;
 
 use droiddbg_proto::{MapRegion, SymbolInfo, SymbolRef};
 use object::{
-    Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget,
-    SymbolKind,
+    Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
+    RelocationTarget, SymbolFlags, SymbolKind,
 };
 
+use crate::mem::ProcMem;
 use crate::{procfs, Result};
 
 /// Files larger than this are not searched for symbols.
@@ -55,6 +56,11 @@ struct Module {
     /// The slots the loader fills with the address of something another
     /// file defines, and the name it looks that up by.
     imports: Vec<(u64, Box<str>)>,
+    /// The functions the loader picks one of several for, by the address
+    /// of the routine that picks, and the slots of this file that hold
+    /// what a routine answered, each with its routine's address.
+    chosen: Vec<(u64, Box<str>)>,
+    answers: Vec<(u64, u64)>,
     /// Where a file of compiled Java code has the runtime fill things in.
     filled: Filled,
 }
@@ -149,6 +155,44 @@ fn defined(file: &object::File) -> Vec<Symbol> {
                 name: name.into(),
             })
         })
+        .collect()
+}
+
+/// The functions `file` has several of under one name, such as a `strlen`
+/// for each kind of processor. The symbol's address is not the function's:
+/// it is that of a routine the loader calls once to learn which to use.
+fn chosen_at_load(file: &object::File) -> Vec<(u64, Box<str>)> {
+    file.symbols()
+        .chain(file.dynamic_symbols())
+        .filter(|s| {
+            let chosen = matches!(
+                s.flags(),
+                SymbolFlags::Elf { st_info, .. } if st_info.st_type() == object::elf::STT_GNU_IFUNC
+            );
+            chosen && !s.is_undefined() && s.address() != 0
+        })
+        .filter_map(|s| {
+            let name = s.name().ok().filter(|name| !name.is_empty())?;
+            Some((s.address(), name.into()))
+        })
+        .collect()
+}
+
+/// The slots of `file` the loader fills with what such a routine answers,
+/// each with the address of its routine.
+fn answers(file: &object::File) -> Vec<(u64, u64)> {
+    let asks = match file.architecture() {
+        object::Architecture::Aarch64 => object::elf::R_AARCH64_IRELATIVE,
+        object::Architecture::X86_64 => object::elf::R_X86_64_IRELATIVE,
+        _ => return Vec::new(),
+    };
+    file.dynamic_relocations()
+        .into_iter()
+        .flatten()
+        .filter(|(_, relocation)| {
+            matches!(relocation.flags(), RelocationFlags::Elf { r_type } if r_type == asks)
+        })
+        .map(|(slot, relocation)| (slot, relocation.addend() as u64))
         .collect()
 }
 
@@ -308,6 +352,8 @@ impl Module {
             symbols,
             functions,
             imports,
+            chosen: chosen_at_load(&file),
+            answers: answers(&file),
             filled: Filled {
                 methods: stretch(&file, "oatbssmethods"),
                 objects: stretch(&file, "oatbssroots"),
@@ -604,6 +650,71 @@ impl Process<'_> {
         })
     }
 
+    /// Where in memory the address `vaddr` of the image at `base` in the
+    /// file `path` is.
+    fn placed(&self, path: &str, base: u64, module: &Module, vaddr: u64) -> Option<u64> {
+        let file_offset = module.offset_of(vaddr)? + base;
+        let mapped = self.regions.iter().find(|r| {
+            r.path == path && file_offset >= r.offset && file_offset - r.offset < r.len()
+        })?;
+        Some(mapped.start + (file_offset - mapped.offset))
+    }
+
+    /// The function the loader settled on for the name whose routine is at
+    /// `routine` in the image at `base` in `path`: what a slot filled with
+    /// the routine's answer holds, in that file or in one that takes the
+    /// name from it.
+    fn settled_on(
+        &mut self,
+        path: &str,
+        base: u64,
+        module: &Module,
+        routine: u64,
+        name: &str,
+    ) -> Option<u64> {
+        let memory = ProcMem::open(self.pid, false).ok()?;
+        let held = |process: &Self, slot: u64| {
+            let mut word = [0u8; 8];
+            (memory.read(slot, &mut word).ok()? == 8).then_some(())?;
+            let addr = u64::from_le_bytes(word);
+            // The answer is code of the file that has the name.
+            process
+                .region_at(addr)
+                .filter(|r| r.path == path && r.perms.contains('x'))
+                .map(|_| addr)
+        };
+        let own = module
+            .answers
+            .iter()
+            .filter(|(_, asked)| *asked == routine)
+            .find_map(|(slot, _)| held(self, self.placed(path, base, module, *slot)?));
+        if own.is_some() {
+            return own;
+        }
+        let regions = self.regions.clone();
+        let mut seen: Vec<(&str, u64)> = Vec::new();
+        for region in regions.iter().filter(|r| r.path.starts_with('/')) {
+            let Some((other_base, other)) = self.module(region) else {
+                continue;
+            };
+            if seen.contains(&(region.path.as_str(), other_base)) {
+                continue;
+            }
+            seen.push((&region.path, other_base));
+            let found = other
+                .imports
+                .iter()
+                .filter(|(_, import)| &**import == name)
+                .find_map(|(slot, _)| {
+                    held(self, self.placed(&region.path, other_base, &other, *slot)?)
+                });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
     /// Symbols whose name contains `query`, best matches first. A query
     /// with `::` in it matches when every part is in the name, which is how
     /// a mangled C++ name holds them.
@@ -624,23 +735,27 @@ impl Process<'_> {
                 continue;
             }
             seen.push(key);
-            for symbol in &module.symbols {
-                if !parts.iter().all(|p| contains_ignore_case(&symbol.name, p)) {
-                    continue;
+            let asked = |name: &str| parts.iter().all(|p| contains_ignore_case(name, p));
+            let mut matches: Vec<(&str, u64, u64)> = module
+                .symbols
+                .iter()
+                .filter(|symbol| asked(&symbol.name))
+                .filter_map(|symbol| {
+                    let addr = self.placed(&region.path, base, &module, symbol.addr)?;
+                    Some((&*symbol.name, addr, symbol.size))
+                })
+                .collect();
+            // A name the loader chose a function for is where that
+            // function is, not where the routine that chose is.
+            for (routine, name) in module.chosen.iter().filter(|(_, name)| asked(name)) {
+                if let Some(addr) = self.settled_on(&region.path, base, &module, *routine, name) {
+                    let size = self.function_len(addr).unwrap_or(0);
+                    matches.retain(|(other, ..)| other != &&**name);
+                    matches.push((name, addr, size));
                 }
-                // Where the symbol is in memory: the mapping of this file
-                // that covers its place in the image.
-                let Some(file_offset) = module.offset_of(symbol.addr).map(|o| o + base) else {
-                    continue;
-                };
-                let Some(mapped) = regions.iter().find(|r| {
-                    r.path == region.path
-                        && file_offset >= r.offset
-                        && file_offset - r.offset < r.len()
-                }) else {
-                    continue;
-                };
-                let name = demangle(&symbol.name);
+            }
+            for (stored, addr, size) in matches {
+                let name = demangle(stored);
                 let rank = if name.eq_ignore_ascii_case(query) {
                     0
                 } else if name.len() >= query.len()
@@ -655,8 +770,8 @@ impl Process<'_> {
                     SymbolInfo {
                         module: short_name(&region.path).to_string(),
                         name,
-                        addr: mapped.start + (file_offset - mapped.offset),
-                        size: symbol.size,
+                        addr,
+                        size,
                     },
                 ));
             }
@@ -754,6 +869,20 @@ mod tests {
         assert_eq!(exact.name, "getpid");
         assert_eq!(exact.addr, libc::getpid as *const () as u64);
         assert!(process.find("no_such_symbol_anywhere", 5).0.is_empty());
+    }
+
+    #[test]
+    fn a_function_the_loader_chose_is_found_by_its_name() {
+        let me = std::process::id() as i32;
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+
+        // The C library has a strlen for each kind of processor; the one
+        // in use is what the name must lead to.
+        let in_use = libc::strlen as *const () as u64;
+        let (found, _) = process.find("strlen", 50);
+        let exact = found.iter().find(|s| s.name == "strlen").expect("strlen");
+        assert_eq!(exact.addr, in_use);
     }
 
     /// A stripped library made of

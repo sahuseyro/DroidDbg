@@ -281,6 +281,7 @@ impl Conn {
                         })
                     }
                 });
+                let page_only = insn.text.starts_with("adrp ");
                 Instruction {
                     addr: at,
                     len: (end - offset) as u8,
@@ -288,7 +289,12 @@ impl Conn {
                     kind: insn.kind,
                     target: insn.target,
                     symbol: process.name(at),
-                    target_symbol: insn.target.and_then(|t| process.name(t)),
+                    // adrp names a page, not what the code is after: the
+                    // instruction that adds the rest says that.
+                    target_symbol: insn
+                        .target
+                        .filter(|_| !page_only)
+                        .and_then(|t| process.name(t)),
                     refers,
                 }
             })

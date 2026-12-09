@@ -384,11 +384,24 @@ fn symbol_label(symbol: &SymbolRef) -> String {
 }
 
 fn region_label(region: &MapRegion, addr: u64) -> String {
-    let name = match region.path.rsplit('/').next() {
-        Some(name) if !name.is_empty() => name,
-        _ => "anonymous memory",
+    // A file goes by its name alone. What is no file keeps its whole name,
+    // which may have a path in it: `[anon:dalvik-/system/framework/boot.art]`.
+    let name = match region.path.as_str() {
+        "" => "anonymous memory",
+        path if path.starts_with('/') => path.rsplit('/').next().unwrap_or(path),
+        path => path,
     };
     format!("{name}+{:#x}", addr - region.start + region.offset)
+}
+
+/// An address without the tag Android's allocator puts in the top byte of
+/// the pointers it hands out. The processor ignores that byte; the list of
+/// mappings does not have it.
+fn untagged(addr: u64) -> u64 {
+    match addr >> 56 {
+        0 | 0xff => addr,
+        _ => addr & 0x00ff_ffff_ffff_ffff,
+    }
 }
 
 fn reason_text(stop: &StopInfo) -> String {
@@ -716,9 +729,10 @@ impl Server {
     /// Names addresses: the function when a symbol covers it, otherwise
     /// the file and offset, or nothing for what is not mapped.
     fn locate(&mut self, pid: i32, addrs: &[u64]) -> Result<Vec<Option<String>>, String> {
+        let addrs: Vec<u64> = addrs.iter().map(|&addr| untagged(addr)).collect();
         let Reply::Names { names } = self.ask(Command::Symbolize {
             pid,
-            addrs: addrs.to_vec(),
+            addrs: addrs.clone(),
         })?
         else {
             return Err("unexpected reply".into());
@@ -1849,5 +1863,40 @@ impl Server {
             let _ = write!(out, "\n{text}");
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(path: &str) -> MapRegion {
+        MapRegion {
+            start: 0x7000_0000,
+            end: 0x7001_0000,
+            perms: "rw-p".into(),
+            offset: 0,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn a_region_that_is_no_file_keeps_its_whole_name() {
+        let label = |path: &str| region_label(&region(path), 0x7000_5b78);
+        assert_eq!(label("/system/lib64/libc.so"), "libc.so+0x5b78");
+        assert_eq!(
+            label("[anon:dalvik-/system/framework/boot.art]"),
+            "[anon:dalvik-/system/framework/boot.art]+0x5b78"
+        );
+        assert_eq!(label("[stack]"), "[stack]+0x5b78");
+        assert_eq!(label(""), "anonymous memory+0x5b78");
+    }
+
+    #[test]
+    fn a_tagged_pointer_is_looked_up_without_its_tag() {
+        assert_eq!(untagged(0xb400_0071_bbf9_c148), 0x0000_0071_bbf9_c148);
+        assert_eq!(untagged(0x0000_0071_bbf9_c148), 0x0000_0071_bbf9_c148);
+        // The kernel's own addresses are not tagged ones.
+        assert_eq!(untagged(0xffff_ff80_0000_1000), 0xffff_ff80_0000_1000);
     }
 }
