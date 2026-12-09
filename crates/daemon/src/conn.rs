@@ -16,7 +16,7 @@ use droiddbg_proto::{
     StackFrame, Watchpoint, PROTOCOL_VERSION,
 };
 
-use crate::{launch, pseudo};
+use crate::{anr, launch, pseudo};
 
 /// How much memory is read to see whether an address holds a text.
 const TEXT_PEEK: usize = 400;
@@ -77,6 +77,9 @@ struct Conn {
     policy: Policy,
     writer: Writer,
     sessions: HashMap<i32, Session>,
+    /// Kept while there is a session, so that Android does not offer to
+    /// close an app for being stopped.
+    patience: Option<anr::Patience>,
     symbols: Symbols,
     /// What this client has written into each process, to list and undo.
     patches: HashMap<i32, PatchSet>,
@@ -90,6 +93,7 @@ pub fn run(mut reader: impl Read, writer: Box<dyn Write + Send>, policy: Policy)
         policy,
         writer: Arc::new(Mutex::new(writer)),
         sessions: HashMap::new(),
+        patience: None,
         symbols: Symbols::default(),
         patches: HashMap::new(),
         searches: HashMap::new(),
@@ -558,6 +562,11 @@ impl Conn {
                 self.sessions.remove(&pid);
             }
         }
+        if self.sessions.is_empty() {
+            self.patience = None;
+        } else if self.patience.is_none() {
+            self.patience = Some(anr::Patience::start());
+        }
         result
     }
 
@@ -871,22 +880,27 @@ fn narrow_backtrace(
         symbol: process.name(pc),
         guessed,
     };
+    let thumb = regs
+        .values
+        .iter()
+        .any(|r| r.name == "cpsr" && r.value & 0x20 != 0);
+    let mode = if thumb {
+        arm32::Mode::Thumb
+    } else {
+        arm32::Mode::Arm
+    };
     let mut frames = vec![frame(process, regs.pc, regs.sp, false)];
     let mut known_lr = true;
     let mut ended = false;
     while frames.len() < max {
         let (pc, sp) = (now[15] as u64 & !1, now[13]);
         let innermost = frames.len() == 1;
-        // A function that has not run its first instruction has saved
-        // nothing yet: its caller is where the link register says.
-        let at_entry = innermost && process.name(pc).is_some_and(|s| s.offset == 0);
-        let found = if at_entry {
-            now[15] = now[14];
-            ehabi::Found::Caller
+        let found = if innermost {
+            leave_innermost(process, read, is_code, &mut now, mode)
         } else {
             // A return address is just past the call; the call is what
             // belongs to the calling function.
-            let inside = if innermost { pc } else { pc.saturating_sub(2) };
+            let inside = pc.saturating_sub(2);
             match process.unwind_table(inside) {
                 Some((table, len)) => ehabi::caller(read, &mut now, table, len, inside),
                 None => ehabi::Found::Nothing,
@@ -914,12 +928,85 @@ fn narrow_backtrace(
     if !ended && frames.len() < max {
         let lr = if known_lr { now[14] as u64 } else { 0 };
         let most = (frames.len() + GUESSED_FRAMES).min(max) - frames.len() + 1;
-        let guessed = arm32::backtrace(now[15] as u64, now[13] as u64, lr, read, is_code, most);
+        // A call that names the function it goes to was not made by
+        // anything running in another one. Calls that go by way of a
+        // table between libraries, or through a register, say nothing.
+        let mut fits = |inside: u64, to: u64| {
+            if process.name(to).map_or(true, |called| called.offset != 0) {
+                return true;
+            }
+            process
+                .name(inside)
+                .map_or(true, |here| inside - here.offset.min(inside) == to)
+        };
+        let (pc, sp) = (now[15] as u64, now[13] as u64);
+        let guessed = arm32::backtrace(pc, sp, lr, read, is_code, &mut fits, most);
         for (pc, sp) in guessed.into_iter().skip(1) {
             frames.push(frame(process, pc, sp, true));
         }
     }
     frames
+}
+
+/// How far into a function its first instructions are still read through.
+const START_REACH: u64 = 64;
+
+/// Takes `now`, the registers of a thread where it stopped, to those of
+/// the function that called the one it is in.
+///
+/// A table describes a function as it is once it has saved what it means
+/// to save, and for those written by hand, as the ones that make system
+/// calls are, it often says nothing of what they put on the stack. So
+/// near a function's start its instructions are read as well, and where
+/// the two disagree the instructions are believed.
+fn leave_innermost(
+    process: &mut Process,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+    is_code: &dyn Fn(u64) -> bool,
+    now: &mut [u32; 16],
+    mode: arm32::Mode,
+) -> ehabi::Found {
+    let pc = now[15] as u64 & !1;
+    let mut by_table = *now;
+    let table = match process.unwind_table(pc) {
+        Some((table, len)) => ehabi::caller(read, &mut by_table, table, len, pc),
+        None => ehabi::Found::Nothing,
+    };
+    let mut by_reading = || {
+        let start = process.name(pc).filter(|s| s.offset <= START_REACH)?;
+        let mut code = vec![0u8; start.offset as usize];
+        if !code.is_empty() && !read(pc - start.offset, &mut code) {
+            return None;
+        }
+        let saved = arm32::saved_at_start(mode, &code)?;
+        let mut then = *now;
+        for (index, register) in saved.iter().enumerate() {
+            if let Some(register) = register {
+                let mut word = [0u8; 4];
+                if !read(now[13] as u64 + 4 * index as u64, &mut word) {
+                    return None;
+                }
+                then[*register] = u32::from_le_bytes(word);
+            }
+        }
+        then[13] = now[13].checked_add(4 * saved.len() as u32)?;
+        then[15] = then[14];
+        let back = then[15] as u64;
+        (is_code(back & !1) && arm32::follows_call(back, read)).then_some(then)
+    };
+    let agrees = |then: &[u32; 16]| table == ehabi::Found::Caller && by_table[13] == then[13];
+    match by_reading() {
+        Some(then) if !agrees(&then) => {
+            *now = then;
+            ehabi::Found::Caller
+        }
+        _ => {
+            if table == ehabi::Found::Caller {
+                *now = by_table;
+            }
+            table
+        }
+    }
 }
 
 fn target_pid(cmd: &Command) -> Option<i32> {

@@ -21,8 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
-    Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason, SyscallRecord, ThreadInfo,
-    Watchpoint,
+    DeliveredSignal, Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason,
+    SyscallRecord, ThreadInfo, Watchpoint,
 };
 use libc::{c_int, c_long, pid_t};
 
@@ -39,6 +39,7 @@ const PTRACE_SINGLESTEP: c_int = 9;
 pub(crate) const PTRACE_DETACH: c_int = 17;
 pub(crate) const PTRACE_SYSCALL: c_int = 24;
 pub(crate) const PTRACE_GETEVENTMSG: c_int = 0x4201;
+const PTRACE_GETSIGINFO: c_int = 0x4202;
 const PTRACE_GETREGSET: c_int = 0x4204;
 const PTRACE_SETREGSET: c_int = 0x4205;
 pub(crate) const PTRACE_SEIZE: c_int = 0x4206;
@@ -87,6 +88,33 @@ const PATH_BYTES: usize = 256;
 /// else is passed straight through: Android runtimes use SIGSEGV and the
 /// real-time signals internally, and stopping on them would be noise.
 const REPORTED_SIGNALS: &[c_int] = &[libc::SIGILL, libc::SIGABRT, libc::SIGBUS, libc::SIGFPE];
+
+/// The signal bionic keeps for asking a process to have its threads'
+/// stacks written out: the fourth of the real-time ones.
+const DUMP_REQUEST: c_int = 35;
+
+/// How a signal a process sent with `kill` or `sigqueue` is marked, as
+/// against one the kernel raised for something the thread did.
+const SI_USER: c_int = 0;
+const SI_QUEUE: c_int = -1;
+const SI_TKILL: c_int = -6;
+
+/// The process that sent the signal `tid` has just stopped for, when it
+/// was sent by one.
+fn sender(tid: pid_t) -> Option<i32> {
+    // What the kernel fills in: three numbers, then on a 64-bit system a
+    // gap, then for a signal that was sent the sender's pid.
+    #[repr(C, align(8))]
+    struct Info([i32; 32]);
+    let mut info = Info([0; 32]);
+    ptrace(PTRACE_GETSIGINFO, tid, 0, &mut info as *mut Info as usize).ok()?;
+    let pid_at = if cfg!(target_pointer_width = "64") {
+        4
+    } else {
+        3
+    };
+    matches!(info.0[2], SI_USER | SI_QUEUE | SI_TKILL).then_some(info.0[pid_at])
+}
 
 pub type EventSink = Box<dyn Fn(Event) + Send>;
 
@@ -193,6 +221,7 @@ impl Session {
                     quiet: 0,
                     mem: None,
                     narrow: false,
+                    delivered: Vec::new(),
                     sink,
                 };
                 let begun = begin(&mut engine).map(|()| engine.pid);
@@ -443,6 +472,9 @@ struct Engine {
     /// breakpoint then says which by its lowest bit, as a pointer to a
     /// function does.
     narrow: bool,
+    /// Signals given to a thread while it was stepped, until the stop
+    /// that ends the step reports them.
+    delivered: Vec<DeliveredSignal>,
     sink: EventSink,
 }
 
@@ -825,7 +857,14 @@ impl Engine {
                 Outcome::Stop {
                     reason: StopReason::Signal,
                     signal,
-                } if !REPORTED_SIGNALS.contains(&signal) => self.resume(tid),
+                } if !REPORTED_SIGNALS.contains(&signal) => {
+                    // The thread a step out is following, on its way
+                    // through a call.
+                    if self.trace.as_ref().is_some_and(|trace| trace.tid == tid) {
+                        self.note_delivered(tid, signal);
+                    }
+                    self.resume(tid)
+                }
                 Outcome::Stop { reason, signal } => {
                     let _ = self.halt();
                     if self.threads.is_empty() {
@@ -924,6 +963,17 @@ impl Engine {
                 },
                 signal: 0,
             },
+            // Another process asking for a dump of this one's threads, as
+            // Android does of an app that does not answer. The helper
+            // that makes the dump has to attach as a debugger, which it
+            // cannot while this one is; left to arrive, the request only
+            // takes the thread off into a handler that waits for it.
+            0 if signal == DUMP_REQUEST && sender(tid).is_some_and(|from| from != self.pid) => {
+                Outcome::Stop {
+                    reason: StopReason::Interrupt,
+                    signal: 0,
+                }
+            }
             0 => {
                 if let Some(tracee) = self.threads.get_mut(&tid) {
                     tracee.pending_signal = signal;
@@ -1382,6 +1432,19 @@ impl Engine {
             signal,
             pc: self.pc(tid),
             addr,
+            delivered: std::mem::take(&mut self.delivered),
+        }
+    }
+
+    /// Keeps, for the stop that ends the step under way, that `tid` is
+    /// about to be given `signal`.
+    fn note_delivered(&mut self, tid: i32, signal: c_int) {
+        // A step that never ends should not collect these for ever.
+        if self.delivered.len() < 16 {
+            self.delivered.push(DeliveredSignal {
+                signal,
+                sender: sender(tid).unwrap_or(0),
+            });
         }
     }
 
@@ -1733,7 +1796,10 @@ impl Engine {
                 Outcome::Stop {
                     reason: StopReason::Signal,
                     signal,
-                } if !REPORTED_SIGNALS.contains(&signal) => continue,
+                } if !REPORTED_SIGNALS.contains(&signal) => {
+                    self.note_delivered(tid, signal);
+                    continue;
+                }
                 Outcome::Stop { reason, signal } => return Ok(self.stop_info(tid, reason, signal)),
             }
         }

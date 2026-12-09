@@ -19,7 +19,7 @@ use droiddbg_proto::ProcessInfo;
 const WAIT: Duration = Duration::from_secs(20);
 
 const AM: &str = "/system/bin/am";
-const CMD: &str = "/system/bin/cmd";
+pub(crate) const CMD: &str = "/system/bin/cmd";
 
 /// Whether `package` can be the name of an app: words of letters, digits
 /// and underscores with dots between, as Android requires, which also

@@ -166,7 +166,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "stack",
         about: "The words on the stack of a stopped thread, from the stack pointer up, with return addresses and pointers named.",
-        params: &[PID, TID, ("words", "integer", "How many 8-byte words, default 24", false)],
+        params: &[PID, TID, ("words", "integer", "How many words, of 8 bytes or 4 in a 32-bit process, default 24", false)],
     },
     Tool {
         name: "step",
@@ -809,6 +809,33 @@ impl Server {
                 let _ = write!(out, "\nnext instruction: {}", insn.text);
             }
         }
+        if !stop.delivered.is_empty() {
+            let names = match self.ask(Command::ListProcesses {}) {
+                Ok(Reply::Processes { processes }) => processes,
+                _ => Vec::new(),
+            };
+            let signals: Vec<String> = stop
+                .delivered
+                .iter()
+                .map(|s| {
+                    let from = match names.iter().find(|p| p.pid == s.sender) {
+                        _ if s.sender == 0 => " raised by the kernel".to_string(),
+                        _ if s.sender == pid => " sent by the process itself".to_string(),
+                        Some(p) => format!(" sent by process {} ({})", s.sender, p.name),
+                        None => format!(" sent by process {}", s.sender),
+                    };
+                    format!("signal {}{from}", s.signal)
+                })
+                .collect();
+            let _ = write!(
+                out,
+                "\nWhile thread {} was stepping it was given {}. A signal the program handles \
+                 takes the thread into its handler, so this stop may be inside that handler \
+                 and not where the step was heading; the backtrace shows which.",
+                stop.tid,
+                signals.join(", ")
+            );
+        }
         if stop.reason == StopReason::Watchpoint {
             out.push_str(
                 "\nThe access has already happened. The instruction that made it is the one before pc, \
@@ -939,11 +966,25 @@ impl Server {
         self.check_process(pid, "write to")?;
         let addr = self.address(pid, args.get("address"))?;
         let bytes = parse_hex_bytes(text(args, "hex").ok_or("hex is required")?)?;
+        let read = Command::ReadMem {
+            pid,
+            addr,
+            len: bytes.len() as u32,
+        };
+        let same = self
+            .link()?
+            .call(read, &[])
+            .is_ok_and(|(_, before)| before == bytes);
         match self
             .link()?
             .call(Command::WriteMem { pid, addr }, &bytes)?
             .0
         {
+            Reply::Written { len } if same => Ok(format!(
+                "Wrote {len} bytes at {}, the same bytes that were there: nothing changed, \
+                 so no patch is listed and there is nothing to revert.",
+                hex(addr)
+            )),
             Reply::Written { len } => Ok(format!("Wrote {len} bytes at {}.", hex(addr))),
             _ => Err("unexpected reply".into()),
         }
@@ -1213,6 +1254,7 @@ impl Server {
             signal: 0,
             pc: regs.pc,
             addr: None,
+            delivered: Vec::new(),
         };
         let target = self.link()?.targets.entry(pid).or_default();
         *target = Default::default();
@@ -1403,7 +1445,20 @@ impl Server {
             .chunks_exact(width)
             .map(|c| c.iter().rev().fold(0, |all, byte| all << 8 | *byte as u64))
             .collect();
-        let places = self.locate(pid, &values)?;
+        let mut places = self.locate(pid, &values)?;
+        if width == 4 {
+            // An odd word that leads into a function is a return address
+            // into Thumb code, where the lowest bit is not part of the
+            // place: named without it, it reads as in the backtrace.
+            let even: Vec<u64> = values.iter().map(|v| v & !1).collect();
+            for ((value, place), plain) in
+                values.iter().zip(&mut places).zip(self.locate(pid, &even)?)
+            {
+                if value & 1 == 1 && plain.as_ref().is_some_and(|p| p.contains('!')) {
+                    *place = plain;
+                }
+            }
+        }
         let mut out = format!("Thread {tid}, sp = {}\n", hex(regs.sp));
         for (index, (value, place)) in values.iter().zip(places).enumerate() {
             let _ = write!(out, "sp+{:#05x}  ", index * width);
@@ -1534,6 +1589,7 @@ impl Server {
             signal: 0,
             pc: regs.pc,
             addr: None,
+            delivered: Vec::new(),
         };
         self.link()?.targets.entry(pid).or_default().stop = Some(stop.clone());
         self.describe_stop(pid, &stop)

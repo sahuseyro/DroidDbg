@@ -34,7 +34,8 @@ places:
   an even one is decided as for `disasm`. Breakpoints are listed by the
   even address the code is at.
 - `backtrace` follows the tables each library carries for unwinding
-  (`.ARM.exidx`). Where there is none, as in code compiled from Java, it
+  (`.ARM.exidx`), and near the start of the innermost function reads its
+  instructions for what it has saved so far. Where there is no table, as in code compiled from Java, it
   gives up to eight more frames from the words on the stack that point to
   just after a call, each with `guessed` set: a word left from an earlier
   call can appear as a frame too many.
@@ -349,6 +350,20 @@ reading its response.
 - `step` runs one instruction on one thread while the rest stay stopped. A
   step that lands in a blocking system call is interrupted after two
   seconds and reported with reason `interrupt`.
+- A signal the program handles itself is not reported as a stop; it is
+  given to the thread when that next runs. If that happens during a step,
+  the step ends on the first instruction of the handler, and the stop
+  that ends it lists the signal in `delivered`, as `signal` and `sender`
+  (the sending process, 0 for the kernel).
+- A request from another process for a dump of the target's stacks
+  (signal 35, as Android sends an app that does not answer) is dropped
+  while the daemon is attached: the helper that would make the dump
+  cannot attach beside a debugger.
+- While any session is open the daemon runs `cmd activity monitor` and
+  answers it, so that Android keeps waiting for a debugged app that does
+  not answer instead of offering to close it. Other apps are answered as
+  Android would have done by itself. Only one program can have that
+  role, so another `am monitor` started meanwhile takes it away.
 - Breakpoints are software breakpoints and belong to the whole process.
   They are written into memory only while the target runs. A thread that
   reaches one stops with reason `breakpoint` and `pc` at the breakpoint.

@@ -5,6 +5,7 @@
 //! process, so every connection is authenticated by the peer's uid
 //! (`SO_PEERCRED`) before a single request is read.
 
+mod anr;
 mod conn;
 mod launch;
 pub mod pseudo;

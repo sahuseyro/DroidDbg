@@ -582,6 +582,19 @@ pub struct StopInfo {
     /// For `Watchpoint` stops, the address of the watchpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<u64>,
+    /// Signals the thread was given while it was being stepped. Each one
+    /// the program handles has taken the thread into its handler, which
+    /// is then where the step ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<DeliveredSignal>,
+}
+
+/// A signal that reached a thread in the middle of a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredSignal {
+    pub signal: i32,
+    /// The process that sent it, or 0 when it came from the kernel.
+    pub sender: i32,
 }
 
 /// One call in a backtrace.

@@ -167,8 +167,10 @@ A session looks like this:
 ## What to keep in mind
 
 - An attached process is stopped until it is resumed. An assistant that
-  attaches to an app and then thinks for a minute leaves that app frozen,
-  and Android may decide it is not responding.
+  attaches to an app and then thinks for a minute leaves that app frozen.
+  The daemon tells Android to keep waiting for it rather than offer to
+  close it, but the app on screen still does not react, and what it
+  missed meanwhile (a network reply, a frame, a timer) it has missed.
 - `write_memory` and `set_register` change the running program. Memory
   written through the server can be put back with `revert_patch` for as long
   as the server runs; a register cannot.

@@ -156,12 +156,47 @@ fn step_delivers_a_handled_signal_instead_of_reporting_it() {
 
     // The signal waits for the stopped shell and arrives with its next step.
     send_signal(pid, 10);
+    let mut delivered = Vec::new();
     for _ in 0..50 {
         let stop = session.step(pid).unwrap();
         assert_eq!(stop.reason, StopReason::Trap, "{stop:?}");
         assert_eq!(stop.signal, 0);
+        delivered.extend(stop.delivered);
     }
+    // The step it arrived with says so, and who sent it: the kill
+    // command, a process of its own.
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].signal, 10);
+    assert!(delivered[0].sender > 0 && delivered[0].sender != pid);
     session.detach().unwrap();
+}
+
+#[test]
+fn a_request_for_a_dump_from_outside_is_not_passed_on() {
+    let mut target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).unwrap();
+    session.cont().unwrap();
+
+    // The shell has no handler for this signal, so it would die of it.
+    send_signal(pid, 35);
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    assert!(!session.threads().unwrap()[0].stopped);
+    session.interrupt().unwrap();
+    session.regs(pid).unwrap();
+    // Any other it has no handler for still ends it.
+    session.cont().unwrap();
+    send_signal(pid, 36);
+    let event = rx.recv_timeout(Duration::from_secs(5)).expect("exit event");
+    assert_eq!(
+        event,
+        Event::Exited {
+            pid,
+            status: ExitStatus::Signal(36)
+        }
+    );
+    let _ = target.0.wait();
 }
 
 /// The calls reported within `wait`, in order.

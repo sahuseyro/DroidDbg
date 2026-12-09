@@ -356,24 +356,189 @@ pub fn follows_call(addr: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> bool {
     (first >> 11 == 0b11110 && second & 0xc000 == 0xc000) || second & 0xff87 == 0x4780
 }
 
+/// Where the call that returns to `addr` goes, if the call itself says:
+/// `addr` is a pointer with its lowest bit saying Thumb, and one that
+/// [`follows_call`]. `None` for a call through a register.
+pub fn call_target(addr: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64> {
+    let mut before = [0u8; 4];
+    let start = (addr & !1).checked_sub(4)?;
+    if !read(start, &mut before) {
+        return None;
+    }
+    if addr & 1 == 0 {
+        return branch_target(Mode::Arm, &before, start);
+    }
+    // The two bytes before a short call through a register can look like
+    // the start of a long one; then where it would go is not code, or not
+    // the start of anything, and no harm comes of it.
+    match half(&before, 0) {
+        Some(first) if first >> 11 == 0b11110 => branch_target(Mode::Thumb, &before, start),
+        _ => None,
+    }
+}
+
+/// The 32-bit number a Thumb instruction spells in twelve bits.
+fn thumb_immediate(bits: u32) -> u32 {
+    let low = bits & 0xff;
+    if bits >> 10 == 0 {
+        return match (bits >> 8) & 3 {
+            0 => low,
+            1 => low << 16 | low,
+            2 => low << 24 | low << 8,
+            _ => low << 24 | low << 16 | low << 8 | low,
+        };
+    }
+    (0x80 | (low & 0x7f)).rotate_right(bits >> 7)
+}
+
+/// What the instructions in `code`, a function's first ones up to where
+/// it now stands, have put on the stack: a word for each four bytes from
+/// the stack pointer up, the register saved there or `None` for room that
+/// was only made. Nothing when the instructions are not all there, or one
+/// of them jumps, or moves the stack pointer in a way not followed here:
+/// then this cannot be told from reading straight through.
+pub fn saved_at_start(mode: Mode, code: &[u8]) -> Option<Vec<Option<usize>>> {
+    let mut stack: Vec<Option<usize>> = Vec::new();
+    let push = |stack: &mut Vec<Option<usize>>, registers: u32| {
+        let saved = (0..16).filter(|r| registers >> r & 1 == 1).map(Some);
+        drop(stack.splice(0..0, saved));
+    };
+    let room = |stack: &mut Vec<Option<usize>>, bytes: u32| {
+        if bytes % 4 != 0 || bytes > 0x10000 {
+            return None;
+        }
+        drop(stack.splice(0..0, std::iter::repeat(None).take(bytes as usize / 4)));
+        Some(())
+    };
+    let mut at = 0;
+    while at < code.len() {
+        match mode {
+            Mode::Arm => {
+                let w = word(code, at)?;
+                at += 4;
+                let always = w >> 28 == 0xe;
+                if w & 0xffff_0000 == 0xe92d_0000 {
+                    push(&mut stack, w & 0xffff);
+                } else if w & 0xffff_0fff == 0xe52d_0004 {
+                    push(&mut stack, 1 << ((w >> 12) & 0xf));
+                } else if w & 0xffff_f000 == 0xe24d_d000 {
+                    room(&mut stack, (w & 0xff).rotate_right(2 * ((w >> 8) & 0xf)))?;
+                } else if always && w & 0x0fbf_0e00 == 0x0d2d_0a00 {
+                    // Floating point registers, pushed.
+                    room(&mut stack, (w & 0xff) * 4)?;
+                } else {
+                    let class = (w >> 25) & 7;
+                    let (to, base) = ((w >> 12) & 0xf, (w >> 16) & 0xf);
+                    let writes_back = w & 1 << 21 != 0 || w & 1 << 24 == 0;
+                    let stops = match class {
+                        // Arithmetic and moves, and jumps through a register.
+                        0 | 1 => {
+                            matches!(w & 0x0fff_ffd0, 0x012f_ff10)
+                                || (matches!(to, 13 | 15) && (w >> 23) & 3 != 2)
+                        }
+                        // One register read or written.
+                        2 | 3 => (base == 13 && writes_back) || (to == 15 && w & 1 << 20 != 0),
+                        // Several.
+                        4 => (base == 13 && w & 1 << 21 != 0) || (w & 0x0010_8000 == 0x0010_8000),
+                        5 => true,
+                        // Floating point registers taken back off.
+                        6 => base == 13 && w & 1 << 21 != 0,
+                        _ => false,
+                    };
+                    if stops {
+                        return None;
+                    }
+                }
+            }
+            Mode::Thumb => {
+                let first = half(code, at)?;
+                if !long_thumb(first) {
+                    at += 2;
+                    if first & 0xfe00 == 0xb400 {
+                        push(&mut stack, (first & 0xff) | (first & 0x100) << 6);
+                    } else if first & 0xff80 == 0xb080 {
+                        room(&mut stack, (first & 0x7f) * 4)?;
+                    } else {
+                        let stops = first & 0xfe00 == 0xbc00
+                            || first & 0xff80 == 0xb000
+                            // A jump, on a condition or not; 0xdf is a
+                            // system call, which comes back.
+                            || (first & 0xf000 == 0xd000 && first >> 8 != 0xdf)
+                            || first & 0xf800 == 0xe000
+                            || first & 0xff00 == 0x4700
+                            || first & 0xf500 == 0xb100
+                            // add and mov into sp or pc.
+                            || (first & 0xfd00 == 0x4400 && matches!(first & 0x87, 0x85 | 0x87));
+                        if stops {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                let second = half(code, at + 2)?;
+                at += 4;
+                let to = (second >> 8) & 0xf;
+                if first == 0xe92d {
+                    push(&mut stack, second & 0x5fff);
+                } else if first == 0xf84d && second & 0x0fff == 0x0d04 {
+                    push(&mut stack, 1 << (second >> 12));
+                } else if first & 0xfbef == 0xf1ad && second & 0x8f00 == 0x0d00 {
+                    let bits = (first >> 10 & 1) << 11 | (second >> 12 & 7) << 8 | (second & 0xff);
+                    room(&mut stack, thumb_immediate(bits))?;
+                } else if first & 0xfbff == 0xf2ad && second & 0x8f00 == 0x0d00 {
+                    let bits = (first >> 10 & 1) << 11 | (second >> 12 & 7) << 8 | (second & 0xff);
+                    room(&mut stack, bits)?;
+                } else if first & 0xffbf == 0xed2d && second & 0x0e00 == 0x0a00 {
+                    room(&mut stack, (second & 0xff) * 4)?;
+                } else {
+                    let stops = (first & 0xf800 == 0xf000 && second & 0x8000 != 0)
+                        // Several registers read or written with sp moved,
+                        // and jumps through a table.
+                        || (first & 0xfe4f == 0xe80d && first & 0x20 != 0)
+                        || first & 0xfff0 == 0xe8d0 && second & 0xffe0 == 0xf000
+                        // Arithmetic into sp.
+                        || (first & 0xf800 == 0xf000 && second & 0x8000 == 0 && to == 13)
+                        || (first & 0xfe00 == 0xea00 && to == 13)
+                        // A read into pc, or one that moves sp.
+                        || (first & 0xfe50 == 0xf850 && second >> 12 == 15)
+                        || (first & 0xff0f == 0xf80d && second & 0x0900 == 0x0900);
+                    if stops {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(stack)
+}
+
 /// The calls a stopped 32-bit thread is inside, innermost first, each as
 /// where it runs and the stack pointer there. Beyond the innermost, which
 /// the registers give, these are the words on the stack that point to
 /// just after a call: 32-bit code has no chain of frames to follow, so a
 /// word left over from an earlier call can show up as one too many.
+///
+/// `fits` is asked about each such word whose call says where it goes:
+/// given where the frame found before it is running, and that
+/// destination, whether the one can have been called by the other.
 pub fn backtrace(
     pc: u64,
     sp: u64,
     lr: u64,
     read: &dyn Fn(u64, &mut [u8]) -> bool,
     is_code: &dyn Fn(u64) -> bool,
+    fits: &mut dyn FnMut(u64, u64) -> bool,
     max: usize,
 ) -> Vec<(u64, u64)> {
     /// How far up the stack to look, in words.
     const REACH: u64 = 4096;
-    let returns = |word: u64| is_code(word & !1) && follows_call(word, read);
+    let mut returns = |word: u64, inside: u64| {
+        is_code(word & !1)
+            && follows_call(word, read)
+            && call_target(word, read).map_or(true, |to| fits(inside, to))
+    };
     let mut frames = vec![(pc, sp)];
-    if returns(lr) {
+    if returns(lr, pc) {
         frames.push((lr & !1, sp));
     }
     for index in 0..REACH {
@@ -387,7 +552,8 @@ pub fn backtrace(
         }
         let word = u32::from_le_bytes(word) as u64;
         // What the link register already gave is not given twice in a row.
-        if returns(word) && frames.last().map(|f| f.0) != Some(word & !1) {
+        let last = frames.last().map_or(pc, |f| f.0);
+        if last != word & !1 && returns(word, last) {
             frames.push((word & !1, at + 4));
         }
     }
@@ -477,6 +643,77 @@ mod tests {
     }
 
     #[test]
+    fn what_a_function_has_saved_is_read_from_its_start() {
+        let arm =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let thumb =
+            |halves: &[u16]| -> Vec<u8> { halves.iter().flat_map(|h| h.to_le_bytes()).collect() };
+
+        // How bionic makes a system call of more than four arguments:
+        // mov ip, sp; push {r4-r7}; ldm ip, {r4-r6}; ldr r7, [pc, #20]; svc 0.
+        let call = arm(&[
+            0xe1a0_c00d,
+            0xe92d_00f0,
+            0xe89c_0070,
+            0xe59f_7014,
+            0xef00_0000,
+        ]);
+        assert_eq!(
+            saved_at_start(Mode::Arm, &call),
+            Some(vec![Some(4), Some(5), Some(6), Some(7)])
+        );
+        assert_eq!(saved_at_start(Mode::Arm, &call[..4]), Some(vec![]));
+        // Once it has taken them back off, or called something, reading
+        // straight through says nothing.
+        assert_eq!(
+            saved_at_start(Mode::Arm, &arm(&[0xe92d_00f0, 0xe8bd_00f0])),
+            None
+        );
+        assert_eq!(
+            saved_at_start(Mode::Arm, &arm(&[0xe92d_4800, 0xeb00_000a])),
+            None
+        );
+        // push {r11, lr}; sub sp, sp, #16.
+        assert_eq!(
+            saved_at_start(Mode::Arm, &arm(&[0xe92d_4800, 0xe24d_d010])),
+            Some(vec![None, None, None, None, Some(11), Some(14)])
+        );
+
+        // push {r4, r5, r7, lr}; add r7, sp, #8; sub sp, #8.
+        assert_eq!(
+            saved_at_start(Mode::Thumb, &thumb(&[0xb5b0, 0xaf02, 0xb082])),
+            Some(vec![None, None, Some(4), Some(5), Some(7), Some(14)])
+        );
+        // push.w {r4-r11, lr}; sub.w sp, sp, #260.
+        let wide = saved_at_start(Mode::Thumb, &thumb(&[0xe92d, 0x4ff0, 0xf5ad, 0x7d82])).unwrap();
+        assert_eq!(wide.len(), 65 + 9);
+        assert_eq!(wide[65..67], [Some(4), Some(5)]);
+        assert_eq!(
+            saved_at_start(Mode::Thumb, &thumb(&[0xb580, 0xf000, 0xf801])),
+            None
+        );
+        assert_eq!(saved_at_start(Mode::Thumb, &thumb(&[0xb580, 0xbd80])), None);
+    }
+
+    #[test]
+    fn a_call_says_where_it_goes_unless_it_is_through_a_register() {
+        let code: Vec<u8> = [0xeb00_000au32, 0xe12f_ff33]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let read = |addr: u64, buf: &mut [u8]| {
+            let at = (addr - 0x1000) as usize;
+            code.get(at..at + buf.len())
+                .map(|bytes| buf.copy_from_slice(bytes))
+                .is_some()
+        };
+        assert!(follows_call(0x1004, &read));
+        assert_eq!(call_target(0x1004, &read), Some(0x1030));
+        assert!(follows_call(0x1008, &read));
+        assert_eq!(call_target(0x1008, &read), None);
+    }
+
+    #[test]
     fn system_calls_and_encodings_are_told_apart() {
         // svc 0 in each encoding.
         assert!(is_syscall(Mode::Arm, &0xef00_0000u32.to_le_bytes()));
@@ -528,14 +765,26 @@ mod tests {
         assert!(follows_call(0x1005, &read));
         assert!(!follows_call(0x1003, &read));
         assert!(follows_call(0x2004, &read));
-        let frames = backtrace(0x1100, 0x8000, 0, &read, &is_code, 16);
+        let mut any = |_: u64, _: u64| true;
+        let frames = backtrace(0x1100, 0x8000, 0, &read, &is_code, &mut any, 16);
         assert_eq!(
             frames,
             [(0x1100, 0x8000), (0x1004, 0x8008), (0x2004, 0x8014)]
         );
         // A link register that holds a return address comes second, once.
-        let frames = backtrace(0x1100, 0x8000, 0x1005, &read, &is_code, 2);
+        let frames = backtrace(0x1100, 0x8000, 0x1005, &read, &is_code, &mut any, 2);
         assert_eq!(frames, [(0x1100, 0x8000), (0x1004, 0x8000)]);
+        // A call that goes somewhere the frame before it is not running
+        // was left there by an earlier one. The Thumb call goes to 0x1006,
+        // the ARM one to 0x2030.
+        let mut asked = Vec::new();
+        let mut fits = |inside: u64, to: u64| {
+            asked.push((inside, to));
+            to != 0x1006
+        };
+        let frames = backtrace(0x1100, 0x8000, 0, &read, &is_code, &mut fits, 16);
+        assert_eq!(frames, [(0x1100, 0x8000), (0x2004, 0x8014)]);
+        assert_eq!(asked, [(0x1100, 0x1006), (0x1100, 0x2030)]);
     }
 
     #[test]
