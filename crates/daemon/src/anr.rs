@@ -8,14 +8,42 @@
 //! running here and told to wait for the apps this debugger holds, and to
 //! carry on as usual for every other.
 
+//!
+//! Android is slow to ask. It first has the app's threads write out
+//! where they are, which a stopped app does only once it runs again, so
+//! the question can come well after the app was let go, even after the
+//! debugger has left it. An app is therefore still waited for a while
+//! after it was last held, and the monitor is kept that long too.
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::launch::CMD;
 
-/// How many debug sessions want it, and the monitor while there are any.
-static RUNNING: Mutex<(usize, Option<Child>)> = Mutex::new((0, None));
+/// How long after an app was last held Android is still told to wait for
+/// it, and the monitor kept after the last session ended.
+const GRACE: Duration = Duration::from_secs(180);
+
+struct Running {
+    /// How many clients have something attached.
+    wanted: usize,
+    monitor: Option<Child>,
+    /// Counts the times `wanted` left or came back to nothing, so that a
+    /// monitor due to be ended can tell it has been wanted since.
+    turn: u64,
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    wanted: 0,
+    monitor: None,
+    turn: 0,
+});
+
+/// The apps held of late, by the name Android knows each process by, and
+/// when each was last seen held.
+static HELD: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 /// Held for as long as a client has something attached.
 pub struct Patience(());
@@ -23,9 +51,10 @@ pub struct Patience(());
 impl Patience {
     pub fn start() -> Patience {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        running.0 += 1;
-        if running.1.is_none() && cfg!(target_os = "android") {
-            running.1 = monitor();
+        running.wanted += 1;
+        running.turn += 1;
+        if running.monitor.is_none() && cfg!(target_os = "android") {
+            running.monitor = monitor();
         }
         Patience(())
     }
@@ -34,16 +63,57 @@ impl Patience {
 impl Drop for Patience {
     fn drop(&mut self) {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        running.0 = running.0.saturating_sub(1);
-        if running.0 == 0 {
-            // With its input closed the monitor ends, and Android goes
-            // back to asking nobody.
-            if let Some(mut child) = running.1.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        running.wanted = running.wanted.saturating_sub(1);
+        if running.wanted > 0 || running.monitor.is_none() {
+            return;
         }
+        running.turn += 1;
+        let turn = running.turn;
+        std::thread::spawn(move || {
+            std::thread::sleep(GRACE);
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            if running.wanted == 0 && running.turn == turn {
+                // With its input closed the monitor ends, and Android
+                // goes back to asking nobody.
+                if let Some(mut child) = running.monitor.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        });
     }
+}
+
+/// The name Android knows process `pid` by.
+fn name_of(pid: i32) -> Option<String> {
+    let called = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let called = called.split(|b| *b == 0).next()?;
+    (!called.is_empty()).then(|| String::from_utf8_lossy(called).into_owned())
+}
+
+/// Notes that the processes `pids` have a session on them right now.
+pub fn holding(pids: impl Iterator<Item = i32>) {
+    for name in pids.filter_map(name_of) {
+        note(&name);
+    }
+}
+
+fn note(name: &str) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(known, since)| known != name && since.elapsed() < GRACE);
+    held.push((name.to_string(), Instant::now()));
+}
+
+/// Whether Android should go on waiting for the app called `name`: it is
+/// held now, or was a short while ago.
+fn waited_for(name: &str) -> bool {
+    if held_here(name) {
+        note(name);
+        return true;
+    }
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.iter()
+        .any(|(known, since)| known == name && since.elapsed() < GRACE)
 }
 
 fn monitor() -> Option<Child> {
@@ -60,7 +130,7 @@ fn monitor() -> Option<Child> {
         let mut heard = Heard::default();
         for line in BufReader::new(output).lines() {
             let Ok(line) = line else { break };
-            if let Some(answer) = heard.answer(&line, &held_here) {
+            if let Some(answer) = heard.answer(&line, &waited_for) {
                 eprintln!(
                     "droiddbgd: Android asked about {}: answered {}",
                     heard.process,
@@ -157,8 +227,12 @@ mod tests {
             droiddbg_core::debug::Session::attach(child.id() as i32, Box::new(|_| {})).unwrap();
         assert!(held_here("sleep"));
         assert!(!held_here("no-such-program"));
+        assert!(!waited_for("no-such-program"));
+        holding([child.id() as i32].into_iter());
         session.detach().unwrap();
+        // Let go, it is still waited for: Android may only now ask.
         assert!(!held_here("sleep"));
+        assert!(waited_for("sleep"));
         let _ = child.kill();
         let _ = child.wait();
     }

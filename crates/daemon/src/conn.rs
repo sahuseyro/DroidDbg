@@ -567,6 +567,7 @@ impl Conn {
         } else if self.patience.is_none() {
             self.patience = Some(anr::Patience::start());
         }
+        anr::holding(self.sessions.keys().copied());
         result
     }
 

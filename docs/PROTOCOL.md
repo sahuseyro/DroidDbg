@@ -361,7 +361,9 @@ reading its response.
   cannot attach beside a debugger.
 - While any session is open the daemon runs `cmd activity monitor` and
   answers it, so that Android keeps waiting for a debugged app that does
-  not answer instead of offering to close it. Other apps are answered as
+  not answer instead of offering to close it. Android asks late, after
+  trying to have the app's threads report, so this goes on for three
+  minutes after an app was last held. Other apps are answered as
   Android would have done by itself. Only one program can have that
   role, so another `am monitor` started meanwhile takes it away.
 - Breakpoints are software breakpoints and belong to the whole process.
