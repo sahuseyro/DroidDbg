@@ -392,6 +392,9 @@ reading its response.
   stepping over everything up to and including its return instruction;
   a function that has not returned after 200000 instructions is given
   up on, with a stop of reason `interrupt`.
+  While a call is run to its return, other threads that pass the place
+  the stepped thread is waited for at are let by one at a time, without
+  the rest of the target being stopped, and the daemon goes on answering.
   All three end early, with the usual event, if a breakpoint or a signal
   stops the target first, and `interrupt` cancels them.
 - Watchpoints use the processor's debug registers, so there are at most

@@ -2,7 +2,7 @@
 
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use droiddbg_core::debug::Session;
 use droiddbg_core::disasm::{self, Arch};
@@ -581,6 +581,86 @@ fn a_step_out_ends_though_other_threads_run_through_the_same_code() {
         );
         assert!(!(outer..outer + 64).contains(&out.pc), "round {round}");
     }
+}
+
+#[test]
+fn a_call_let_run_leaves_the_other_threads_going_and_the_session_answering() {
+    // The main thread's call inside `outer` takes half a second. The place
+    // it is waited for at, just after that call, is passed by three other
+    // threads all that time.
+    let source = "
+        #include <pthread.h>
+        #include <unistd.h>
+        volatile long passes;
+        __attribute__((noinline)) int inner(int x, int wait) {
+            if (wait) usleep(500000);
+            volatile int y = x;
+            return y + 1;
+        }
+        __attribute__((noinline)) int outer(int x, int wait) {
+            volatile int y = inner(x, wait);
+            __sync_fetch_and_add(&passes, 1);
+            return y + 1;
+        }
+        __attribute__((noinline)) void gate(void) { volatile int here = 1; (void)here; }
+        static void *run(void *arg) { volatile int sum = 0; for (;;) sum += outer(sum, 0); return arg; }
+        int main(void) {
+            pthread_t thread;
+            for (int i = 0; i < 3; i++) pthread_create(&thread, 0, run, 0);
+            volatile int sum = 0;
+            for (;;) { gate(); sum += outer(sum, 1); }
+        }
+    ";
+    let Some((target, at)) = compiled("passing", source) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let (outer, passes) = (at("outer"), at("passes"));
+    let count = || {
+        let word = read_memory(pid, passes, 8).unwrap();
+        u64::from_le_bytes(word.try_into().unwrap())
+    };
+
+    // Only the main thread goes through `gate`; from there into `outer`.
+    session.run_to(at("gate")).unwrap();
+    let main = next_stop(&rx).tid;
+    assert_eq!(main, pid);
+    session.step_out(main, true).unwrap();
+    next_stop(&rx);
+    let mut stop = session.step(main).unwrap();
+    for _ in 0..40 {
+        if stop.pc == outer {
+            break;
+        }
+        stop = session.step(main).unwrap();
+    }
+    assert_eq!(stop.pc, outer);
+
+    let before = count();
+    let began = Instant::now();
+    session.step_out(main, true).unwrap();
+    // While the call sleeps the session answers, and promptly.
+    let mut slowest = Duration::ZERO;
+    while began.elapsed() < Duration::from_millis(300) {
+        let asked = Instant::now();
+        session.threads().unwrap();
+        slowest = slowest.max(asked.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slowest < Duration::from_millis(100), "{slowest:?}");
+    let out = next_stop(&rx);
+    assert_eq!((out.reason, out.tid), (StopReason::Trap, main));
+    assert!(!(outer..outer + 96).contains(&out.pc));
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    // The others were not held up for it: they went by many times.
+    let passed = count() - before;
+    assert!(passed > 2000, "{passed} passes");
 }
 
 #[test]

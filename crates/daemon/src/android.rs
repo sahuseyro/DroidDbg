@@ -211,7 +211,11 @@ pub fn way() -> Way {
         return Way::direct();
     }
     found.at = Some(Instant::now());
-    for way in ways() {
+    let ways = ways();
+    if !ways.iter().any(|way| way.program.ends_with("/su")) {
+        record("no su program was found to run cmd through".into());
+    }
+    for way in ways {
         match works(&way) {
             Ok(()) => {
                 record(format!("Android's services answer to {}", way.name()));

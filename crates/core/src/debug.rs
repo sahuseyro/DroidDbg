@@ -426,6 +426,16 @@ enum Outcome {
     },
 }
 
+/// What came of letting a thread past a breakpoint that is not for it.
+enum Passing {
+    /// The breakpoint is not one to be let past.
+    No,
+    Done,
+    /// It was let past, and the thread the breakpoint is for was found to
+    /// have arrived at it.
+    Arrived(i32),
+}
+
 #[derive(PartialEq)]
 enum Flow {
     Run,
@@ -477,6 +487,10 @@ struct Trace {
     /// it was is the return, whatever it was made with.
     home: Option<u64>,
 }
+
+/// How many events of the target are taken in before a look at what the
+/// client asks.
+const PUMP_EVENTS: u32 = 64;
 
 /// How many of the latest instructions of a step-out are kept, to show
 /// which way one went that ended where it should not have.
@@ -593,6 +607,8 @@ impl Engine {
             let tracing = matches!(self.trace, Some(Trace { in_call: false, .. }));
             let timeout = match (tracing, running) {
                 (true, _) => Duration::ZERO,
+                // Events were coming just now: look for more at once.
+                (false, true) if self.quiet == 0 => Duration::ZERO,
                 (false, true) if self.syscalls.is_none() => POLL_RUNNING,
                 (false, true) if self.quiet < QUIET_SPINS => Duration::ZERO,
                 (false, true) if self.quiet < QUIET_AFTER => POLL_SYSCALLS,
@@ -871,7 +887,14 @@ impl Engine {
     /// Collects pending events from a running target without blocking.
     fn pump(&mut self) -> Flow {
         let mut seen = false;
+        let mut taken = 0;
         loop {
+            if taken == PUMP_EVENTS {
+                // A place many threads pass can keep events coming without
+                // end; what the client asks has to be heard between them.
+                self.quiet = 0;
+                return Flow::Run;
+            }
             let mut status = 0;
             // SAFETY: `status` is a valid out pointer.
             let tid = unsafe { libc::waitpid(-1, &mut status, WALL | WNOTHREAD | libc::WNOHANG) };
@@ -884,7 +907,26 @@ impl Engine {
                 return Flow::Run;
             }
             seen = true;
-            match self.record(tid, status) {
+            taken += 1;
+            let mut tid = tid;
+            let outcome = self.record(tid, status);
+            if matches!(
+                outcome,
+                Outcome::Stop {
+                    reason: StopReason::Breakpoint,
+                    ..
+                }
+            ) {
+                // Another thread at the place one thread is waited for.
+                match self.let_pass(tid) {
+                    Passing::No => {}
+                    Passing::Done => continue,
+                    // What is made of a breakpoint below is made of the
+                    // arrival of the thread that was waited for.
+                    Passing::Arrived(waited) => tid = waited,
+                }
+            }
+            match outcome {
                 Outcome::Gone(exit) => {
                     if self.threads.is_empty() {
                         self.emit(Event::Exited {
@@ -923,7 +965,19 @@ impl Engine {
                     }
                     let mut reason = reason;
                     if reason == StopReason::Breakpoint {
-                        match self.hit(tid) {
+                        let mut hit = self.hit(tid);
+                        if matches!(hit, Hit::Pass) {
+                            // A thread that was found on a breakpoint
+                            // while the others were being stopped may be
+                            // one that is stopped for. Left to run into it
+                            // again, it could be found so every time, by
+                            // threads that only pass, and never be heard.
+                            if let Some(other) = self.arrived() {
+                                tid = other;
+                                hit = self.hit(tid);
+                            }
+                        }
+                        match hit {
                             Hit::User => {}
                             Hit::StepDone => {
                                 self.clear_temporary();
@@ -954,6 +1008,77 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Lets `tid` past the breakpoint it has run into, if that is one put
+    /// there for another thread alone: the end of a call that thread was
+    /// let run. Returns whether it was.
+    ///
+    /// Such a place can be one every thread of the program passes all the
+    /// time. Stopping them all each time, as a breakpoint anyone might be
+    /// stopped by needs, would bring the program to a crawl and leave this
+    /// engine no time for anything else. Here only the thread waited for
+    /// is held, so that it cannot slip by while the trap is out of memory
+    /// for this one to step over; the rest run on, and are not wanted.
+    fn let_pass(&mut self, tid: i32) -> Passing {
+        let Ok(raw) = self.raw_regs(tid) else {
+            return Passing::No;
+        };
+        let addr = raw[regs::PC];
+        let waited = match self.breakpoints.get(&addr) {
+            Some(Breakpoint {
+                user: false,
+                temporary:
+                    Some(Condition {
+                        tid: Some(waited), ..
+                    }),
+                ..
+            }) if *waited != tid => *waited,
+            _ => return Passing::No,
+        };
+        let held = self.threads.get(&waited).is_some_and(|t| !t.stopped);
+        if held {
+            let _ = ptrace(PTRACE_INTERRUPT, waited, 0, 0);
+            let outcome = self.wait_for(waited, None);
+            self.settle(waited, outcome);
+        }
+        self.disarm(addr);
+        let _ = self.step(tid);
+        self.arm(addr);
+        self.resume(tid);
+        // Found on the breakpoint itself, it has arrived. That is taken up
+        // now: run into the breakpoint again it would be found like this
+        // again, as long as others keep passing.
+        let arrived = self.threads.get_mut(&waited).is_some_and(|t| {
+            let arrived = t.stopped && t.unheard;
+            t.unheard = false;
+            arrived
+        });
+        if arrived {
+            return Passing::Arrived(waited);
+        }
+        if held {
+            self.resume(waited);
+        }
+        Passing::Done
+    }
+
+    /// A stopped thread that stands on a breakpoint nothing has been made
+    /// of yet, and that the breakpoint is there for.
+    fn arrived(&mut self) -> Option<i32> {
+        let unheard: Vec<i32> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.stopped && t.unheard)
+            .map(|(&tid, _)| tid)
+            .collect();
+        let tid = unheard
+            .into_iter()
+            .find(|&tid| !matches!(self.hit(tid), Hit::Pass))?;
+        if let Some(tracee) = self.threads.get_mut(&tid) {
+            tracee.unheard = false;
+        }
+        Some(tid)
     }
 
     /// Updates thread state from a wait status.
