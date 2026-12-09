@@ -54,9 +54,16 @@ Then follow the matching section: [2A](#2a-remote), [2B](#2b-on-the-phone-termux
 or [2C](#2c-by-cable-adb), and go on at step 3.
 
 Pick builds by architecture: `aarch64` or `arm64` means `arm64`, `x86_64`
-means `x86_64`. Anything else is not supported; say so and stop. Prebuilt
-servers exist for Linux and Android only. On macOS or Windows, build the
-server from source with `cargo build --release -p droiddbg-mcp`.
+means `x86_64`. Anything else is not supported; say so and stop.
+
+The server comes in two kinds, and the wrong one does not start ("No such
+file or directory", although the file is there):
+
+- `droiddbg-mcp-linux-ARCH` runs on Linux: a computer or a server.
+- `droiddbg-mcp-ARCH` runs on Android only: Termux on the phone.
+
+On macOS or Windows, build the server from source with
+`cargo build --release -p droiddbg-mcp`.
 
 ## 2A. Remote
 
@@ -69,10 +76,11 @@ connects to you; nothing connects to the phone.
 ```sh
 mkdir -p ~/droiddbg && cd ~/droiddbg
 BASE=https://github.com/sahuseyro/DroidDbg/releases/latest/download
-curl -fLO $BASE/droiddbg-mcp-$ARCH
+curl -fLO $BASE/droiddbg-mcp-linux-$ARCH
 curl -fLO $BASE/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-chmod 755 droiddbg-mcp-$ARCH
+chmod 755 droiddbg-mcp-linux-$ARCH
+./droiddbg-mcp-linux-$ARCH --version
 ```
 
 Choose a TCP port; `7333` unless it is taken. The phone must be able to
@@ -89,7 +97,7 @@ reach it:
 Print the line for the person:
 
 ```sh
-~/droiddbg/droiddbg-mcp-$ARCH --pair ADDRESS:7333
+~/droiddbg/droiddbg-mcp-linux-$ARCH --pair ADDRESS:7333
 ```
 
 It prints one line, `ADDRESS:7333#` followed by a long key. The key
@@ -98,7 +106,7 @@ on this machine from now on. The server command is:
 
 ```json
 {
-  "command": "/home/USER/droiddbg/droiddbg-mcp-ARCH",
+  "command": "/home/USER/droiddbg/droiddbg-mcp-linux-ARCH",
   "args": ["--listen", "7333"]
 }
 ```
@@ -165,10 +173,10 @@ have. `HOST` is the computer's architecture and `PHONE` the phone's, which
 mkdir -p ~/droiddbg && cd ~/droiddbg
 BASE=https://github.com/sahuseyro/DroidDbg/releases/latest/download
 curl -fLO $BASE/droiddbgd-$PHONE
-curl -fLO $BASE/droiddbg-mcp-$HOST
+curl -fLO $BASE/droiddbg-mcp-linux-$HOST
 curl -fLO $BASE/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-chmod 755 droiddbg-mcp-$HOST
+chmod 755 droiddbg-mcp-linux-$HOST
 adb push droiddbgd-$PHONE /data/local/tmp/droiddbgd
 adb shell chmod 755 /data/local/tmp/droiddbgd
 adb forward localabstract:droiddbg-host localabstract:droiddbg
@@ -188,7 +196,7 @@ Wait until they say it is done. The server command is then:
 
 ```json
 {
-  "command": "/home/USER/droiddbg/droiddbg-mcp-HOST",
+  "command": "/home/USER/droiddbg/droiddbg-mcp-linux-HOST",
   "args": ["--socket", "@droiddbg-host"]
 }
 ```
@@ -202,7 +210,7 @@ your section.
 - **Claude Code**, for the remote way:
 
   ```sh
-  claude mcp add droiddbg -- ~/droiddbg/droiddbg-mcp-ARCH --listen 7333
+  claude mcp add droiddbg -- ~/droiddbg/droiddbg-mcp-linux-ARCH --listen 7333
   ```
 
   and for the others `--socket @droiddbg` or `--socket @droiddbg-host` in
