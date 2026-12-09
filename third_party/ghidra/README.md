@@ -21,10 +21,18 @@ Taken from Ghidra's `master` at commit
   `Ghidra/Processors/{x86,AARCH64,ARM}/data/languages`. The `.ldefs`, `.pspec`
   and `.cspec` files are copies. Each `.sla` file is the compiled form of the
   processor's `.slaspec`, made with Ghidra's own Sleigh compiler.
+- `spec/ARMneon.sinc.patch` is the one change made to those sources, applied
+  to `ARM/data/languages/ARMneon.sinc` before `ARM8_le` was compiled. Ghidra
+  hands the constant of a vector `vmov` on as memory to be read at the
+  address the constant gives, which this decompiler shows as just that:
+  clearing sixteen bytes came out as
+  `*(int *)((undefined [16])0x0 + (undefined [16])0x4)`. With the change the
+  constant is handed on as the value it is.
 
 ## Updating
 
-Copy the same files from a newer Ghidra, then compile the three `.slaspec`
+Copy the same files from a newer Ghidra, apply `spec/ARMneon.sinc.patch` to
+its `ARMneon.sinc` (`patch -p1` in the directory the file is in), then compile the three `.slaspec`
 files (`x86-64`, `AARCH64`, `ARM8_le`) again with the Sleigh compiler of that same version (`make sleigh_opt`
 in the directory `cpp/` comes from, then `sleigh_opt <file>.slaspec`): a
 `.sla` file is only read by the decompiler it was compiled for.

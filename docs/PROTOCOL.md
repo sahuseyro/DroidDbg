@@ -43,7 +43,17 @@ places:
   is in is taken from its symbol, or from the look of its first bytes
   where it has none; an odd `addr` is read as the even one below it. What
   the runtime keeps for code compiled from Java is not used, so such code
-  is read without the names of the methods it calls.
+  is read without the names of the methods it calls. Asked for a stub a
+  linker made for calling a function of another file, which has no symbol
+  of its own, it says so and names the function the stub jumps on to, with
+  `symbol` that name and `@plt`.
+- `disasm` reads on in the other instruction set where a function starts
+  that its symbol says is in it, unless `mode` was given; `mode` in the
+  answer is that of the code at `addr`. Vector, floating-point and other
+  instructions the disassembler does not know are read by the
+  decompiler's description of the processor, which writes some things its
+  own way (`#0x8` for a number). A call or jump to a linker's stub has the
+  function the stub leads to as `target_symbol`, marked `@plt`.
 - `trace_syscalls` and `find_refs` fail with `bad_request`.
 
 ## Remote clients

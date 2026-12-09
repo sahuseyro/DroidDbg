@@ -47,6 +47,16 @@ impl Arch {
         CStr::from_bytes_with_nul(id).expect("ends in its only NUL")
     }
 
+    /// The file among the descriptions that says how instructions are read.
+    fn instructions(self) -> &'static CStr {
+        let file: &[u8] = match self {
+            Arch::X86_64 => b"x86-64.sla\0",
+            Arch::Aarch64 => b"AARCH64.sla\0",
+            Arch::Arm { .. } => b"ARM8_le.sla\0",
+        };
+        CStr::from_bytes_with_nul(file).expect("ends in its only NUL")
+    }
+
     /// Where the stand-ins for system calls are: addresses no code lives at.
     fn syscalls(self) -> u64 {
         match self {
@@ -158,6 +168,15 @@ extern "C" {
         ctx: *mut c_void,
         out: *mut *mut c_char,
     ) -> c_int;
+    fn ddbg_disassemble(
+        specdir: *const c_char,
+        slafile: *const c_char,
+        thumb: c_int,
+        addr: u64,
+        bytes: *const u8,
+        len: c_int,
+        out: *mut *mut c_char,
+    ) -> c_int;
     fn ddbg_free(text: *mut c_char);
 }
 
@@ -249,6 +268,49 @@ pub fn decompile(
     apart(LIMIT, || in_this_process(&spec, arch, entry, target))
 }
 
+/// Held while a copy of this process is made, and while an instruction is
+/// read: a copy made in the middle of that would take half-changed state
+/// of the reader along.
+static COPYING: Mutex<()> = Mutex::new(());
+
+/// The instruction at the start of `code`, which sits at `addr`, as text,
+/// and how many bytes long it is; `None` where the bytes are none the
+/// processor description knows. The description covers what a processor
+/// had added to it over the years, vector and floating-point instructions
+/// among it. `spec` is as for [`decompile`].
+pub fn disassemble(spec: &Path, arch: Arch, addr: u64, code: &[u8]) -> Option<(String, usize)> {
+    let spec = CString::new(spec.as_os_str().as_encoded_bytes()).ok()?;
+    let _alone = COPYING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the strings and `code` outlive the call, which is alone in
+    // the reader, and `out` receives a string to free where it returns
+    // more than 0.
+    let len = unsafe {
+        ddbg_disassemble(
+            spec.as_ptr(),
+            arch.instructions().as_ptr(),
+            c_int::from(arch == Arch::Arm { thumb: true }),
+            addr,
+            code.as_ptr(),
+            code.len().min(16) as c_int,
+            &mut out,
+        )
+    };
+    if len <= 0 || out.is_null() {
+        return None;
+    }
+    // SAFETY: `out` is a NUL-terminated string from `ddbg_disassemble`,
+    // freed once by the side that allocated it.
+    let text = unsafe {
+        let text = CStr::from_ptr(out).to_string_lossy().into_owned();
+        ddbg_free(out);
+        text
+    };
+    Some((text, len as usize))
+}
+
 /// Runs `work` in a copy of this process and returns what it comes to, or
 /// an error where it is not done within `limit` or the copy dies of it.
 fn apart(limit: Duration, work: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
@@ -262,7 +324,12 @@ fn apart(limit: Duration, work: impl FnOnce() -> Result<String, String>) -> Resu
     // SAFETY: the copy runs `work`, which reads memory and computes, writes
     // to a pipe that is its own, and ends without returning into the
     // caller's code or running what the caller left to run at exit.
-    let copy = unsafe { libc::fork() };
+    let copy = {
+        let _alone = COPYING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe { libc::fork() }
+    };
     if copy < 0 {
         let error = failed("cannot start a process for the decompiler");
         // SAFETY: both are open and this function's own.
@@ -804,6 +871,83 @@ mod tests {
             assert!(c.contains("sys_exit_group(param_1)"), "{arch:?}: {c}");
             assert!(!c.contains("software_interrupt"), "{arch:?}: {c}");
         }
+    }
+
+    /// `halves` as the bytes of Thumb code.
+    fn thumb_code(halves: &[u16]) -> Vec<u8> {
+        halves.iter().flat_map(|half| half.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn memory_cleared_through_a_vector_register_reads_as_zeros() {
+        // What a compiler makes of clearing a structure: a vector register
+        // set to zero and stored twice, 32 bytes in all.
+        //   push {r4, r5, r7, lr}; add r7, sp, #8; vmov.i32 q8, #0
+        //   mov r5, r0; mov r4, r1; asrs r1, r1, #31; str r1, [r5, #36]
+        //   vst1.32 {d16, d17}, [r0]!; vst1.32 {d16, d17}, [r0]!
+        //   str r4, [r0]; ldr r0, [r5]; add r0, r4; pop {r4, r5, r7, pc}
+        let code = thumb_code(&[
+            0xb5b0, 0xaf02, 0xefc0, 0x0050, 0x4605, 0x460c, 0x17c9, 0x6269, 0xf940, 0x0a8d, 0xf940,
+            0x0a8d, 0x6004, 0x6828, 0x4420, 0xbdb0,
+        ]);
+        let mut image = Image {
+            base: 0x1_0000,
+            code: code.leak(),
+            names: &[(0x1_0000, "clear")],
+            aborts: None,
+        };
+        let arch = Arch::Arm { thumb: true };
+        let c = decompile(&bundled(), arch, 0x1_0000, &mut image).unwrap();
+        println!("{c}");
+        for word in 0..8 {
+            assert!(c.contains(&format!("param_1[{word}] = 0;")), "{c}");
+        }
+        assert!(c.contains("param_1[8] = param_2;"), "{c}");
+        assert!(!c.contains("undefined  [16]"), "{c}");
+    }
+
+    #[test]
+    fn instructions_the_disassembler_does_not_know_are_read() {
+        let spec = bundled();
+        let thumb = |halves: &[u16]| {
+            disassemble(
+                &spec,
+                Arch::Arm { thumb: true },
+                0x1000,
+                &thumb_code(halves),
+            )
+        };
+        let arm = |word: u32| {
+            disassemble(
+                &spec,
+                Arch::Arm { thumb: false },
+                0x1000,
+                &word.to_le_bytes(),
+            )
+        };
+        let read = |text: &str, len| Some((text.to_string(), len));
+        assert_eq!(thumb(&[0xefc0, 0x0050]), read("vmov.i32 q8,#0x0", 4));
+        // The same address again, with other code at it and in the other
+        // instruction set: nothing of the time before is left.
+        assert_eq!(arm(0xf442_0acd), read("vst1.64 {d16,d17},[r2]!", 4));
+        assert_eq!(arm(0xe180_3e92), read("stlex r3,r2,[r0]", 4));
+        assert_eq!(thumb(&[0xe8c0, 0x2fe3]), read("stlex r3,r2,[r0]", 4));
+        assert_eq!(thumb(&[0xed90, 0x0b02]), read("vldr.64 d0,[r0,#0x8]", 4));
+        assert_eq!(thumb(&[0xbf00]), read("nop", 2));
+        // No instruction, and one cut off.
+        assert_eq!(arm(0xffff_ffff), None);
+        assert_eq!(thumb(&[0xefc0]), None);
+        // And the decompiler still works after it, in a copy of a process
+        // that has read instructions.
+        let mut image = Image {
+            base: 0x1_0000,
+            code: TOTAL_THUMB,
+            names: &[(0x1_0000, "total")],
+            aborts: None,
+        };
+        let c = decompile(&spec, Arch::Arm { thumb: true }, 0x1_0000, &mut image).unwrap();
+        assert!(c.contains("int total("), "{c}");
+        assert_eq!(thumb(&[0xbf00]), read("nop", 2));
     }
 
     #[test]

@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -613,6 +615,83 @@ std::string decompile(const char *specdir, const char *language, int thumb, uint
   return out.str();
 }
 
+// Bytes handed over with the address they sit at.
+struct Bytes {
+  const uint8_t *at;
+  int len;
+  uint64_t addr;
+};
+
+int read_bytes(void *ctx, uint64_t addr, uint8_t *buf, int size) {
+  const Bytes *bytes = static_cast<const Bytes *>(ctx);
+  if (addr < bytes->addr || addr - bytes->addr >= static_cast<uint64_t>(bytes->len)) return 0;
+  const uint64_t offset = addr - bytes->addr;
+  const int got = std::min<uint64_t>(size, bytes->len - offset);
+  memcpy(buf, bytes->at + offset, got);
+  return got;
+}
+
+// Keeps the one instruction it is given, as text.
+class Line : public AssemblyEmit {
+ public:
+  std::string text;
+  void dump(const Address &, const string &mnemonic, const string &body) override {
+    text = body.empty() ? mnemonic : mnemonic + " " + body;
+  }
+};
+
+// A processor description read once and asked for one instruction at a
+// time, without the rest of the decompiler around it.
+struct Reader {
+  std::string file;
+  CallbackImage image;
+  std::unique_ptr<ContextInternal> context;
+  std::unique_ptr<Sleigh> sleigh;
+};
+
+std::unique_ptr<Reader> reader;
+
+// The instruction at the start of `bytes` as text, and how long it is.
+int disassemble(const char *specdir, const char *slafile, int thumb, const Bytes &bytes,
+                std::string &text) {
+  std::call_once(started, [&] {
+    std::vector<std::string> paths{specdir};
+    startDecompilerLibrary(paths);
+  });
+  const std::string file = std::string(specdir) + "/" + slafile;
+  std::unique_ptr<ContextInternal> context(new ContextInternal());
+  DocumentStorage store;
+  if (!reader || reader->file != file) {
+    reader.reset();
+    std::unique_ptr<Reader> made(new Reader());
+    made->file = file;
+    made->sleigh.reset(new Sleigh(&made->image, context.get()));
+    std::ostringstream tag;
+    tag << "<sleigh>";
+    xml_escape(tag, file.c_str());
+    tag << "</sleigh>";
+    std::istringstream in(tag.str());
+    store.registerTag(store.parseDocument(in)->getRoot());
+    made->sleigh->initialize(store);
+    reader = std::move(made);
+  } else {
+    // What was read before is forgotten: other code may be at the same
+    // address now, and an instruction leaves word of itself for the next.
+    reader->sleigh->reset(&reader->image, context.get());
+    reader->sleigh->initialize(store);
+  }
+  reader->context = std::move(context);
+  reader->image.read = read_bytes;
+  reader->image.ctx = const_cast<Bytes *>(&bytes);
+  if (std::string(slafile).compare(0, 3, "ARM") == 0)
+    reader->context->setVariableDefault("TMode", thumb ? 1 : 0);
+  Line line;
+  AddrSpace *code = reader->sleigh->getDefaultCodeSpace();
+  const int len = reader->sleigh->printAssembly(line, Address(code, bytes.addr));
+  text = line.text;
+  return len;
+}
+
 }  // namespace
 
 extern "C" {
@@ -661,6 +740,28 @@ int ddbg_decompile(const char *specdir, const char *language, int thumb, uint64_
     *out = copy("the decompiler failed");
   }
   return 1;
+}
+
+// Reads the one instruction at the start of the `len` bytes at `bytes`,
+// which sit at `addr`, by the processor description in the file `slafile`
+// of `specdir`. Returns how many bytes long it is and its text in `*out`,
+// to be freed with ddbg_free, or 0 where the bytes are no instruction.
+// `thumb` is as for ddbg_decompile. Not safe to call from two threads at
+// once, nor while another thread makes a copy of the process.
+int ddbg_disassemble(const char *specdir, const char *slafile, int thumb, uint64_t addr,
+                     const uint8_t *bytes, int len, char **out) {
+  try {
+    const Bytes given{bytes, len, addr};
+    std::string text;
+    const int size = disassemble(specdir, slafile, thumb, given, text);
+    if (size <= 0 || size > len) return 0;
+    *out = copy(text);
+    return *out ? size : 0;
+  } catch (...) {
+    // A description half set up is not one to go on with.
+    reader.reset();
+    return 0;
+  }
 }
 
 void ddbg_free(char *text) { free(text); }

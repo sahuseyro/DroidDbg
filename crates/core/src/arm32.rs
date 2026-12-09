@@ -197,6 +197,17 @@ fn invalid(mode: Mode, bytes: &[u8]) -> Decoded {
             4,
             format!(".word {:#010x}", u32::from_le_bytes([*a, *b, *c, *d])),
         ),
+        // Its first half says how long a Thumb instruction is, known or
+        // not: taking a long one for two short ones would put everything
+        // after it out of step.
+        (Mode::Thumb, [a, b, c, d, ..]) if long_thumb(u16::from_le_bytes([*a, *b]) as u32) => (
+            4,
+            format!(
+                ".short {:#06x}, {:#06x}",
+                u16::from_le_bytes([*a, *b]),
+                u16::from_le_bytes([*c, *d])
+            ),
+        ),
         (Mode::Thumb, [a, b, ..]) => (2, format!(".short {:#06x}", u16::from_le_bytes([*a, *b]))),
         (_, [first, ..]) => (1, format!(".byte {first:#04x}")),
         (_, []) => (1, "??".to_string()),
@@ -245,6 +256,43 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64) -> Decoded {
         kind,
         target,
         takes,
+    }
+}
+
+/// Whether what [`decode`] made of the instruction at the start of `bytes`
+/// is not to be relied on for its text: the decoder knows the processor as
+/// it was some years ago. It does not know vector and floating-point
+/// instructions at all, and a few later ones it takes for older ones that
+/// look alike. A caller with a fuller description of the processor at hand
+/// asks that instead.
+pub fn doubtful(mode: Mode, bytes: &[u8], decoded: &Decoded) -> bool {
+    if decoded.kind == InstructionKind::Invalid {
+        return true;
+    }
+    let mnemonic = decoded.text.split([' ', '.']).next().unwrap_or("");
+    // What it could only read as an instruction for some coprocessor.
+    if matches!(
+        mnemonic.trim_end_matches('2'),
+        "cdp" | "mcr" | "mrc" | "ldc" | "stc" | "mcrr" | "mrrc"
+    ) {
+        return true;
+    }
+    match mode {
+        Mode::Arm => word(bytes, 0).is_some_and(|w| {
+            // Loads and stores that take or give up exclusive hold of
+            // memory, in the forms that also order it: read as the forms
+            // that do not.
+            w & 0x0f80_00f0 == 0x0180_0090 && (w >> 8) & 0xf != 0xf && w >> 28 != 0xf
+        }),
+        Mode::Thumb => match (half(bytes, 0), half(bytes, 2)) {
+            (Some(first), Some(second)) => {
+                // The same, printed without what they work on.
+                (first & 0xffe0 == 0xe8c0 && second & 0x80 != 0)
+                    // And a checksum step read as an addition.
+                    || (first & 0xffe0 == 0xfac0 && second & 0xf0c0 == 0xf080)
+            }
+            _ => false,
+        },
     }
 }
 
@@ -712,6 +760,50 @@ mod tests {
         // A function is not a stub.
         let function = words(&[0xe92d_4c70, 0xe28d_b010, 0xe351_0001, 0xba00_0009]);
         assert_eq!(stub_slot(&function, 0x1_0000), None);
+    }
+
+    #[test]
+    fn an_instruction_it_does_not_know_keeps_its_length() {
+        // vmov.i32 q8, #0, then mov r5, r0: the first is four bytes long,
+        // and taken for two it would have what follows read from its
+        // second half.
+        let code: Vec<u8> = [0xefc0u16, 0x0050, 0x4605]
+            .iter()
+            .flat_map(|half| half.to_le_bytes())
+            .collect();
+        let run = decode_run(Mode::Thumb, &code, 0x1000, 8);
+        assert_eq!(run.len(), 2);
+        assert_eq!(run[0].1.len, 4);
+        assert_eq!(run[0].1.kind, InstructionKind::Invalid);
+        assert_eq!(run[0].1.text, ".short 0xefc0, 0x0050");
+        assert_eq!((run[1].0, run[1].1.text.as_str()), (0x1004, "mov r5, r0"));
+        // A short one it does not know is still short.
+        assert_eq!(thumb(&[0xde01]).len, 2);
+    }
+
+    #[test]
+    fn what_it_reads_wrongly_is_known_to_be_in_doubt() {
+        let doubt = |mode, bytes: &[u8]| doubtful(mode, bytes, &decode(mode, bytes, 0x1000));
+        let arm = |word: u32| doubt(Mode::Arm, &word.to_le_bytes());
+        let thumb = |halves: [u16; 2]| {
+            let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+            doubt(Mode::Thumb, &bytes)
+        };
+        // vmov.i32 q8, #0 and vldr d0, [r0, #8]: not known at all.
+        assert!(arm(0xf2c0_0050) && arm(0xed90_0b02));
+        assert!(thumb([0xefc0, 0x0050]) && thumb([0xed90, 0x0b02]));
+        // vmaxnm.f32 s0, s1, s2, read as work for a coprocessor.
+        assert!(arm(0xfe80_0a81));
+        // stlex r3, r2, [r0] and lda r1, [r0], read as strex and ldrex
+        // or without what they work on.
+        assert!(arm(0xe180_3e92) && arm(0xe190_1c9f));
+        assert!(thumb([0xe8c0, 0x2fe3]) && thumb([0xe8d0, 0x1faf]));
+        // crc32b r0, r1, r2, read as qadd.
+        assert!(thumb([0xfac1, 0xf082]));
+        // What it reads rightly: strex, ldrex, a table jump, an addition.
+        assert!(!arm(0xe180_3f92) && !arm(0xe190_1f9f) && !arm(0xe080_0001));
+        assert!(!thumb([0xe840, 0x2300]) && !thumb([0xe8d0, 0xf001]));
+        assert!(!thumb([0xfa81, 0xf082]) && !thumb([0x4605, 0x460c]));
     }
 
     #[test]

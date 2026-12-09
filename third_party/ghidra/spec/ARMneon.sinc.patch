@@ -1,0 +1,232 @@
+--- a/ARMneon.sinc
++++ b/ARMneon.sinc
+@@ -428,14 +428,14 @@
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ simdExpImm_8: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c1111=0 & thv_c0910
+ 							[ imm = ((thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003) << (8*thv_c0910); ]	{
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ 
+ # cmode 10xx I16
+@@ -446,7 +446,7 @@
+ 	val[16,16] = imm;
+ 	val[32,16] = imm;
+ 	val[48,16] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ simdExpImm_8: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c1111=1 & thv_c1010=0 & thv_c0909
+ 							[ imm = ((thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003) << (8*thv_c0909); ]	{
+@@ -455,7 +455,7 @@
+ 	val[16,16] = imm;
+ 	val[32,16] = imm;
+ 	val[48,16] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ 
+ # cmode 110x I32
+@@ -464,14 +464,14 @@
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ simdExpImm_8: "#"^imm		is TMode=0 & c2424 & c1618 & c0003 & c0911=6 & c0808=1
+ 							[ imm = ((c2424 << 7) | (c1618 << 4) | c0003) << 16 | 0xffff; ] {
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ 
+ simdExpImm_8: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c0911=6 & thv_c0808=0
+@@ -479,7 +479,7 @@
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ 
+ simdExpImm_8: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c0911=6 & thv_c0808=1
+@@ -487,7 +487,7 @@
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ 
+ # op 0 cmode 1110 I8
+@@ -502,7 +502,7 @@
+ 	val[40,8] = imm;
+ 	val[48,8] = imm;
+ 	val[56,8] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ simdExpImm_8: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_cmode=0xe & thv_c0505=0
+ 							[ imm = (thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003; ]	{
+@@ -534,14 +534,14 @@
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ simdExpImm_8: "#"^imm		is TMode=1 & thv_c2828 & thv_c1818 & thv_c1717 & thv_c1616 & thv_c0003 & thv_cmode=0xf & thv_c0505=0
+ 							[ imm = (thv_c2828 << 31) | ((~(thv_c1818) & 0x1) << 30) | ((0x1f*thv_c1818) << 25)  | (thv_c1717 << 24) | (thv_c1616 << 23) | (thv_c0003 << 19); ] {
+ 	local val:8 = 0;
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+-	export *[const]:8 val;
++	export val;
+ }
+ 
+ 
+@@ -549,7 +549,7 @@
+ simdExpImm_16:  "#"^imm		is (TMode=0 & c2424=0 & c1618=0 & c0003=0) |
+ 							   (TMode=1 & thv_c2828=0 & thv_c1618=0 & thv_c0003=0) [ imm = 0; ] {
+ 	tmp:16 = 0;
+-	export *[const]:16 tmp;
++	export tmp;
+ }
+ 
+ # cmode 0xxx I32
+@@ -559,7 +559,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c1111=0 & thv_c0910
+ 							[ imm = ((thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003) << (8*thv_c0910); ]	{
+@@ -567,7 +567,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ # cmode 10xx I16
+@@ -579,7 +579,7 @@
+ 	val[32,16] = imm;
+ 	val[48,16] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c1111=1 & thv_c1010=0 & thv_c0909
+ 							[ imm = ((thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003) << (8*thv_c0909); ]	{
+@@ -589,7 +589,7 @@
+ 	val[32,16] = imm;
+ 	val[48,16] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ # cmode 110x I32
+@@ -599,7 +599,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=0 & c2424 & c1618 & c0003 & c0911=6 & c0808=1
+ 							[ imm = ((c2424 << 7) | (c1618 << 4) | c0003) << 16 | 0xffff; ] {
+@@ -607,7 +607,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c0911=6 & thv_c0808=0
+@@ -616,7 +616,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_c0911=6 & thv_c0808=1
+ 							[ imm = ((thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003) << 16 | 0xffff; ]	{
+@@ -624,7 +624,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ # op 0 cmode 1110 I8
+@@ -640,7 +640,7 @@
+ 	val[48,8] = imm;
+ 	val[56,8] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1618 & thv_c0003 & thv_cmode=0xe & thv_c0505=0
+ 							[ imm = (thv_c2828 << 7) | (thv_c1618 << 4) | thv_c0003; ]	{
+@@ -654,7 +654,7 @@
+ 	val[48,8] = imm;
+ 	val[56,8] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ # op 1 cmode 1110 I64
+@@ -663,14 +663,14 @@
+ 	local val:16 = 0;
+ 	val[0,64] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1818 & thv_c1717 & thv_c1616 & thv_c0303 & thv_c0202 & thv_c0101 & thv_c0000 & thv_cmode=0xe & thv_c0505=1
+ 							[ imm = ((0xff*thv_c2828) << 56) | ((0xff*thv_c1818) << 48) | ((0xff*thv_c1717) << 40) | ((0xff*thv_c1616) << 32) | ((0xff*thv_c0303) << 24)  | ((0xff*thv_c0202) << 16) | ((0xff*thv_c0101) << 8) | (0xff*thv_c0000); ] {
+ 	local val:16 = 0;
+ 	val[0,64] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ # op 0 cmode 1111 F32
+@@ -680,7 +680,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ simdExpImm_16: "#"^imm		is TMode=1 & thv_c2828 & thv_c1818 & thv_c1717 & thv_c1616 & thv_c0003 & thv_cmode=0xf & thv_c0505=0
+ 							[ imm = (thv_c2828 << 31) | ((~(thv_c1818) & 0x1) << 30) | ((0x1f*thv_c1818) << 25)  | (thv_c1717 << 24) | (thv_c1616 << 23) | (thv_c0003 << 19); ] {
+@@ -688,7 +688,7 @@
+ 	val[0,32] = imm;
+ 	val[32,32] = imm;
+ 	val = (val << 64) | val;
+-	export *[const]:16 val;
++	export val;
+ }
+ 
+ 

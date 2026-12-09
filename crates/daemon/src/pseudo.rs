@@ -551,6 +551,9 @@ impl Target for Live<'_, '_> {
         if let Some(number) = droiddbg_decomp::syscall_number(addr) {
             return Some(syscall_name(number, self.narrow));
         }
+        // A function may be asked after by a pointer to it as the code
+        // holds it, which in 32-bit ARM code also says its instruction set.
+        let addr = self.code_at(addr);
         if let Some(name) = self.symbol_at(addr) {
             return Some(name);
         }
@@ -563,6 +566,7 @@ impl Target for Live<'_, '_> {
             let name = syscall_name(number, self.narrow);
             return !matches!(name.as_str(), "exit" | "exit_group");
         }
+        let addr = self.code_at(addr);
         // What is called through a stub is the function it leads to.
         let addr = match self.symbol_at(addr) {
             Some(_) => addr,
@@ -575,6 +579,7 @@ impl Target for Live<'_, '_> {
     }
 
     fn named_in_c(&mut self, addr: u64) -> bool {
+        let addr = self.code_at(addr);
         let stored = match self.stored_at(addr) {
             Some(stored) => Some(stored),
             None => self
@@ -587,6 +592,7 @@ impl Target for Live<'_, '_> {
     }
 
     fn starts(&mut self, addr: u64) -> bool {
+        let addr = self.code_at(addr);
         // The unwind table knows best where it covers the address: a name
         // may also stand for a place inside a function written by hand.
         match self.process.function_start(addr) {
@@ -661,6 +667,48 @@ fn spec() -> Result<&'static PathBuf, String> {
     })
     .as_ref()
     .map_err(Clone::clone)
+}
+
+/// What is shown for a stub that only jumps on to the function at `to`,
+/// known by the name `target` or not.
+fn stub_text(target: Option<&SymbolRef>, to: u64) -> String {
+    let (name, place) = match target {
+        Some(target) => (
+            in_code(&target.name),
+            format!("{}, at {to:#x}", target.module),
+        ),
+        None => (format!("FUN_{to:08x}"), format!("at {to:#x}")),
+    };
+    format!(
+        "/* A stub the linker made for calling a function of another file:\n   \
+         all it does is jump on to that function. */\n\
+         goto {name}; /* {place} */"
+    )
+}
+
+/// The 32-bit ARM instruction at the start of `code`, which sits at `addr`,
+/// as the decompiler's description of the processor reads it, and its
+/// length. That description knows the instructions the disassembler does
+/// not: those for vectors and floating-point numbers above all.
+pub fn reread(mode: arm32::Mode, addr: u64, code: &[u8]) -> Option<(String, usize)> {
+    let arch = droiddbg_decomp::Arch::Arm {
+        thumb: mode == arm32::Mode::Thumb,
+    };
+    let (text, len) = droiddbg_decomp::disassemble(spec().ok()?, arch, addr, code)?;
+    Some((spaced(&text), len))
+}
+
+/// `text` with a space after each comma, as the disassembler writes.
+fn spaced(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == ',' && chars.peek().is_some_and(|next| *next != ' ') {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// The addresses of its own code the Android runtime keeps for each thread
@@ -854,6 +902,32 @@ pub fn decompile(
             live.imports.entry(found).or_insert(name);
         }
     }
+    // A stub a linker made for calling into another file has no name of
+    // its own in a 32-bit program, and read as a function it is one of the
+    // name of what it calls that calls itself. What it is says more.
+    let stub = match (narrow, &symbol) {
+        (true, None) => live.stub_target(entry),
+        _ => None,
+    };
+    if let Some(to) = stub {
+        let target = live.process.name(to).filter(|s| s.offset == 0);
+        let module = live.process.region_at(entry).map(|region| {
+            let path = &region.path;
+            path.rsplit('/').next().unwrap_or(path).to_string()
+        });
+        return Ok(Pseudocode {
+            entry,
+            symbol: target
+                .as_ref()
+                .zip(module)
+                .map(|(target, module)| SymbolRef {
+                    module,
+                    name: format!("{}@plt", target.name),
+                    offset: 0,
+                }),
+            text: stub_text(target.as_ref(), to),
+        });
+    }
     let text = droiddbg_decomp::decompile(spec()?, language, entry, &mut live)?;
     let text = live.annotate(&without_noise(&text));
     Ok(Pseudocode {
@@ -866,9 +940,34 @@ pub fn decompile(
 #[cfg(test)]
 mod tests {
     use super::{
-        in_code, in_remark, name_globals, name_java_calls, plain_field_calls, unnamed,
-        without_noise,
+        in_code, in_remark, name_globals, name_java_calls, plain_field_calls, spaced, stub_text,
+        unnamed, without_noise,
     };
+    use droiddbg_proto::SymbolRef;
+
+    #[test]
+    fn a_stub_is_shown_as_what_it_jumps_on_to() {
+        let target = SymbolRef {
+            module: "libart.so".into(),
+            name: "art::Runtime::Current()".into(),
+            offset: 0,
+        };
+        let text = stub_text(Some(&target), 0xf334_1234);
+        assert!(text.starts_with("/* A stub the linker made"), "{text}");
+        assert!(text.ends_with("goto art::Runtime::Current(); /* libart.so, at 0xf3341234 */"));
+        let text = stub_text(None, 0x1b7_1070);
+        assert!(text.ends_with("goto FUN_01b71070; /* at 0x1b71070 */"));
+    }
+
+    #[test]
+    fn what_an_instruction_works_on_is_set_apart() {
+        assert_eq!(
+            spaced("vst1.64 {d16,d17},[r2]!"),
+            "vst1.64 {d16, d17}, [r2]!"
+        );
+        assert_eq!(spaced("stlex r3, r2,[r0]"), "stlex r3, r2, [r0]");
+        assert_eq!(spaced("nop"), "nop");
+    }
 
     #[test]
     fn a_jump_through_a_pointer_is_remarked_on_once() {

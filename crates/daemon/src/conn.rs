@@ -12,8 +12,8 @@ use droiddbg_core::symbols::{Process, Symbols};
 use droiddbg_core::{arm32, ehabi, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
     guard, read_frame, write_frame, CodeMode, Command, ErrorCode, ErrorInfo, Event, Frame,
-    Instruction, ProtoError, Reference, Refers, Registers, Reply, Request, Response, ServerMessage,
-    StackFrame, Watchpoint, PROTOCOL_VERSION,
+    Instruction, InstructionKind, ProtoError, Reference, Refers, Registers, Reply, Request,
+    Response, ServerMessage, StackFrame, SymbolRef, Watchpoint, PROTOCOL_VERSION,
 };
 
 use crate::{android, anr, launch, pseudo};
@@ -253,6 +253,7 @@ impl Conn {
             ));
         }
         let arch = Arch::NATIVE;
+        let asked = mode;
         // A 32-bit process has code of its own kind, in one of two
         // encodings. Asked for, that one; else an odd address means Thumb,
         // as it does to the processor; else what a thread stopped there
@@ -315,14 +316,28 @@ impl Conn {
             Some(mode) => {
                 let start = arm32::start_before(mode, &bytes[..split], addr, before as usize);
                 let lead = &bytes[(start - low) as usize..split];
-                let mut decoded = arm32::decode_run(mode, lead, start, lead.len());
-                decoded.extend(arm32::decode_run(
+                let mut decoded: Vec<_> = arm32::decode_run(mode, lead, start, lead.len())
+                    .into_iter()
+                    .map(|(at, insn)| (at, insn, mode))
+                    .collect();
+                // Asked for one instruction set, that one is used all
+                // the way; else each function is read in its own.
+                let mut process = self.symbols.process(pid)?;
+                decoded.extend(decode_narrow(
+                    &mut process,
                     mode,
+                    asked.is_none(),
                     &bytes[split..],
                     addr,
                     count as usize,
                 ));
                 decoded
+                    .into_iter()
+                    .map(|(at, insn, mode)| {
+                        let code = &bytes[(at - low) as usize..];
+                        (at, reread(mode, at, code, insn))
+                    })
+                    .collect()
             }
             None => {
                 let start = disasm::start_before(arch, &bytes[..split], addr, before as usize);
@@ -374,19 +389,32 @@ impl Conn {
                     }
                 });
                 let page_only = insn.text.starts_with("adrp ");
+                // In a 32-bit program the stubs for calling into another
+                // file have no symbols of their own, and go by what they
+                // hand on to.
+                let mut named = |addr: u64, goes: bool| match (narrow.is_some(), goes) {
+                    (true, true) => {
+                        stub_name(&mut process, &memory, addr).or_else(|| process.name(addr))
+                    }
+                    (true, false) => process
+                        .name(addr)
+                        .or_else(|| stub_name(&mut process, &memory, addr)),
+                    (false, _) => process.name(addr),
+                };
+                let goes = matches!(insn.kind, InstructionKind::Call | InstructionKind::Jump);
                 Instruction {
                     addr: at,
                     len: (end - offset) as u8,
                     text: insn.text,
                     kind: insn.kind,
                     target: insn.target,
-                    symbol: process.name(at),
+                    symbol: named(at, false),
                     // adrp names a page, not what the code is after: the
                     // instruction that adds the rest says that.
                     target_symbol: insn
                         .target
                         .filter(|_| !page_only)
-                        .and_then(|t| process.name(t)),
+                        .and_then(|t| named(t, goes)),
                     refers,
                 }
             })
@@ -991,6 +1019,109 @@ fn narrow_backtrace(
         }
     }
     frames
+}
+
+/// Reads up to `count` instructions of 32-bit ARM code from `bytes`, which
+/// start at `addr`, and says for each which instruction set it was read
+/// in: `mode` to begin with. With `follow`, where a function starts that
+/// its symbol says is in the other set, reading goes on in that one; a
+/// library's own helpers are often ARM code among Thumb functions.
+fn decode_narrow(
+    process: &mut Process,
+    mode: arm32::Mode,
+    follow: bool,
+    bytes: &[u8],
+    addr: u64,
+    count: usize,
+) -> Vec<(u64, disasm::Decoded, arm32::Mode)> {
+    let mut out = Vec::with_capacity(count);
+    let (mut from, mut mode) = (addr, mode);
+    while out.len() < count {
+        let Some(rest) = bytes.get((from - addr) as usize..) else {
+            break;
+        };
+        let run = arm32::decode_run(mode, rest, from, count - out.len());
+        if run.is_empty() {
+            break;
+        }
+        // The first is where reading was told to start, or a function's
+        // start found the time before.
+        let turn = follow
+            .then(|| {
+                run.iter().skip(1).find_map(|(at, insn)| {
+                    (*at..*at + insn.len as u64)
+                        .step_by(2)
+                        .find(|start| starts_in_other(process, *start, mode))
+                })
+            })
+            .flatten();
+        let Some(turn) = turn else {
+            out.extend(run.into_iter().map(|(at, insn)| (at, insn, mode)));
+            break;
+        };
+        // What lay across the start was no instruction.
+        out.extend(
+            run.into_iter()
+                .take_while(|(at, insn)| at + insn.len as u64 <= turn)
+                .map(|(at, insn)| (at, insn, mode)),
+        );
+        from = turn;
+        mode = match mode {
+            arm32::Mode::Arm => arm32::Mode::Thumb,
+            arm32::Mode::Thumb => arm32::Mode::Arm,
+        };
+    }
+    out
+}
+
+/// Whether a function starts at exactly `addr` whose symbol says it is in
+/// the instruction set that `mode` is not.
+fn starts_in_other(process: &mut Process, addr: u64, mode: arm32::Mode) -> bool {
+    let thumb = mode == arm32::Mode::Thumb;
+    process.thumb_at(addr) == Some(!thumb)
+        && process
+            .name_as_stored(addr)
+            .is_some_and(|symbol| symbol.offset == 0)
+}
+
+/// `insn`, read from the start of `code` at `addr`, with its text as the
+/// decompiler's description of the processor has it, where the
+/// disassembler's own is not to be relied on.
+fn reread(mode: arm32::Mode, addr: u64, code: &[u8], mut insn: disasm::Decoded) -> disasm::Decoded {
+    if !arm32::doubtful(mode, code, &insn) {
+        return insn;
+    }
+    match pseudo::reread(mode, addr, code) {
+        // Of another length, it would put what follows out of step.
+        Some((text, len)) if len == insn.len as usize => {
+            insn.text = text;
+            if insn.kind == InstructionKind::Invalid {
+                insn.kind = InstructionKind::Other;
+            }
+            insn
+        }
+        _ => insn,
+    }
+}
+
+/// What the stub at `addr` in a 32-bit program goes by, if code there is
+/// one a linker made for calling a function of another file: that
+/// function's name, marked as the stub for it.
+fn stub_name(process: &mut Process, memory: &mem::ProcMem, addr: u64) -> Option<SymbolRef> {
+    let mut code = [0u8; 20];
+    let got = memory.read(addr, &mut code).ok()?;
+    let slot = arm32::stub_slot(&code[..got], addr)?;
+    let mut word = [0u8; 4];
+    (memory.read(slot, &mut word).ok()? == 4).then_some(())?;
+    // A pointer to Thumb code is odd; the code is not.
+    let to = u32::from_le_bytes(word) as u64 & !1;
+    let target = process.name(to).filter(|symbol| symbol.offset == 0)?;
+    let path = &process.region_at(addr)?.path;
+    Some(SymbolRef {
+        module: path.rsplit('/').next().unwrap_or(path).to_string(),
+        name: format!("{}@plt", target.name),
+        offset: 0,
+    })
 }
 
 /// How far into a function its first instructions are still read through.
