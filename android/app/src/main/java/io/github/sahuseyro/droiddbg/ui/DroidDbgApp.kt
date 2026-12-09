@@ -37,6 +37,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.sahuseyro.droiddbg.DroidDbgApplication
 import io.github.sahuseyro.droiddbg.daemon.DaemonState
 import io.github.sahuseyro.droiddbg.daemon.FailReason
+import io.github.sahuseyro.droiddbg.daemon.RemoteAssistant
+import io.github.sahuseyro.droiddbg.daemon.RemoteState
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.Reply
 import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
@@ -80,7 +82,7 @@ fun DroidDbgApp() {
                 label = "root",
             ) { inside ->
                 if (inside && state is DaemonState.Ready) {
-                    Connected(state, app.appScope)
+                    Connected(state, app.appScope, app.remote)
                 } else {
                     ConnectScreen(state, onRetry = app.daemon::connect, onContinue = { entered = true })
                 }
@@ -92,10 +94,14 @@ fun DroidDbgApp() {
 private val RetryOnReturn = setOf(FailReason.RootDenied, FailReason.NoRoot)
 
 @Composable
-private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
+private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope, remote: RemoteAssistant) {
     var open by remember(state.client) { mutableStateOf<ProcessEntry?>(null) }
     // The process the daemon started itself, and so already holds stopped.
     var caught by remember(state.client) { mutableStateOf<Int?>(null) }
+    val remoteState by remote.state.collectAsStateWithLifecycle()
+    var remoteOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteLine by rememberSaveable { mutableStateOf(remote.lastLine) }
+    var remoteWrites by rememberSaveable { mutableStateOf(remote.lastAllowedWrites) }
     val processes: ProcessListViewModel = viewModel()
     LaunchedEffect(state.client) { processes.refresh(state.client) }
     val context = LocalContext.current
@@ -111,7 +117,19 @@ private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
         },
         label = "screen",
     ) { shown ->
-        if (shown == null) {
+        if (shown == null && remoteOpen) {
+            BackHandler { remoteOpen = false }
+            RemoteScreen(
+                state = remoteState,
+                line = remoteLine,
+                onLine = { remoteLine = it },
+                allowWrites = remoteWrites,
+                onAllowWrites = { remoteWrites = it },
+                onStart = { remote.start(remoteLine, remoteWrites, state.su) },
+                onStop = remote::stop,
+                onBack = { remoteOpen = false },
+            )
+        } else if (shown == null) {
             BackHandler(enabled = processes.state.picking && processes.state.starting == null, onBack = processes::togglePicking)
             ProcessListScreen(
                 state = processes.state,
@@ -122,6 +140,8 @@ private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope) {
                 onRefresh = { processes.refresh(state.client) },
                 onOpen = { open = it },
                 icon = { rememberAppIcon(it) },
+                onRemote = { remoteOpen = true },
+                remoteOn = remoteState is RemoteState.Connected || remoteState is RemoteState.Reaching,
                 onTogglePicking = processes::togglePicking,
                 onStart = { app ->
                     processes.start(state.client, app) {

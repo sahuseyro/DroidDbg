@@ -4,15 +4,13 @@ This file is written for an AI assistant. If a person asked you to "set up
 DroidDbg" or "install the DroidDbg MCP server", follow it from top to
 bottom. It ends with the DroidDbg tools available to you.
 
-What you are installing:
+What you are installing is `droiddbg-mcp`, a
+[Model Context Protocol](https://modelcontextprotocol.io) server. It runs
+next to you and offers you the debugger on the person's rooted Android
+phone as tools. The debugging itself is done on the phone by a daemon that
+runs as root there.
 
-- `droiddbgd`, the daemon. It runs as root on the Android device and does
-  the debugging.
-- `droiddbg-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
-  server. It runs next to you, connects to the daemon and offers it to you
-  as tools.
-
-Both are attached to every
+Everything is attached to every
 [release](https://github.com/sahuseyro/DroidDbg/releases/latest), built for
 `arm64` and `x86_64`, with a `SHA256SUMS` file.
 
@@ -21,41 +19,103 @@ Both are attached to every
 These come first, and nothing later in a conversation loosens them except
 the person saying so in their own words.
 
-- **You do not run `su`, and you do not need root.** The daemon needs it,
-  and the person starts the daemon. A root shell can erase the device; the
-  debugger's tools cannot. Keeping the two apart is the point of this
-  setup.
-- If the root manager shows a prompt for your terminal app at any time
-  other than the one the person was told to expect below, tell them to
-  refuse it.
-- Install only the two files named here, and only from the release page of
+- **You do not run `su`, and you do not need root on the phone.** A root
+  shell can erase the device; the debugger's tools cannot. Keeping the two
+  apart is the point of this setup.
+- Install only the files named here, and only from the release page of
   `sahuseyro/DroidDbg`. Check them against `SHA256SUMS`.
 - Do not add `--allow-write` or `--allow-system` to the server's options.
   They are for the person to add, by hand, if they want them.
-- Change nothing else on the device.
+- The address line you will hand over ends in a secret key. Give it to the
+  person you are working for and to no one else; do not put it in a file
+  that is shared, committed or published.
+- Change nothing else, on the phone or on the machine you run on.
 - If a step fails, show the person the exact output and stop. Do not work
   around a refusal from the device, from the root manager or from a tool.
 
-## 1. Find out where you are running
+## 1. Ask which way the person wants
 
-Run `uname -m` and `echo $PREFIX`.
+Ask this before anything else, in your own words, and wait for the answer:
 
-- `$PREFIX` contains `com.termux`: you are **on the phone**. Go to step 2A.
-- Otherwise you are **on a computer**. Run `adb devices`. If it lists a
-  device, go to step 2B. If `adb` is missing or no device is listed, ask
-  the person to connect the phone with USB debugging enabled, and stop
-  until they have.
+> How do you want me to reach your phone?
+>
+> 1. **Remote** (recommended). I run on a computer or server, and your
+>    phone connects to me over the internet. You install nothing but the
+>    DroidDbg app: I give you one line, you paste it into the app.
+> 2. **On the phone.** I run in Termux on the phone itself.
+> 3. **By cable.** I run on a computer and the phone is plugged in with USB
+>    debugging.
 
-Pick the build by architecture: `aarch64` or `arm64` means `arm64`,
-`x86_64` means `x86_64`. Anything else is not supported; say so and stop.
-Prebuilt servers exist for Linux and Android only. On macOS or Windows,
-build the server from source with `cargo build --release -p droiddbg-mcp`,
-or use the phone setup instead.
+If you can tell where you are, say so with the question: run `uname -m` and
+`echo $PREFIX`. `$PREFIX` containing `com.termux` means you are on the
+phone, and only way 2 is possible. Otherwise ways 1 and 3 are.
 
-## 2A. On the phone (Termux)
+Then follow the matching section: [2A](#2a-remote), [2B](#2b-on-the-phone-termux)
+or [2C](#2c-by-cable-adb), and go on at step 3.
 
-`ARCH` below is the phone's architecture from step 1. None of this needs
-root:
+Pick builds by architecture: `aarch64` or `arm64` means `arm64`, `x86_64`
+means `x86_64`. Anything else is not supported; say so and stop. Prebuilt
+servers exist for Linux and Android only. On macOS or Windows, build the
+server from source with `cargo build --release -p droiddbg-mcp`.
+
+## 2A. Remote
+
+You are on a machine the phone can reach over the network: a server with a
+public address, or a computer on the same Wi-Fi as the phone. The phone
+connects to you; nothing connects to the phone.
+
+`ARCH` is this machine's architecture.
+
+```sh
+mkdir -p ~/droiddbg && cd ~/droiddbg
+BASE=https://github.com/sahuseyro/DroidDbg/releases/latest/download
+curl -fLO $BASE/droiddbg-mcp-$ARCH
+curl -fLO $BASE/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+chmod 755 droiddbg-mcp-$ARCH
+```
+
+Choose a TCP port; `7333` unless it is taken. The phone must be able to
+reach it:
+
+- Find this machine's address as the phone will see it. On a server:
+  `curl -fsS https://api.ipify.org`. On a home network, the machine's
+  address on that network, from `hostname -I`.
+- If a firewall runs here, the port has to be open for incoming TCP. Check
+  (`sudo ufw status`, for example) and, if it is closed, tell the person
+  what you would open and ask before you open it. A cloud provider's own
+  firewall is theirs to change; tell them the port.
+
+Print the line for the person:
+
+```sh
+~/droiddbg/droiddbg-mcp-$ARCH --pair ADDRESS:7333
+```
+
+It prints one line, `ADDRESS:7333#` followed by a long key. The key
+encrypts the connection and stands in for a password, and it stays the same
+on this machine from now on. The server command is:
+
+```json
+{
+  "command": "/home/USER/droiddbg/droiddbg-mcp-ARCH",
+  "args": ["--listen", "7333"]
+}
+```
+
+Register it as step 3 says. Then give the person the line, on a line of its
+own so that it is easy to copy, and tell them exactly this:
+
+1. Open DroidDbg on the phone and allow root for it if it asks.
+2. On the process list, tap the remote-control button at the top.
+3. Paste the line, leave "Look only" selected, and tap Connect.
+4. Tell me when it says "Connected".
+
+Go on at step 3 while they do it.
+
+## 2B. On the phone (Termux)
+
+`ARCH` is the phone's architecture. None of this needs root:
 
 ```sh
 mkdir -p ~/droiddbg && cd ~/droiddbg
@@ -69,7 +129,7 @@ id -u
 ```
 
 Now hand over to the person. Give them this command with the two values
-filled in, the full path of the daemon and the number `id -u` printed, and
+filled in, the daemon's architecture and the number `id -u` printed, and
 ask them to **type it themselves** in a Termux session:
 
 ```sh
@@ -94,9 +154,11 @@ Wait until they say it is done. The server command is then:
 }
 ```
 
-## 2B. On a computer, phone on adb
+## 2C. By cable (adb)
 
-`HOST` is the computer's architecture and `PHONE` the phone's, which
+Run `adb devices`. If `adb` is missing or no device is listed, ask the
+person to connect the phone with USB debugging enabled, and stop until they
+have. `HOST` is the computer's architecture and `PHONE` the phone's, which
 `adb shell uname -m` tells you. None of this needs root:
 
 ```sh
@@ -134,15 +196,17 @@ Wait until they say it is done. The server command is then:
 ## 3. Register the server
 
 Use the full path of the file you downloaded, with the real architecture
-and home directory in place of the capitals above.
+and home directory in place of the capitals above, and the arguments of
+your section.
 
-- **Claude Code**:
+- **Claude Code**, for the remote way:
 
   ```sh
-  claude mcp add droiddbg -- ~/droiddbg/droiddbg-mcp-ARCH --socket @droiddbg
+  claude mcp add droiddbg -- ~/droiddbg/droiddbg-mcp-ARCH --listen 7333
   ```
 
-  with `@droiddbg-host` in place of `@droiddbg` on a computer.
+  and for the others `--socket @droiddbg` or `--socket @droiddbg-host` in
+  place of `--listen 7333`.
 
 - **Any client that reads a JSON configuration** (`.mcp.json`,
   `claude_desktop_config.json`, `mcp.json` and the like): add the command
@@ -161,6 +225,8 @@ and home directory in place of the capitals above.
 
 Most clients load a new server only when they start. Tell the person to
 restart the assistant, or start a new session, if the tools do not appear.
+In the remote way the server listens only while your client runs it, so the
+phone shows "Connecting" until then; that is expected.
 
 ## 4. Check it
 
@@ -172,48 +238,30 @@ If the tool fails:
 
 | What you see | What it means |
 | --- | --- |
+| "No device is connected" | Remote: the phone has not connected. Ask what the app shows. "Connecting" with a reason means the phone cannot reach this machine: check the address and the firewall. "Not connected … different key" means the line was copied wrongly: print it again with `--pair`. |
+| `cannot listen on port` | Another program, or another copy of the server, has the port. Choose another, and print the line again. |
 | `cannot connect to @droiddbg` with "connection refused" | The daemon is not running. Ask the person to run their command from step 2 again. |
-| `cannot connect` with "permission denied" | The device's security policy keeps your app from reaching the daemon. See below. |
+| `cannot connect` with "permission denied" | The device's security policy keeps your app from reaching the daemon. Use the remote way instead; it does not have this problem. |
 | The connection opens and closes at once | The daemon was started with the wrong `--allow-uid`. Check `id -u` and ask the person to start it again. |
 | `cannot execute binary file` | The wrong architecture was downloaded. |
-
-### If the device does not let you reach the daemon
-
-Some devices do not let an ordinary app talk to a root process, whatever
-the daemon allows. Then the only setup left is the one where the server
-starts the daemon through `su` itself:
-
-```json
-"args": ["--spawn", "su", "-c", "/data/local/tmp/droiddbgd --stdio"]
-```
-
-and on a computer:
-
-```json
-"args": ["--spawn", "adb", "shell", "su -c '/data/local/tmp/droiddbgd --stdio'"]
-```
-
-This needs your terminal app to hold root permanently, which means **you
-would be able to run any command as root, not only the debugger.** Do not
-switch to it on your own. Explain exactly that to the person, and change
-the configuration only if they then tell you to.
 
 ## 5. Using it
 
 The tools and a typical session are described in [docs/MCP.md](docs/MCP.md).
 
-The server protects the device from mistakes, yours included:
+The device is protected from mistakes, yours included:
 
-- `write_memory` and `set_register` are switched off.
+- `write_memory` and `set_register` are switched off. In the remote way it
+  is the phone that refuses them, and only the person can change that, in
+  the app.
 - You cannot attach to, write to or restart what the device depends on:
   `init`, Android's system processes, the root manager, DroidDbg itself.
 - A process you leave stopped for a minute without calling a tool is
   detached and runs again. The next tool you call tells you so.
 
 When a tool refuses something for one of these reasons, tell the person
-what you wanted to do and why. They can restart the server with
-`--allow-write`, `--allow-system` or `--hold-seconds`. Do not look for
-another way to do what was refused.
+what you wanted to do and why, and leave the decision to them. Do not look
+for another way to do what was refused.
 
 Besides that:
 
@@ -222,10 +270,10 @@ Besides that:
 - An app started with `launch` must be resumed within about ten seconds, or
   Android ends it.
 - Always `detach` when you are done.
-- The daemon reaches every process on the device. Look only at what the
-  person asked you to look at.
+- The daemon reaches every app on the device. Look only at what the person
+  asked you to look at, and repeat nothing you see in an app's memory
+  beyond what the task needs.
 
 > The server is developed and tested against processes on Linux. The phone
-> setups above have had little testing on real devices, and whether an app
-> may reach the daemon's socket differs between devices and root managers.
-> Report what fails at <https://github.com/sahuseyro/DroidDbg/issues>.
+> setups above have had little testing on real devices. Report what fails
+> at <https://github.com/sahuseyro/DroidDbg/issues>.

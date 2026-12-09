@@ -7,17 +7,20 @@
 //! local tools.
 
 mod link;
+mod remote;
 mod tools;
 
 use std::io::{BufRead, Write};
+use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use droiddbg_proto::secure::Pairing;
 use serde_json::{json, Value};
 
-use link::Transport;
+use link::{Remote, Transport};
 use tools::{Guard, Server};
 
 /// How often, between requests, stopped processes are looked after.
@@ -39,6 +42,15 @@ OPTIONS:
                           over its standard streams. Everything after
                           --spawn is the command, so it comes last:
                           --spawn su -c 'droiddbgd --stdio'
+    --listen <PORT>       Wait on this TCP port for a daemon on another
+                          machine, such as a phone, to connect here. The
+                          connection is encrypted with a key kept in
+                          ~/.droiddbg/remote.key; only a daemon that was
+                          given that key is taken.
+    --pair <HOST:PORT>    Print the one line to paste into the DroidDbg app
+                          so that it connects to --listen PORT on this
+                          machine, HOST being this machine's address as the
+                          phone sees it. Then exit.
     -V, --version         Print version
     -h, --help            Print help
 
@@ -106,6 +118,35 @@ fn main() -> ExitCode {
                 Some(addr) => transport = Transport::Socket(addr),
                 None => return usage_error("--socket needs an address"),
             },
+            "--listen" => {
+                let Some(port) = args.next().and_then(|v| v.parse::<u16>().ok()) else {
+                    return usage_error("--listen needs a port number");
+                };
+                let key = match remote::key() {
+                    Ok(key) => key,
+                    Err(e) => return failure(&format!("cannot keep a key: {e}")),
+                };
+                match TcpListener::bind(("0.0.0.0", port)) {
+                    Ok(listener) => transport = Transport::Listen(Remote::listen(listener, key)),
+                    Err(e) => return failure(&format!("cannot listen on port {port}: {e}")),
+                }
+            }
+            "--pair" => {
+                let Some(addr) = args.next() else {
+                    return usage_error("--pair needs host:port");
+                };
+                let key = match remote::key() {
+                    Ok(key) => key,
+                    Err(e) => return failure(&format!("cannot keep a key: {e}")),
+                };
+                return match Pairing::parse(&format!("{addr}#{key}")) {
+                    Ok(pairing) => {
+                        println!("{pairing}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(why) => usage_error(&why),
+                };
+            }
             "--allow-write" => guard.write = true,
             "--allow-system" => guard.system = true,
             "--hold-seconds" => match args.next().and_then(|v| v.parse::<u64>().ok()) {
@@ -163,6 +204,11 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn failure(message: &str) -> ExitCode {
+    eprintln!("droiddbg-mcp: {message}");
+    ExitCode::FAILURE
 }
 
 fn usage_error(message: &str) -> ExitCode {

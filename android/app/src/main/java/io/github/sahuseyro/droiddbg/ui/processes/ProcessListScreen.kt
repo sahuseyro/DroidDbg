@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -97,6 +98,9 @@ fun ProcessListScreen(
     modifier: Modifier = Modifier,
     onTogglePicking: () -> Unit = {},
     onStart: (InstalledApp) -> Unit = {},
+    onRemote: () -> Unit = {},
+    /** An assistant on another machine is, or is being, let in. */
+    remoteOn: Boolean = false,
 ) {
     Column(modifier.fillMaxSize().background(Dbg.Ink)) {
         Row(
@@ -110,6 +114,18 @@ fun ProcessListScreen(
                 style = Dbg.Title,
                 modifier = Modifier.weight(1f).semantics { heading() },
             )
+            if (!state.picking) {
+                IconButton(
+                    Icons.Filled.SettingsRemote,
+                    description = if (remoteOn) "Remote assistant, on" else "Remote assistant",
+                    onClick = onRemote,
+                    size = 44.dp,
+                    background = Dbg.Surface,
+                    tint = if (remoteOn) Dbg.Copper else Dbg.Text,
+                    bordered = true,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             IconButton(
                 if (state.picking) Icons.Filled.Close else Icons.Filled.PlayArrow,
                 description = if (state.picking) "Back to running processes" else "Start an app suspended",

@@ -42,7 +42,30 @@ runs as whoever started the assistant, so it can debug that user's own
 processes, subject to the kernel's `ptrace_scope` setting. Run the assistant
 as root, or lower `ptrace_scope`, to reach others.
 
-### Against a phone
+### Against a phone, from anywhere
+
+The assistant runs on a computer or a server, and the phone connects to it:
+
+```sh
+# On the assistant's machine. ADDRESS is that machine as the phone sees it.
+droiddbg-mcp --pair ADDRESS:7333      # prints one line: ADDRESS:7333#key
+droiddbg-mcp --listen 7333            # the server the assistant starts
+```
+
+In the app, the remote-control button on the process list opens **Remote
+assistant**: paste the line, choose whether the assistant may only look or
+also change memory, and connect. The phone dials out, so it needs no open
+port and no Termux; the machine with the assistant needs the port open for
+incoming TCP.
+
+The key at the end of the line encrypts and authenticates the connection
+([how](PROTOCOL.md#remote-clients)); it is kept in `~/.droiddbg/remote.key`
+on the assistant's machine, so the line stays the same. What the assistant
+may do is enforced on the phone, by the daemon the app starts for it: a
+server started with `--allow-write` still cannot write if the app says
+"Look only". The daemon ends when the app does.
+
+### Against a phone, on it or by cable
 
 The server has to reach a daemon running as root on the device. The safer
 way keeps root away from the assistant: you start the daemon yourself, tell

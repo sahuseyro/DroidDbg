@@ -19,6 +19,8 @@ import io.github.sahuseyro.droiddbg.proto.ScanFilter
 import io.github.sahuseyro.droiddbg.proto.StopReason
 import io.github.sahuseyro.droiddbg.ui.session.NoteField
 import io.github.sahuseyro.droiddbg.ui.session.SearchMode
+import io.github.sahuseyro.droiddbg.daemon.RemoteAssistant
+import io.github.sahuseyro.droiddbg.daemon.RemoteState
 import io.github.sahuseyro.droiddbg.ui.processes.DeviceInfo
 import io.github.sahuseyro.droiddbg.ui.processes.InstalledApp
 import io.github.sahuseyro.droiddbg.ui.processes.ProcessEntry
@@ -38,6 +40,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
@@ -173,6 +177,35 @@ class ScreenshotTest {
                 icon = { null },
             )
         }
+    }
+
+    @Test
+    fun remoteAssistant() {
+        shoot("remote-assistant") {
+            RemoteScreen(
+                state = RemoteState.Connected,
+                line = "203.0.113.7:7333#5f1c0a9e4b7d2c38a6e1f0b9d4c7a2e85b3f6d1c9a0e7b4d2f8c5a1e3b6d9f0c",
+                onLine = {},
+                allowWrites = false,
+                onAllowWrites = {},
+                onStart = {},
+                onStop = {},
+                onBack = {},
+            )
+        }
+    }
+
+    @Test
+    fun whatTheRemoteDaemonSaysIsUnderstood() {
+        assertEquals(RemoteState.Connected, RemoteAssistant.report("droiddbgd: remote: connected to 203.0.113.7:7333"))
+        assertEquals(
+            RemoteState.Reaching("Connection refused (os error 111)"),
+            RemoteAssistant.report("droiddbgd: remote: cannot reach 203.0.113.7:7333: connection refused (os error 111)"),
+        )
+        assertTrue(RemoteAssistant.report("droiddbgd: remote: disconnected") is RemoteState.Reaching)
+        val wrongKey = RemoteAssistant.report("droiddbgd: remote: refused: the other side does not have the same key")
+        assertTrue(wrongKey is RemoteState.Failed && "different key" in wrongKey.detail)
+        assertEquals(null, RemoteAssistant.report("droiddbgd: warning: not running as root"))
     }
 
     private fun SessionViewModel.openShell(offset: UInt = 0x12u) {

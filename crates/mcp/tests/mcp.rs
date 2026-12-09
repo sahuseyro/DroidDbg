@@ -3,10 +3,12 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use droiddbgd::{bind, serve, Config};
+use droiddbg_proto::secure::{Key, Pairing};
+use droiddbgd::{bind, serve, serve_remote, Config, Policy, RemoteStop};
 use serde_json::{json, Value};
 
 struct Mcp {
@@ -465,4 +467,124 @@ fn a_forgotten_process_is_let_go() {
     assert_ne!(tracer(pid), 0);
     assert!(mcp.ok("status", json!({"pid": pid})).starts_with("Running"));
     mcp.ok("detach", json!({"pid": pid}));
+}
+
+/// A server that waits for devices, in a home directory of its own, and
+/// the line a device needs to find it.
+fn listening(name: &str, options: &[&str]) -> (Mcp, String) {
+    let home = std::env::temp_dir().join(format!("droiddbg-mcp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let line = Command::new(env!("CARGO_BIN_EXE_droiddbg-mcp"))
+        .env("HOME", &home)
+        .args(["--pair", &format!("127.0.0.1:{port}")])
+        .output()
+        .unwrap();
+    assert!(line.status.success());
+    let line = String::from_utf8(line.stdout).unwrap().trim().to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_droiddbg-mcp"))
+        .env("HOME", &home)
+        .args(options)
+        .args(["--listen", &port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start droiddbg-mcp");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let mcp = Mcp {
+        child,
+        stdin,
+        stdout,
+        next_id: 1,
+    };
+    (mcp, line)
+}
+
+#[test]
+fn a_device_elsewhere_connects_in_and_is_held_back() {
+    // The assistant's side allows everything; what counts is the device's.
+    let (mut mcp, line) = listening("remote", &["--allow-write", "--allow-system"]);
+    assert!(mcp.rpc("ping", json!({}))["result"].is_object());
+    let pairing = Pairing::parse(&line).unwrap();
+    let stop = Arc::new(RemoteStop::default());
+    let device = {
+        let (pairing, stop) = (pairing.clone(), stop.clone());
+        thread::spawn(move || serve_remote(&pairing, Policy::LOOK, &stop))
+    };
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    assert!(mcp
+        .ok("list_processes", json!({"filter": "sh"}))
+        .contains(&pid.to_string()));
+    assert!(mcp.ok("attach", json!({"pid": pid})).contains("stopped"));
+    assert_ne!(tracer(pid), 0);
+    let map = mcp.ok("memory_map", json!({"pid": pid, "filter": "[stack]"}));
+    let stack = map.lines().find(|line| line.contains("[stack]")).unwrap();
+    let addr = format!("0x{}", stack.split('-').next().unwrap().trim());
+    let (text, failed) = mcp.tool(
+        "write_memory",
+        json!({"pid": pid, "address": addr, "hex": "00"}),
+    );
+    assert!(
+        failed && text.contains("switched off on the device"),
+        "{text}"
+    );
+    let (text, failed) = mcp.tool("attach", json!({"pid": 1}));
+    assert!(failed && text.contains("left alone"), "{text}");
+
+    // The device going away lets the process go, and it can come back.
+    stop.stop();
+    device.join().unwrap().unwrap();
+    for _ in 0..50 {
+        if tracer(pid) == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(tracer(pid), 0);
+    let stop = Arc::new(RemoteStop::default());
+    let device = {
+        let (pairing, stop) = (pairing.clone(), stop.clone());
+        thread::spawn(move || serve_remote(&pairing, Policy::OPEN, &stop))
+    };
+    let (_, failed) = mcp.tool("registers", json!({"pid": pid}));
+    assert!(failed);
+    assert!(mcp.ok("attach", json!({"pid": pid})).contains("stopped"));
+    // This time the device allowed writing.
+    let before = mcp.ok(
+        "read_memory",
+        json!({"pid": pid, "address": addr, "length": 1}),
+    );
+    let byte = before.split_whitespace().nth(1).unwrap().to_string();
+    mcp.ok(
+        "write_memory",
+        json!({"pid": pid, "address": addr, "hex": byte}),
+    );
+    mcp.ok("detach", json!({"pid": pid}));
+    stop.stop();
+    device.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_device_without_the_key_is_turned_away() {
+    let (mut mcp, line) = listening("stranger", &[]);
+    assert!(mcp.rpc("ping", json!({}))["result"].is_object());
+    let addr = Pairing::parse(&line).unwrap().addr;
+    let stranger = Pairing {
+        addr,
+        key: Key::generate().unwrap(),
+    };
+    let stop = RemoteStop::default();
+    // A wrong key is not something to keep trying.
+    let refused = serve_remote(&stranger, Policy::OPEN, &stop).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+    let (text, failed) = mcp.tool("list_processes", json!({}));
+    assert!(failed && text.contains("No device is connected"), "{text}");
 }

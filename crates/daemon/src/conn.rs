@@ -11,8 +11,8 @@ use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::Symbols;
 use droiddbg_core::{mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
-    read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction, ProtoError,
-    Reference, Refers, Reply, Request, Response, ServerMessage, StackFrame, Watchpoint,
+    guard, read_frame, write_frame, Command, ErrorCode, ErrorInfo, Event, Frame, Instruction,
+    ProtoError, Reference, Refers, Reply, Request, Response, ServerMessage, StackFrame, Watchpoint,
     PROTOCOL_VERSION,
 };
 
@@ -51,7 +51,30 @@ fn send(writer: &Writer, msg: &ServerMessage, payload: &[u8]) -> Result<(), Prot
     write_frame(&mut *stream, msg, payload)
 }
 
+/// How far a client may go. A client on this device is the person holding
+/// it; one that came in over the network is held back unless that person
+/// said otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Policy {
+    /// Memory and registers may be changed.
+    pub write: bool,
+    /// Processes the device depends on may be stopped, changed or restarted.
+    pub system: bool,
+}
+
+impl Policy {
+    pub const OPEN: Policy = Policy {
+        write: true,
+        system: true,
+    };
+    pub const LOOK: Policy = Policy {
+        write: false,
+        system: false,
+    };
+}
+
 struct Conn {
+    policy: Policy,
     writer: Writer,
     sessions: HashMap<i32, Session>,
     symbols: Symbols,
@@ -62,8 +85,9 @@ struct Conn {
 }
 
 /// Serves one client until `reader` reaches end of stream.
-pub fn run(mut reader: impl Read, writer: Box<dyn Write + Send>) {
+pub fn run(mut reader: impl Read, writer: Box<dyn Write + Send>, policy: Policy) {
     let mut conn = Conn {
+        policy,
         writer: Arc::new(Mutex::new(writer)),
         sessions: HashMap::new(),
         symbols: Symbols::default(),
@@ -357,7 +381,45 @@ impl Conn {
         ))
     }
 
+    /// Whether this client's policy lets `cmd` through.
+    fn permitted(&self, cmd: &Command) -> Result<(), Fail> {
+        let denied = |what: String| Err(Fail(ErrorCode::PermissionDenied, what));
+        let pid = match cmd {
+            Command::WriteMem { pid, .. } | Command::SetReg { pid, .. } => {
+                if !self.policy.write {
+                    return denied(
+                        "this connection may look but not change: writing is switched off \
+                         on the device"
+                            .into(),
+                    );
+                }
+                *pid
+            }
+            Command::Attach { pid } => *pid,
+            Command::Launch { package } => {
+                if !self.policy.system && guard::KEPT_PACKAGES.contains(&package.as_str()) {
+                    return denied(format!(
+                        "{package} is not restarted over this connection: the device, or \
+                         access to it, depends on it"
+                    ));
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        if self.policy.system {
+            return Ok(());
+        }
+        match guard::kept(&procfs::list_processes()?, pid) {
+            Some(why) => denied(format!(
+                "process {pid} is left alone over this connection: {why}"
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
+        self.permitted(&cmd)?;
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
         if let Err(Fail(ErrorCode::NotAttached, _)) = &result {

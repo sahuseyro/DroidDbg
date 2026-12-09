@@ -4,13 +4,17 @@
 //! wait for a stop can time out, which a blocking read could not.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use droiddbg_proto::secure::{secure, Key, SecureReader, SecureWriter, Side};
 use droiddbg_proto::{
     read_frame, socket_addr, write_frame, Command, Event, ExitStatus, Frame, Reply, Request,
     ServerMessage, StopInfo, SyscallRecord,
@@ -23,6 +27,76 @@ pub enum Transport {
     Spawn(Vec<String>),
     /// Connect to a daemon that is already listening.
     Socket(String),
+    /// Wait for a daemon on another machine to connect here, and take it
+    /// only if it holds the key.
+    Listen(Remote),
+}
+
+type Secured = (SecureReader, SecureWriter);
+
+/// Where daemons on other machines connect to. They are met as they
+/// arrive, whether a tool is running or not, and the latest one that held
+/// the key waits here until a tool needs it.
+#[derive(Clone)]
+pub struct Remote {
+    arrived: Arc<(Mutex<Option<Secured>>, Condvar)>,
+}
+
+impl fmt::Debug for Remote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Remote")
+    }
+}
+
+impl PartialEq for Remote {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.arrived, &other.arrived)
+    }
+}
+
+/// How long a tool waits for a device that has not connected yet.
+const DEVICE_WAIT: Duration = Duration::from_secs(20);
+
+impl Remote {
+    /// Starts meeting the daemons that connect to `listener`.
+    pub fn listen(listener: TcpListener, key: Key) -> Remote {
+        let remote = Remote {
+            arrived: Arc::new((Mutex::new(None), Condvar::new())),
+        };
+        let arrived = remote.arrived.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let from = stream
+                    .peer_addr()
+                    .map(|addr| addr.ip().to_string())
+                    .unwrap_or_default();
+                // Each on a thread of its own: one that says nothing must
+                // not keep the next from being met.
+                let (arrived, key) = (arrived.clone(), key.clone());
+                thread::spawn(move || match secure(stream, &key, Side::Listener) {
+                    Ok(pair) => {
+                        eprintln!("droiddbg-mcp: a device connected from {from}");
+                        *arrived.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+                        arrived.1.notify_all();
+                    }
+                    Err(e) => eprintln!("droiddbg-mcp: turned away {from}: {e}"),
+                });
+            }
+        });
+        remote
+    }
+
+    /// The latest daemon that connected and has not been taken yet,
+    /// waiting up to `wait` for one.
+    fn take(&self, wait: Duration) -> Option<Secured> {
+        let (slot, came) = &*self.arrived;
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = came
+            .wait_timeout_while(guard, wait, |slot| slot.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
 }
 
 /// What is known about a process this client is attached to.
@@ -52,6 +126,8 @@ pub struct Link {
     next_id: u64,
     pub targets: HashMap<i32, Target>,
     child: Option<Child>,
+    /// The daemon is no longer there; a new link is needed.
+    pub dead: bool,
 }
 
 impl Link {
@@ -76,6 +152,14 @@ impl Link {
                     let reader = stream.try_clone().map_err(|e| e.to_string())?;
                     (Box::new(reader), Box::new(stream), None)
                 }
+                Transport::Listen(remote) => {
+                    let (reader, writer) = remote.take(DEVICE_WAIT).ok_or(
+                        "No device is connected. Ask the person to open DroidDbg on the phone, \
+                         go to Remote assistant, paste the address line they were given and \
+                         switch it on; then try again.",
+                    )?;
+                    (Box::new(reader), Box::new(writer), None)
+                }
             };
         let (tx, incoming) = mpsc::channel();
         thread::spawn(move || {
@@ -92,6 +176,34 @@ impl Link {
             next_id: 1,
             targets: HashMap::new(),
             child,
+            dead: false,
+        })
+    }
+
+    /// A device that has connected since this link was made, if the
+    /// transport is one that devices connect to. It takes the place of the
+    /// one before, which a phone that changed networks has left behind.
+    pub fn newer(transport: &Transport) -> Option<Link> {
+        let Transport::Listen(remote) = transport else {
+            return None;
+        };
+        let (reader, writer) = remote.take(Duration::ZERO)?;
+        let (tx, incoming) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = reader;
+            while let Ok(frame) = read_frame::<_, ServerMessage>(&mut reader) {
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(Link {
+            writer: Box::new(writer),
+            incoming,
+            next_id: 1,
+            targets: HashMap::new(),
+            child: None,
+            dead: false,
         })
     }
 
@@ -99,13 +211,15 @@ impl Link {
     pub fn call(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), String> {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.writer, &Request { id, cmd }, payload)
-            .map_err(|e| format!("the daemon is gone: {e}"))?;
+        if let Err(e) = write_frame(&mut self.writer, &Request { id, cmd }, payload) {
+            self.dead = true;
+            return Err(format!("the daemon is gone: {e}"));
+        }
         loop {
-            let frame = self
-                .incoming
-                .recv()
-                .map_err(|_| "the daemon closed the connection".to_string())?;
+            let Ok(frame) = self.incoming.recv() else {
+                self.dead = true;
+                return Err("the daemon closed the connection".to_string());
+            };
             match frame.msg {
                 ServerMessage::Event(event) => self.note(event),
                 ServerMessage::Response(response) if response.id == id => {

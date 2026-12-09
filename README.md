@@ -21,8 +21,8 @@ decompiler is built in and runs on the device.
 | ![Process list](docs/screenshots/process-list.png) | ![Memory map](docs/screenshots/session-maps.png) | ![Hex editor](docs/screenshots/session-memory.png) | ![Hex keypad](docs/screenshots/session-memory-edit.png) |
 | **Call stack** | **Stack** | **Editing a register** | **Stopped by a watchpoint** |
 | ![Call stack](docs/screenshots/session-calls.png) | ![Stack](docs/screenshots/session-stack.png) | ![Editing a register](docs/screenshots/session-register-edit.png) | ![Stopped by a watchpoint](docs/screenshots/session-watchpoint.png) |
-| **Watched memory** | **Search** | **Starting an app suspended** | **Root not granted** |
-| ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Starting an app suspended](docs/screenshots/start-suspended.png) | ![Root not granted](docs/screenshots/connect-denied.png) |
+| **Watched memory** | **Search** | **Starting an app suspended** | **Letting an assistant in** |
+| ![Watched memory](docs/screenshots/session-watch-memory.png) | ![Search](docs/screenshots/session-search.png) | ![Starting an app suspended](docs/screenshots/start-suspended.png) | ![Letting an assistant in](docs/screenshots/remote-assistant.png) |
 | **Narrowing a number down** | **Strings** | **What refers to a string** | **Labels and comments** |
 | ![Narrowing a number down](docs/screenshots/session-search-number.png) | ![Strings](docs/screenshots/session-strings.png) | ![References](docs/screenshots/session-references.png) | ![Labels and comments](docs/screenshots/session-notes.png) |
 | **Patches** | **System calls** | **Code that names what it uses** | **A function read back as C** |
@@ -239,6 +239,11 @@ breakpoints and watchpoints, step and read the call stack through it. This
 repository registers it in `.mcp.json`, so an assistant opened here can
 debug processes on the same machine. [docs/MCP.md](docs/MCP.md) lists the
 tools and shows how to point it at a phone.
+
+The assistant does not have to be on the phone: it can run on any computer
+or server, print one address line, and the app connects the phone to it
+over an encrypted connection (**Remote assistant**, behind the
+remote-control button on the process list).
 
 An assistant can be wrong, so the server lets it look but not break: unless
 you start it with more, it cannot change memory or registers, cannot stop

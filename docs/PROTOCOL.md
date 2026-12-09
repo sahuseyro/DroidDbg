@@ -5,7 +5,7 @@ this document describes them for people writing other clients.
 
 ## Transport
 
-Two transports carry the same frames:
+Three transports carry the same frames:
 
 - **Unix stream socket** (default). The address defaults to the abstract
   socket `@droiddbg`. The daemon checks the peer's uid with `SO_PEERCRED`
@@ -15,6 +15,42 @@ Two transports carry the same frames:
   one client on its stdin and stdout and exits when stdin closes. Whoever
   started the process owns the pipes, so no further authentication applies.
   Logs go to stderr. This is what the Android app uses.
+- **Encrypted TCP**, with `droiddbgd --connect host:port#key`, for a client
+  on another machine. The daemon connects out to the client, which
+  listens; a phone is seldom reachable from outside, and this way it speaks
+  only to the one place its owner named. See [Remote clients](#remote-clients).
+
+## Remote clients
+
+The client and the daemon share a 32-byte key, written as 64 hexadecimal
+digits after the `#` of the address line. Nothing else authenticates them,
+so the line is to be handled like a password.
+
+1. Each side sends 16 random bytes in the clear, the listener's `L` and the
+   dialer's `D`.
+2. Two ChaCha20-Poly1305 keys are derived, one per direction:
+   `SHA-256("droiddbg remote 1" ‖ key ‖ L ‖ D ‖ side)`, where `side` is the
+   byte `L` for what the listener sends and `D` for what the dialer sends.
+3. From then on each direction is a sequence of records: a 4-byte
+   little-endian length, then that many bytes of ciphertext with its
+   16-byte tag. A record holds at most 48 KiB of plaintext. The nonce is
+   the record's number in its direction, from 0, as 8 little-endian bytes
+   followed by four zero bytes.
+4. Each side's first record is the text `droiddbg remote 1`. A side that
+   cannot decrypt the other's, or reads something else, closes the
+   connection: the keys differ.
+
+The decrypted records, joined, are the ordinary stream of frames.
+
+A remote client is held back by the daemon itself, whatever it sends:
+`write_mem` and `set_reg` fail with `permission_denied` unless the daemon
+was started with `--allow-write`, and `attach`, `write_mem`, `set_reg` and
+`launch` fail with it for the processes the device depends on (`init`,
+every Android process that does not belong to an app, the system UI, the
+root managers, DroidDbg itself) unless it was started with
+`--allow-system`. The daemon reconnects when the connection is lost, and
+with `--connect -` reads the address line from stdin and ends when stdin
+closes.
 
 ## Framing
 
