@@ -47,11 +47,9 @@ class RemoteAssistant(private val context: Context) {
     @Synchronized
     fun start(line: String, allowWrites: Boolean, su: String) {
         stop()
-        val pairing = line.trim()
-        if (!LINE.matches(pairing)) {
-            _state.value = RemoteState.Failed(
-                "That is not an address line. It looks like 203.0.113.7:7333# followed by 64 letters and digits.",
-            )
+        val pairing = pairingIn(line)
+        if (pairing == null) {
+            _state.value = RemoteState.Failed(whyNot(line))
             return
         }
         prefs.edit().putString(KEY_LINE, pairing).putBoolean(KEY_WRITES, allowWrites).apply()
@@ -106,7 +104,50 @@ class RemoteAssistant(private val context: Context) {
         private const val KEY_LINE = "line"
         private const val KEY_WRITES = "writes"
         private const val STOP_GRACE_MS = 1500L
-        private val LINE = Regex("""[^\s#]+:\d{1,5}#[0-9a-fA-F]{64}""")
+        private const val KEY_DIGITS = 64
+        private const val HEX = "0123456789abcdefABCDEF"
+        private val ADDRESS = Regex("""[A-Za-z0-9.\-\[\]:]+:\d{1,5}""")
+        private val SPACE = Regex("""\s+""")
+
+        /** The pieces of the key after `#`, put back together. */
+        private fun keyIn(afterHash: String): String {
+            val key = StringBuilder()
+            for (piece in afterHash.trim().split(SPACE)) {
+                if (key.length >= KEY_DIGITS || piece.isEmpty() || piece.any { it !in HEX }) break
+                key.append(piece)
+            }
+            return key.toString()
+        }
+
+        /**
+         * The address line in what was pasted. A terminal breaks a line this
+         * long in two and a chat puts quotes or words around it, so line
+         * breaks inside the key and anything around the line are let go.
+         */
+        fun pairingIn(pasted: String): String? {
+            val text = pasted.filterNot { it in "`'\"" }
+            val hash = text.indexOf('#')
+            if (hash < 0) return null
+            val address = text.substring(0, hash).trim().split(SPACE).last()
+            val key = keyIn(text.substring(hash + 1))
+            return if (ADDRESS.matches(address) && key.length == KEY_DIGITS) "$address#$key" else null
+        }
+
+        /** What is wrong with a pasted text that holds no address line. */
+        fun whyNot(pasted: String): String {
+            val text = pasted.filterNot { it in "`'\"" }.trim()
+            val after = text.substringAfter('#', "")
+            val key = keyIn(after).ifEmpty { after.trim().takeWhile { !it.isWhitespace() } }
+            return when {
+                text.isEmpty() -> "Paste the address line the assistant gave you."
+                '#' !in text -> "The line has no key. It ends in # followed by $KEY_DIGITS letters and digits; copy all of it."
+                key.length < KEY_DIGITS ->
+                    "The key after # is cut short: ${key.length} of $KEY_DIGITS characters arrived. Copy the whole line again."
+                key.length > KEY_DIGITS -> "The key after # is too long: ${key.length} characters instead of $KEY_DIGITS."
+                key.any { it !in HEX } -> "The key after # holds a character that does not belong in it. Copy the line again."
+                else -> "The part before # is not an address. It looks like 203.0.113.7:7333."
+            }
+        }
 
         /** What a line the daemon logs says about the connection, if anything. */
         fun report(said: String): RemoteState? {

@@ -196,6 +196,22 @@ class ScreenshotTest {
     }
 
     @Test
+    fun anAddressLineIsFoundHoweverItWasPasted() {
+        val key = "5f1c0a9e4b7d2c38a6e1f0b9d4c7a2e85b3f6d1c9a0e7b4d2f8c5a1e3b6d9f0c"
+        val line = "203.0.113.7:7333#$key"
+        assertEquals(line, RemoteAssistant.pairingIn(line))
+        assertEquals(line, RemoteAssistant.pairingIn("  $line\n"))
+        // Broken in two by a terminal, with the indent of the second half.
+        assertEquals(line, RemoteAssistant.pairingIn("203.0.113.7:7333#${key.take(30)}\n  ${key.drop(30)}"))
+        assertEquals(line, RemoteAssistant.pairingIn("Paste this: `$line` and tap Connect"))
+        assertEquals("vps.example.org:7333#$key", RemoteAssistant.pairingIn("vps.example.org:7333#$key"))
+        assertEquals(null, RemoteAssistant.pairingIn("203.0.113.7:7333"))
+        assertEquals(null, RemoteAssistant.pairingIn("203.0.113.7:7333#${key.take(40)}"))
+        assertTrue("40 of 64" in RemoteAssistant.whyNot("203.0.113.7:7333#${key.take(40)}"))
+        assertTrue("no key" in RemoteAssistant.whyNot("203.0.113.7:7333"))
+    }
+
+    @Test
     fun whatTheRemoteDaemonSaysIsUnderstood() {
         assertEquals(RemoteState.Connected, RemoteAssistant.report("droiddbgd: remote: connected to 203.0.113.7:7333"))
         assertEquals(
