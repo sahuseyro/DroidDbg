@@ -9,10 +9,10 @@ use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
 use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::{Process, Symbols};
-use droiddbg_core::{arm32, mem, procfs, refs, regs, strings, unwind};
+use droiddbg_core::{arm32, ehabi, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
     guard, read_frame, write_frame, CodeMode, Command, ErrorCode, ErrorInfo, Event, Frame,
-    Instruction, ProtoError, Reference, Refers, Reply, Request, Response, ServerMessage,
+    Instruction, ProtoError, Reference, Refers, Registers, Reply, Request, Response, ServerMessage,
     StackFrame, Watchpoint, PROTOCOL_VERSION,
 };
 
@@ -253,6 +253,18 @@ impl Conn {
             .region_at(addr)
             .ok_or_else(fault)?
             .start;
+        // In 32-bit ARM code, numbers the code uses are kept between the
+        // functions, and read as instructions they are nonsense. So there
+        // the look back ends where the function starts, and where no
+        // function is known, in Thumb code it is not tried at all.
+        let floor = match narrow {
+            None => floor,
+            Some(mode) => match self.symbols.process(pid)?.name(addr) {
+                Some(symbol) => floor.max(addr - symbol.offset.min(addr)),
+                None if mode == arm32::Mode::Thumb => addr,
+                None => floor,
+            },
+        };
         // Variable-width code is searched for a start that lines up, which
         // costs more the further back it looks; six bytes an instruction
         // is plenty.
@@ -365,25 +377,8 @@ impl Conn {
                 .any(|r| r.executable() && (r.start..r.end).contains(&addr))
         };
         if regs.arch == "arm" {
-            let lr = regs.values.iter().find(|r| r.name == "lr");
-            let mut lr = lr.map_or(0, |r| r.value);
-            // Once a function has made a call of its own, the link
-            // register points back into that function, not to its caller.
-            let function =
-                |process: &mut Process, addr: u64| process.name(addr).map(|s| (s.module, s.name));
-            let here = function(&mut process, regs.pc);
-            if here.is_some() && here == function(&mut process, lr & !1) {
-                lr = 0;
-            }
             let max = (max as usize).clamp(1, MAX_FRAMES);
-            let frames = arm32::backtrace(regs.pc, regs.sp, lr, &read, &is_code, max)
-                .into_iter()
-                .map(|(pc, sp)| StackFrame {
-                    pc,
-                    sp,
-                    symbol: process.name(pc),
-                })
-                .collect();
+            let frames = narrow_backtrace(&regs, &mut process, &read, &is_code, max);
             return Ok((Reply::Frames { frames }, Vec::new()));
         }
         let highest = regions.iter().map(|r| r.end).max().unwrap_or(u64::MAX);
@@ -403,6 +398,7 @@ impl Conn {
                 pc: frame.pc,
                 sp: frame.sp,
                 symbol: process.name(frame.pc),
+                guessed: false,
             })
             .collect();
         Ok((Reply::Frames { frames }, Vec::new()))
@@ -841,6 +837,89 @@ impl Conn {
             Command::Decompile { pid, addr } => self.decompile(pid, addr),
         }
     }
+}
+
+/// How many frames are looked for on the stack once the tables give out.
+const GUESSED_FRAMES: usize = 8;
+
+/// The calls a stopped 32-bit ARM thread is inside. Each library's own
+/// table leads from a function to its caller, exactly. Where there is no
+/// table, as in code compiled from Java, what remains of the stack is
+/// searched for return addresses, and those frames are marked as guessed.
+fn narrow_backtrace(
+    regs: &Registers,
+    process: &mut Process,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+    is_code: &dyn Fn(u64) -> bool,
+    max: usize,
+) -> Vec<StackFrame> {
+    let mut now = [0u32; 16];
+    for register in &regs.values {
+        let index = match register.name.as_str() {
+            "sp" => Some(13),
+            "lr" => Some(14),
+            "pc" => Some(15),
+            name => name.strip_prefix('r').and_then(|n| n.parse().ok()),
+        };
+        if let Some(slot) = index.and_then(|i: usize| now.get_mut(i)) {
+            *slot = register.value as u32;
+        }
+    }
+    let frame = |process: &mut Process, pc: u64, sp: u64, guessed| StackFrame {
+        pc,
+        sp,
+        symbol: process.name(pc),
+        guessed,
+    };
+    let mut frames = vec![frame(process, regs.pc, regs.sp, false)];
+    let mut known_lr = true;
+    let mut ended = false;
+    while frames.len() < max {
+        let (pc, sp) = (now[15] as u64 & !1, now[13]);
+        let innermost = frames.len() == 1;
+        // A function that has not run its first instruction has saved
+        // nothing yet: its caller is where the link register says.
+        let at_entry = innermost && process.name(pc).is_some_and(|s| s.offset == 0);
+        let found = if at_entry {
+            now[15] = now[14];
+            ehabi::Found::Caller
+        } else {
+            // A return address is just past the call; the call is what
+            // belongs to the calling function.
+            let inside = if innermost { pc } else { pc.saturating_sub(2) };
+            match process.unwind_table(inside) {
+                Some((table, len)) => ehabi::caller(read, &mut now, table, len, inside),
+                None => ehabi::Found::Nothing,
+            }
+        };
+        // The outermost function of a thread has no caller, and its
+        // table says so: nothing is left to look for.
+        if found == ehabi::Found::Outermost {
+            ended = true;
+            break;
+        }
+        let stepped = found == ehabi::Found::Caller;
+        let caller = now[15] as u64 & !1;
+        let moved = now[13] > sp || (innermost && now[13] == sp && caller != pc);
+        if !stepped || caller == 0 || !is_code(caller) || !moved {
+            // The registers are the last frame's still when the table
+            // had nothing; a step that led nowhere has spoiled them.
+            known_lr = !stepped && innermost;
+            now[15] = pc as u32;
+            now[13] = sp;
+            break;
+        }
+        frames.push(frame(process, caller, now[13] as u64, false));
+    }
+    if !ended && frames.len() < max {
+        let lr = if known_lr { now[14] as u64 } else { 0 };
+        let most = (frames.len() + GUESSED_FRAMES).min(max) - frames.len() + 1;
+        let guessed = arm32::backtrace(now[15] as u64, now[13] as u64, lr, read, is_code, most);
+        for (pc, sp) in guessed.into_iter().skip(1) {
+            frames.push(frame(process, pc, sp, true));
+        }
+    }
+    frames
 }
 
 fn target_pid(cmd: &Command) -> Option<i32> {

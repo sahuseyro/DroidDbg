@@ -67,6 +67,9 @@ struct Module {
     answers: Vec<(u64, u64)>,
     /// Whether the code is 32-bit ARM.
     arm: bool,
+    /// Where 32-bit ARM code keeps the table that says how to get from
+    /// each function back to its caller, and how long it is.
+    unwind_table: (u64, u64),
     /// Where a file of compiled Java code has the runtime fill things in.
     filled: Filled,
 }
@@ -368,6 +371,10 @@ impl Module {
             chosen: chosen_at_load(&file),
             answers: answers(&file),
             arm: file.architecture() == object::Architecture::Arm,
+            unwind_table: file
+                .section_by_name(".ARM.exidx")
+                .map(|section| (section.address(), section.size()))
+                .unwrap_or_default(),
             filled: Filled {
                 methods: stretch(&file, "oatbssmethods"),
                 objects: stretch(&file, "oatbssroots"),
@@ -598,6 +605,16 @@ impl Process<'_> {
         let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
         let (symbol, _) = module.lookup(module.vaddr_at(offset)?)?;
         (module.arm && !symbol.data).then_some(symbol.thumb)
+    }
+
+    /// Where in memory the 32-bit ARM code at `addr` has the table that
+    /// leads from its functions to their callers, and its length in bytes.
+    pub fn unwind_table(&mut self, addr: u64) -> Option<(u64, u64)> {
+        let region = self.region_at(addr)?.clone();
+        let (base, module) = self.module(&region)?;
+        let (table, len) = module.unwind_table;
+        (len > 0).then_some(())?;
+        Some((self.placed(&region.path, base, &module, table)?, len))
     }
 
     /// Where the function `addr` lies in starts, as the unwind table of
@@ -1021,6 +1038,62 @@ mod tests {
             code(0x1228, 20, Mode::Arm),
             "push {fp, lr}; mov fp, sp; bl 0x1260; add r0, r0, 0x2; pop {fp, pc}"
         );
+    }
+
+    /// A library for 32-bit ARM, built with the tables that lead from a
+    /// function to its caller, made of
+    ///
+    ///   int outside(int *p);
+    ///   __attribute__((target("thumb"))) int in_thumb(int x) {
+    ///       int a[40]; a[0] = x; return outside(a) + x; }
+    ///   __attribute__((target("arm"))) int in_arm(int x) {
+    ///       int big[300]; big[0] = x; return in_thumb(outside(big)) + 2; }
+    const UNWIND: &[u8] = include_bytes!("../tests/data/unwind.elf");
+
+    #[test]
+    fn a_32_bit_function_is_left_by_the_table_its_compiler_wrote() {
+        let module = Module::parse(UNWIND).unwrap();
+        let (table, len) = module.unwind_table;
+        assert_eq!((table, len), (0x1d8, 0x18));
+
+        // The file as it lies in memory, and a stack at 0x9000 holding
+        // what in_thumb saved: r4, r6, r7 and where to return to.
+        let saved: Vec<u8> = [4u32, 6, 7, 0x2001]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let read = |addr: u64, buf: &mut [u8]| {
+            let (from, at) = match addr {
+                0x9000.. => (&saved[..], (addr - 0x9000) as usize),
+                _ => (UNWIND, addr as usize),
+            };
+            from.get(at..at + buf.len())
+                .map(|found| buf.copy_from_slice(found))
+                .is_some()
+        };
+        // in_thumb, stopped after its call to outside: `push {r4, r6, r7,
+        // lr}; add r7, sp, #8` left r7 pointing 8 above what was saved,
+        // and the stack pointer has moved further down since.
+        let mut regs = [0u32; 16];
+        regs[7] = 0x9008;
+        regs[13] = 0x8f60;
+        use crate::ehabi::{caller, Found};
+        assert_eq!(caller(&read, &mut regs, table, len, 0x1228), Found::Caller);
+        assert_eq!((regs[4], regs[6], regs[7]), (4, 6, 7));
+        assert_eq!((regs[13], regs[15]), (0x9010, 0x2001));
+
+        // in_arm keeps r4, r5, r11 and lr, and finds them through r11.
+        let mut regs = [0u32; 16];
+        regs[11] = 0x9008;
+        regs[13] = 0x8000;
+        assert_eq!(caller(&read, &mut regs, table, len, 0x1248), Found::Caller);
+        // The stub that calls into another library says it leads nowhere.
+        assert_eq!(
+            caller(&read, &mut regs, table, len, 0x1260),
+            Found::Outermost
+        );
+        assert_eq!((regs[4], regs[5], regs[11]), (4, 6, 7));
+        assert_eq!((regs[13], regs[15]), (0x9010, 0x2001));
     }
 
     #[test]

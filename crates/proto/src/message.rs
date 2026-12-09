@@ -594,6 +594,11 @@ pub struct StackFrame {
     pub sp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<SymbolRef>,
+    /// Found by searching the stack for a return address, where nothing
+    /// said how to get to the caller: such a frame may be a leftover of an
+    /// earlier call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1294,11 +1294,25 @@ impl Server {
         let Reply::Regs { regs } = self.ask(Command::Regs { pid, tid })? else {
             return Err("unexpected reply".into());
         };
-        let values: Vec<u64> = regs.values.iter().map(|r| r.value).collect();
+        let narrow = regs.arch == "arm";
+        // On 32-bit ARM the lowest bit of a code address only says which
+        // instruction set is in use there; the place is without it.
+        let values: Vec<u64> = regs
+            .values
+            .iter()
+            .map(|r| match (narrow, r.name.as_str()) {
+                (true, "lr") => r.value & !1,
+                _ => r.value,
+            })
+            .collect();
         let places = self.locate(pid, &values)?;
         let mut out = format!("Thread {tid}, {}\n", regs.arch);
         for (register, place) in regs.values.iter().zip(places) {
-            let _ = write!(out, "{:>8} = {:#018x}", register.name, register.value);
+            if narrow {
+                let _ = write!(out, "{:>8} = {:#010x}", register.name, register.value);
+            } else {
+                let _ = write!(out, "{:>8} = {:#018x}", register.name, register.value);
+            }
             // Small numbers that happen to be mapped low are not worth naming.
             if let Some(place) = place.filter(|_| register.value > 0xffff) {
                 let _ = write!(out, "  -> {place}");
@@ -1344,12 +1358,22 @@ impl Server {
         let pcs: Vec<u64> = frames.iter().map(|f| f.pc).collect();
         let places = self.locate(pid, &pcs)?;
         let mut out = format!("Thread {tid}, {} frames, innermost first\n", frames.len());
+        let guessed = frames.iter().filter(|f| f.guessed).count();
         for (index, (frame, place)) in frames.iter().zip(places).enumerate() {
             let _ = writeln!(
                 out,
-                "#{index:<2} {:#014x}  {}",
+                "#{index:<2} {:#014x}  {}{}",
                 frame.pc,
-                place.unwrap_or_else(|| "?".into())
+                place.unwrap_or_else(|| "?".into()),
+                if frame.guessed { "  (guessed)" } else { "" }
+            );
+        }
+        if guessed > 0 {
+            let _ = writeln!(
+                out,
+                "The {guessed} guessed frames were found by searching the stack for return \
+                 addresses, because the code before them says nothing about its caller. \
+                 Some may be leftovers of calls that ended long ago."
             );
         }
         if frames.len() == 1 {
@@ -1367,20 +1391,27 @@ impl Server {
         let Reply::Regs { regs } = self.ask(Command::Regs { pid, tid })? else {
             return Err("unexpected reply".into());
         };
+        // A 32-bit thread keeps words of four bytes on its stack.
+        let width = if regs.arch == "arm" { 4 } else { 8 };
         let cmd = Command::ReadMem {
             pid,
             addr: regs.sp,
-            len: (words * 8) as u32,
+            len: (words as usize * width) as u32,
         };
         let (_, data) = self.link()?.call(cmd, &[])?;
         let values: Vec<u64> = data
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")))
+            .chunks_exact(width)
+            .map(|c| c.iter().rev().fold(0, |all, byte| all << 8 | *byte as u64))
             .collect();
         let places = self.locate(pid, &values)?;
         let mut out = format!("Thread {tid}, sp = {}\n", hex(regs.sp));
         for (index, (value, place)) in values.iter().zip(places).enumerate() {
-            let _ = write!(out, "sp+{:#05x}  {value:#018x}", index * 8);
+            let _ = write!(out, "sp+{:#05x}  ", index * width);
+            if width == 4 {
+                let _ = write!(out, "{value:#010x}");
+            } else {
+                let _ = write!(out, "{value:#018x}");
+            }
             if let Some(place) = place.filter(|_| *value > 0xffff) {
                 let _ = write!(out, "  -> {place}");
             }
@@ -1444,6 +1475,25 @@ impl Server {
                         .and_then(|t| t.stop.as_ref())
                         .is_some_and(|s| s.reason == StopReason::Trap && s.tid == tid);
                     if !stopped_by_step {
+                        let other = self
+                            .link()?
+                            .targets
+                            .get(&pid)
+                            .and_then(|t| t.stop.as_ref())
+                            .map(|s| s.tid);
+                        if let Some(other) = other {
+                            let whose = if other == tid {
+                                "something else stopped it first".to_string()
+                            } else {
+                                format!("thread {other} stopped first")
+                            };
+                            let _ = write!(
+                                last,
+                                "\nThis is not the end of the step {kind} of thread {tid}: {whose}, \
+                                 and the step was given up. Thread {tid} is wherever it had got to; \
+                                 ask for its registers to see, and step again to go on."
+                            );
+                        }
                         if done + 1 < count {
                             let _ = write!(last, "\n(stopped after {} of {count} steps)", done + 1);
                         }

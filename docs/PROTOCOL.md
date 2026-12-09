@@ -33,9 +33,11 @@ places:
   given to `set_breakpoint` or `run_to` means Thumb when it is odd;
   an even one is decided as for `disasm`. Breakpoints are listed by the
   even address the code is at.
-- `backtrace` has no chain of frames to follow: after the innermost frame
-  it gives the words on the stack that point to just after a call, so a
-  word left from an earlier call can appear as a frame too many.
+- `backtrace` follows the tables each library carries for unwinding
+  (`.ARM.exidx`). Where there is none, as in code compiled from Java, it
+  gives up to eight more frames from the words on the stack that point to
+  just after a call, each with `guessed` set: a word left from an earlier
+  call can appear as a frame too many.
 - `trace_syscalls`, `find_refs` and `decompile` fail with `bad_request`.
 
 ## Remote clients

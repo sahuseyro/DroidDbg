@@ -285,8 +285,8 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
 - 32-bit ARM apps can be debugged (breakpoints, stepping, registers,
   starting suspended, ARM and Thumb disassembly), with less than 64-bit
   ones get: no decompiler, no search for references, no system call log,
-  and the call stack is found by searching the stack for return addresses,
-  so it can show a call too many. This part has had the least testing on
+  and where a library has no unwinding table the call stack is guessed
+  from the return addresses on the stack. This part has had the least testing on
   real devices.
 - Java code is shown as the machine code it was compiled to, with method,
   class and string names; there is no Java-level stepping yet.
