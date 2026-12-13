@@ -15,9 +15,9 @@ use droiddbg_proto::{
     guard::{kept, KEPT_PACKAGES},
     signal,
     signature::Signature,
-    BreakRule, BreakpointInfo, Captured, CodeMode, Command, ExitStatus, HitRecord, Instruction,
-    MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo, StopReason, SymbolRef,
-    SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
+    BreakRule, BreakpointInfo, Captured, CodeMode, Command, ComparedCode, ExitStatus, HitRecord,
+    Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo, StopReason,
+    SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
 };
 use serde_json::{json, Value};
 
@@ -145,6 +145,15 @@ const TOOLS: &[Tool] = &[
             ("save", "boolean", "Save what is listed to files. Without address or filter the system's own are left out", false),
             ("address", "string", "Only the dex at this address", false),
             ("filter", "string", "Only dex whose memory's path contains this; \"anon\" for memory that is no file, where unpacked code usually is", false),
+        ],
+    },
+    Tool {
+        name: "changed_code",
+        about: "Compare the code of every loaded library with its file on the device, to find what was changed in memory after loading: inline hooks (as Frida, Dobby or Substrate write them), patches, and libraries that unpacked or decrypted their code. Each change shows the bytes the file has and the bytes now, what the new code does and where it leads. Also lists executable memory that is no file: code made at run time by a JIT, a hook or an unpacker. Breakpoints of this debugger are not counted; changes made with write_memory are marked. Needs no attach.",
+        params: &[
+            PID,
+            ("module", "string", "Only the files whose path contains this, which is much quicker", false),
+            ("max", "integer", "Most changes to list, default 50", false),
         ],
     },
     Tool {
@@ -1008,6 +1017,7 @@ impl Server {
             "dump_memory" => self.dump_memory(args),
             "dump_module" => self.dump_module(args),
             "find_dex" => self.find_dex(args),
+            "changed_code" => self.changed_code(args),
             "disassemble" => self.disassemble(args),
             "find_symbols" => self.find_symbols(args),
             "attach" => self.attach(args),
@@ -1832,6 +1842,186 @@ impl Server {
              into this process: set the image base to {} for them to line up.",
             hex(image.bias)
         );
+        Ok(out)
+    }
+
+    fn changed_code(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let max = number(args, "max")?.unwrap_or(50).clamp(1, 1000) as u32;
+        let cmd = Command::ChangedCode {
+            pid,
+            module: text(args, "module").map(str::to_string),
+            max,
+        };
+        let (reply, payload) = self.link()?.call(cmd, &[]).map_err(outdated)?;
+        let Reply::ChangedCode {
+            compared,
+            changes,
+            unfiled,
+            unreadable,
+            truncated,
+        } = reply
+        else {
+            return Err("unexpected reply".into());
+        };
+        let regions = self.regions(pid)?;
+        let short = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut files: Vec<&str> = compared.iter().map(|c| c.path.as_str()).collect();
+        files.sort_unstable();
+        files.dedup();
+        let mut out = format!(
+            "Compared the code of {} file{} with the files on the device: {} change{}{}.\n",
+            files.len(),
+            plural(files.len()),
+            changes.len(),
+            plural(changes.len()),
+            if truncated { " (there are more)" } else { "" }
+        );
+        let places = self.locate(pid, &changes.iter().map(|c| c.addr).collect::<Vec<_>>())?;
+        let mut bytes = payload.as_slice();
+        for (change, place) in changes.iter().zip(places) {
+            let len = change.len as usize;
+            if bytes.len() < 2 * len {
+                break;
+            }
+            let (was, rest) = bytes.split_at(len);
+            let (now, rest) = rest.split_at(len);
+            bytes = rest;
+            let shown = |b: &[u8]| {
+                let mut text = hex_bytes(&b[..b.len().min(32)]);
+                if b.len() > 32 {
+                    text.push_str(" ...");
+                }
+                text
+            };
+            let _ = writeln!(
+                out,
+                "\n{}  {}  {} byte{}{}",
+                hex(change.addr),
+                place.unwrap_or_else(|| format!(
+                    "{}+{:#x}",
+                    short(&change.path),
+                    change.file_offset
+                )),
+                len,
+                plural(len),
+                if change.ours {
+                    "  (made with write_memory)"
+                } else {
+                    ""
+                }
+            );
+            let _ = writeln!(out, "    file  {}", shown(was));
+            let _ = writeln!(out, "    now   {}", shown(now));
+            // What runs there now, and where it leads.
+            let mut leads: Vec<u64> = Vec::new();
+            let cmd = Command::Disasm {
+                pid,
+                addr: change.addr,
+                before: 0,
+                count: 4,
+                mode: None,
+            };
+            if let Ok((Reply::Instructions { instructions, .. }, _)) = self.link()?.call(cmd, &[]) {
+                let end = change.addr + len as u64;
+                let runs: Vec<String> = instructions
+                    .iter()
+                    .take_while(|insn| insn.addr < end)
+                    .map(|insn| {
+                        if let Some(target) = insn.target {
+                            leads.push(target);
+                        }
+                        insn.text.clone()
+                    })
+                    .collect();
+                if !runs.is_empty() {
+                    let _ = writeln!(out, "    runs  {}", runs.join("; "));
+                }
+            }
+            // A hook on aarch64 keeps the address it jumps to among its
+            // bytes; any word there that is code is a place it may lead.
+            for window in now.windows(8) {
+                let value = u64::from_le_bytes(window.try_into().expect("eight bytes"));
+                let code = regions
+                    .iter()
+                    .any(|r| r.executable() && r.start <= value && value < r.end);
+                if code {
+                    leads.push(value);
+                }
+            }
+            leads.retain(|&to| to < change.addr || to >= change.addr + len as u64);
+            leads.sort_unstable();
+            leads.dedup();
+            let named = self.locate(pid, &leads)?;
+            for (to, name) in leads.iter().zip(named) {
+                let region = regions.iter().find(|r| r.start <= *to && *to < r.end);
+                let what = match (name, region) {
+                    (Some(name), _) => name,
+                    (None, Some(r))
+                        if !r.path.starts_with('/') || r.path.starts_with("/memfd:") =>
+                    {
+                        format!("memory that is no file, {} {}", r.perms, r.path)
+                    }
+                    (None, Some(r)) => r.path.clone(),
+                    (None, None) => "nothing mapped".into(),
+                };
+                let _ = writeln!(out, "    leads to {}  {what}", hex(*to));
+            }
+        }
+        let replaced: Vec<&ComparedCode> = compared
+            .iter()
+            .filter(|c| c.compared > 0 && c.differing * 4 > c.compared)
+            .collect();
+        if !replaced.is_empty() {
+            out.push_str(
+                "\nCode that is not its file at all: packed or encrypted and unpacked in memory, \
+                 or the file was replaced since it was loaded. dump_module saves what runs.\n",
+            );
+            for c in replaced {
+                let _ = writeln!(
+                    out,
+                    "    {}  {}  {}% of {} differs",
+                    hex(c.start),
+                    short(&c.path),
+                    c.differing * 100 / c.compared,
+                    size_text(c.compared)
+                );
+            }
+        }
+        if !unfiled.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nExecutable memory that is no file ({} region{}): code made at run time, by a \
+                 JIT, a hook's trampolines or an unpacker.",
+                unfiled.len(),
+                plural(unfiled.len())
+            );
+            for r in unfiled.iter().take(40) {
+                let _ = writeln!(
+                    out,
+                    "    {}-{} {} {:>8}  {}",
+                    hex(r.start),
+                    hex(r.end),
+                    r.perms,
+                    size_text(r.len()),
+                    r.path
+                );
+            }
+            if unfiled.len() > 40 {
+                out.push_str("    (more not shown)\n");
+            }
+        }
+        if !unreadable.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nNot compared, their files cannot be read: {}",
+                unreadable
+                    .iter()
+                    .map(|p| short(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         Ok(out)
     }
 

@@ -114,6 +114,10 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Number search that narrows down: keep the places whose value changed,
   stayed, rose or fell since the last look
 - A list of every patch made to memory, with the original bytes to put back
+- Code changed in memory (MCP): every library's code compared with its
+  file, to find inline hooks and patches, with what the new code does and
+  where it leads, libraries that unpacked themselves, and code made at run
+  time
 - Dumps to files (command line and MCP): any stretch of memory; a loaded
   library laid out again as an ELF file, as it is after it unpacked or
   decrypted itself, ready for Ghidra or IDA; and the dex files of Java code

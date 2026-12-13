@@ -9,12 +9,13 @@ use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
 use droiddbg_core::scan::{scan, scan_signature, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::{Process, Symbols};
-use droiddbg_core::{arm32, ehabi, mem, procfs, refs, regs, strings, unwind};
+use droiddbg_core::{arm32, changed, ehabi, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{
-    guard, read_frame, write_frame, BreakpointInfo, CodeMode, Command, ErrorCode, ErrorInfo, Event,
-    Frame, Instruction, InstructionKind, ProtoError, Reference, Refers, Registers, Reply, Request,
-    Response, ServerMessage, StackFrame, SymbolRef, Watchpoint, PROTOCOL_VERSION,
+    guard, read_frame, write_frame, BreakpointInfo, CodeChange, CodeMode, Command, ComparedCode,
+    ErrorCode, ErrorInfo, Event, Frame, Instruction, InstructionKind, ProtoError, Reference,
+    Refers, Registers, Reply, Request, Response, ServerMessage, StackFrame, SymbolRef, Watchpoint,
+    PROTOCOL_VERSION,
 };
 
 use crate::{android, anr, launch, pseudo};
@@ -509,6 +510,94 @@ impl Conn {
         Ok((Reply::Patches { patches }, payload))
     }
 
+    /// Compares the code mapped from files in `pid` with the files.
+    fn changed_code(
+        &mut self,
+        pid: i32,
+        module: Option<&str>,
+        max: u32,
+    ) -> Result<(Reply, Vec<u8>), Fail> {
+        let regions = procfs::maps(pid)?;
+        // What this daemon wrote itself is marked as such.
+        let ours: Vec<(u64, u64)> = self
+            .patches
+            .get_mut(&pid)
+            .and_then(|set| set.list(pid).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(patch, ..)| (patch.addr, patch.addr + patch.len as u64))
+            .collect();
+        let max = max.min(MAX_LISTED) as usize;
+        let mut compared = Vec::new();
+        let mut changes = Vec::new();
+        let mut unfiled = Vec::new();
+        let mut unreadable: Vec<String> = Vec::new();
+        let mut payload = Vec::new();
+        let mut truncated = false;
+        for region in regions.iter().filter(|r| r.executable()) {
+            if module.is_some_and(|module| !region.path.contains(module)) {
+                continue;
+            }
+            if !changed::is_readable_file(&region.path) {
+                if !changed::is_kernel_code(&region.path) {
+                    unfiled.push(region.clone());
+                }
+                continue;
+            }
+            let Ok(file) = changed::read_file(pid, &region.path, region.offset, region.len())
+            else {
+                if !unreadable.contains(&region.path) {
+                    unreadable.push(region.path.clone());
+                }
+                continue;
+            };
+            let Ok(now) = self.read_code(pid, region.start, file.len()) else {
+                continue;
+            };
+            let found = changed::differences(&file, &now);
+            let differing: u64 = found.iter().map(|d| d.len() as u64).sum();
+            let size = file.len().min(now.len()) as u64;
+            compared.push(ComparedCode {
+                path: region.path.clone(),
+                start: region.start,
+                compared: size,
+                differing,
+            });
+            // Code that mostly differs was not hooked but replaced: the
+            // mapping says so as a whole.
+            if differing * 4 > size {
+                continue;
+            }
+            for stretch in found {
+                if changes.len() >= max {
+                    truncated = true;
+                    break;
+                }
+                let addr = region.start + stretch.start as u64;
+                let end = region.start + stretch.end as u64;
+                changes.push(CodeChange {
+                    addr,
+                    len: stretch.len() as u32,
+                    path: region.path.clone(),
+                    file_offset: region.offset + stretch.start as u64,
+                    ours: ours.iter().any(|&(from, to)| from < end && addr < to),
+                });
+                payload.extend_from_slice(&file[stretch.clone()]);
+                payload.extend_from_slice(&now[stretch]);
+            }
+        }
+        Ok((
+            Reply::ChangedCode {
+                compared,
+                changes,
+                unfiled,
+                unreadable,
+                truncated,
+            },
+            payload,
+        ))
+    }
+
     /// Where the value search on `pid` stands, listing its first `max` places.
     fn search_state(&self, pid: i32, max: u32) -> Result<(Reply, Vec<u8>), Fail> {
         let search = self.searches.get(&pid).ok_or_else(|| {
@@ -901,6 +990,9 @@ impl Conn {
                 plain(Reply::Refs { refs, truncated })
             }
             Command::Patches { pid } => self.list_patches(pid),
+            Command::ChangedCode { pid, module, max } => {
+                self.changed_code(pid, module.as_deref(), max)
+            }
             Command::RevertPatch { pid, addr } => {
                 if let Some(set) = self.patches.get_mut(&pid) {
                     let undone = set.revert(pid, addr)?;

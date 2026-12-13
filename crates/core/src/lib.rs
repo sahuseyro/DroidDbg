@@ -5,6 +5,7 @@
 
 pub mod arm32;
 pub mod art;
+pub mod changed;
 pub mod debug;
 pub mod disasm;
 pub mod ehabi;

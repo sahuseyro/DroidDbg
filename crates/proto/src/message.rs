@@ -223,6 +223,19 @@ pub enum Command {
     Patches {
         pid: i32,
     },
+    /// Compares the code of every file mapped executable with the file on
+    /// disk: what differs was written there after loading, by a hook, a
+    /// patch or an unpacker. Breakpoints of this daemon are not counted.
+    /// Replies `changed_code`.
+    ChangedCode {
+        pid: i32,
+        /// Only the files whose path contains this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module: Option<String>,
+        /// The most changes to list.
+        #[serde(default = "default_max_matches")]
+        max: u32,
+    },
     /// Writes the original bytes back over the patch containing `addr`, or
     /// over all of them when `addr` is left out. Replies like `patches`.
     RevertPatch {
@@ -426,6 +439,21 @@ pub enum Reply {
     /// its current bytes, in the order of `patches`.
     Patches {
         patches: Vec<Patch>,
+    },
+    /// The frame payload holds each change's bytes as the file has them
+    /// followed by its bytes in memory, in the order of `changes`.
+    ChangedCode {
+        /// Each executable mapping of a file that was compared.
+        compared: Vec<ComparedCode>,
+        /// Stretches of code that differ from the file, in mappings where
+        /// most of the code is as the file has it.
+        changes: Vec<CodeChange>,
+        /// Executable memory that is no file that can be read back: code
+        /// made at run time, by a JIT, a hook or an unpacker.
+        unfiled: Vec<MapRegion>,
+        /// Files whose code could not be read from disk.
+        unreadable: Vec<String>,
+        truncated: bool,
     },
     Diagnostics {
         /// What has passed between the daemon and Android about apps
@@ -635,6 +663,30 @@ pub enum RefKind {
 pub struct Patch {
     pub addr: u64,
     pub len: u32,
+}
+
+/// One executable mapping of a file, compared with the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparedCode {
+    pub path: String,
+    pub start: u64,
+    /// How many bytes were compared, and how many of them differ. Where
+    /// most differ, the file on disk is not what runs: it was packed or
+    /// encrypted and unpacked in memory, or replaced since it was loaded.
+    pub compared: u64,
+    pub differing: u64,
+}
+
+/// A stretch of code that differs from its file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeChange {
+    pub addr: u64,
+    pub len: u32,
+    pub path: String,
+    /// Where in the file the stretch is.
+    pub file_offset: u64,
+    /// Written by `write_mem` through this daemon.
+    pub ours: bool,
 }
 
 /// How the values of a search are compared.

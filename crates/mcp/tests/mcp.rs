@@ -501,6 +501,71 @@ fn libraries_memory_and_dex_files_are_saved_to_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The address `find_symbols` gives the function `name` of the C library.
+fn function_addr(mcp: &mut Mcp, pid: i32, name: &str) -> u64 {
+    let symbols = mcp.ok("find_symbols", json!({"pid": pid, "query": name}));
+    let line = symbols
+        .lines()
+        .find(|line| line.ends_with(&format!("!{name}")))
+        .unwrap_or_else(|| panic!("no {name} in {symbols}"));
+    let addr = line.split_whitespace().next().unwrap();
+    u64::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap()
+}
+
+#[test]
+fn code_changed_in_memory_is_told_from_its_file() {
+    use std::os::unix::fs::FileExt;
+
+    let mut mcp = Mcp::start("changed");
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    let clean = mcp.ok("changed_code", json!({"pid": pid}));
+    assert!(clean.contains(": 0 changes."), "{clean}");
+    assert!(!clean.contains("not its file at all"), "{clean}");
+
+    // A hook as aarch64 code keeps it: the address it goes to, as a word.
+    let exit = function_addr(&mut mcp, pid, "_exit");
+    let malloc = function_addr(&mut mcp, pid, "malloc");
+    let word: String = malloc
+        .to_le_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    mcp.ok(
+        "write_memory",
+        json!({"pid": pid, "address": format!("{exit:#x}"), "hex": word}),
+    );
+    // And a change the debugger did not make, written behind its back.
+    let getpid = function_addr(&mut mcp, pid, "getpid");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{pid}/mem"))
+        .unwrap()
+        .write_all_at(&[0x90; 4], getpid)
+        .unwrap();
+
+    let found = mcp.ok("changed_code", json!({"pid": pid, "module": "libc"}));
+    assert!(found.contains(": 2 changes."), "{found}");
+    let ours = &found[found.find(&format!("{exit:#x}  ")).expect("the hook")..];
+    let ours = &ours[..ours[1..].find("\n0x").map_or(ours.len(), |end| end + 1)];
+    assert!(ours.contains("(made with write_memory)"), "{found}");
+    assert!(ours.contains(&format!("leads to {malloc:#x}")), "{found}");
+    assert!(ours.contains("!malloc"), "{found}");
+    let theirs = &found[found.find(&format!("{getpid:#x}  ")).expect("the other")..];
+    assert!(!theirs.contains("write_memory"), "{found}");
+    assert!(theirs.contains("now   90 90 90 90"), "{found}");
+    assert!(theirs.contains("runs  nop"), "{found}");
+
+    // Put back, the code is its file again.
+    mcp.ok("revert_patch", json!({"pid": pid}));
+    let back = mcp.ok(
+        "changed_code",
+        json!({"pid": pid, "module": "libc", "max": 5}),
+    );
+    assert!(back.contains(": 1 change."), "{back}");
+}
+
 #[test]
 fn a_debugging_session_through_tools() {
     let mut mcp = Mcp::start("session");

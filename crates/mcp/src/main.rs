@@ -82,7 +82,9 @@ condition, and with log it notes every call of a function, its arguments and wha
 without stopping the app: read the notes with breakpoint_log. strings and find_references \
 lead from a text to the code that uses it; value_search and value_refine find where a number \
 is kept; trace_syscalls and syscall_log show the files and sockets a process touches; signals \
-chooses which signals stop the process, to catch a crash where it happens; patches \
+chooses which signals stop the process, to catch a crash where it happens; changed_code \
+finds hooks and patches in loaded code; dump_module, find_dex and dump_memory save libraries, \
+Java code and memory to files for other tools, as they are after unpacking; patches \
 and revert_patch undo memory writes. Attaching stops the process, \
 so do not leave it attached longer than needed. Addresses are hexadecimal, and function names \
 are accepted wherever an address is. The person who started this server decides how far it \
