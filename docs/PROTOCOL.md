@@ -56,7 +56,19 @@ places:
   decompiler's description of the processor, which writes some things its
   own way (`#0x8` for a number). A call or jump to a linker's stub has the
   function the stub leads to as `target_symbol`, marked `@plt`.
-- `trace_syscalls` and `find_refs` fail with `bad_request`.
+- `trace_syscalls` logs the calls by the names and numbers 32-bit ARM has
+  for them, some of which differ: `mmap2`, `fstat64`, `getuid32`. A call
+  handed a number of eight bytes is logged with all six of its registers,
+  since such a number takes two of them and may leave one before it unused.
+- `find_refs` reads all code both as ARM and as Thumb, and keeps what it
+  finds where the code is in the encoding it was read as, by the
+  function's symbol or else the look of the bytes. It finds calls, jumps
+  and branches, an address made from where the instruction is, a word
+  loaded from near the code that is the address or becomes it once the
+  place of an `add` a few instructions on is added, and a `movw` and `movt`
+  pair. An address in code is also looked for as a pointer with its lowest
+  bit set. Without a symbol for the code a reference can be missed, or a
+  wrong one shown, where the bytes look like the other encoding.
 
 ## Remote clients
 

@@ -386,6 +386,11 @@ std::string decompile(const char *specdir, const char *language, int thumb, uint
   if (narrow) {
     declare(arch, "typedef int long;");
     declare(arch, "typedef uint ulong;");
+  } else {
+    // And where it is as wide as anything gets, what C calls `long long`
+    // is another name for it, so that one declaration serves both.
+    declare(arch, "typedef long longlong;");
+    declare(arch, "typedef ulong ulonglong;");
   }
   for (const std::string &type : known.types) declare(arch, type);
 

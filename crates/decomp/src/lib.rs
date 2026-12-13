@@ -907,6 +907,26 @@ mod tests {
     }
 
     #[test]
+    fn what_a_compiler_calls_to_divide_is_shown_with_what_it_divides() {
+        // A division of numbers the processor cannot divide itself:
+        //   push {r7, lr}; bl 0x10008; pop {r7, pc}
+        // and what is called to do it, which takes the two numbers where
+        // the function got them, so that nothing in the code hands them on.
+        let code = thumb_code(&[0xb580, 0xf000, 0xf801, 0xbd80, 0x4770]);
+        let mut image = Image {
+            base: 0x1_0000,
+            code: code.leak(),
+            names: &[(0x1_0000, "divide"), (0x1_0008, "__aeabi_ldivmod")],
+            aborts: None,
+        };
+        let arch = Arch::Arm { thumb: true };
+        let c = decompile(&bundled(), arch, 0x1_0000, &mut image).unwrap();
+        println!("{c}");
+        assert!(c.contains("__aeabi_ldivmod(CONCAT44(param_2,param_1),CONCAT44(param_4,param_3))"));
+        assert!(c.contains("longlong divide("), "{c}");
+    }
+
+    #[test]
     fn instructions_the_disassembler_does_not_know_are_read() {
         let spec = bundled();
         let thumb = |halves: &[u16]| {

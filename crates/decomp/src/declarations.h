@@ -106,12 +106,12 @@ extern void quick_exit(int status);
 extern int atexit(code *function);
 extern int atoi(char *nptr);
 extern long atol(char *nptr);
-extern long atoll(char *nptr);
+extern longlong atoll(char *nptr);
 extern double atof(char *nptr);
 extern long strtol(char *nptr, char **endptr, int base);
 extern ulong strtoul(char *nptr, char **endptr, int base);
-extern long strtoll(char *nptr, char **endptr, int base);
-extern ulong strtoull(char *nptr, char **endptr, int base);
+extern longlong strtoll(char *nptr, char **endptr, int base);
+extern ulonglong strtoull(char *nptr, char **endptr, int base);
 extern double strtod(char *nptr, char **endptr);
 extern float strtof(char *nptr, char **endptr);
 extern char *getenv(char *name);
@@ -194,10 +194,10 @@ extern ssize_t read(int fd, void *buf, size_t count);
 extern ssize_t write(int fd, void *buf, size_t count);
 extern ssize_t pread(int fd, void *buf, size_t count, off_t offset);
 extern ssize_t pwrite(int fd, void *buf, size_t count, off_t offset);
-extern ssize_t pread64(int fd, void *buf, size_t count, off_t offset);
-extern ssize_t pwrite64(int fd, void *buf, size_t count, off_t offset);
+extern ssize_t pread64(int fd, void *buf, size_t count, longlong offset);
+extern ssize_t pwrite64(int fd, void *buf, size_t count, longlong offset);
 extern off_t lseek(int fd, off_t offset, int whence);
-extern off_t lseek64(int fd, off_t offset, int whence);
+extern longlong lseek64(int fd, longlong offset, int whence);
 extern int fsync(int fd);
 extern int ftruncate(int fd, off_t length);
 extern int dup(int oldfd);
@@ -263,7 +263,7 @@ extern long ptrace(int request, ...);
 
 // sys/mman.h
 extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
-extern void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
+extern void *mmap64(void *addr, size_t length, int prot, int flags, int fd, longlong offset);
 extern int munmap(void *addr, size_t length);
 extern int mprotect(void *addr, size_t len, int prot);
 extern int madvise(void *addr, size_t length, int advice);
@@ -399,6 +399,51 @@ extern void __cxa_guard_release(void *guard);
 extern void __cxa_pure_virtual(void);
 extern void __cxa_bad_cast(void);
 extern void _Unwind_Resume(void *exception_object);
+
+// What a compiler for 32-bit ARM calls for what the processor has no
+// instruction for: dividing, numbers of eight bytes, and filling or
+// copying memory. One that answers with two numbers has them side by side
+// in what is declared as one of twice the width.
+extern int __aeabi_idiv(int numerator, int denominator);
+extern uint __aeabi_uidiv(uint numerator, uint denominator);
+extern ulonglong __aeabi_idivmod(int numerator, int denominator);
+extern ulonglong __aeabi_uidivmod(uint numerator, uint denominator);
+extern longlong __aeabi_ldivmod(longlong numerator, longlong denominator);
+extern ulonglong __aeabi_uldivmod(ulonglong numerator, ulonglong denominator);
+extern longlong __aeabi_lmul(longlong a, longlong b);
+extern longlong __aeabi_llsl(longlong value, int shift);
+extern longlong __aeabi_llsr(longlong value, int shift);
+extern longlong __aeabi_lasr(longlong value, int shift);
+extern longlong __divdi3(longlong numerator, longlong denominator);
+extern longlong __moddi3(longlong numerator, longlong denominator);
+extern ulonglong __udivdi3(ulonglong numerator, ulonglong denominator);
+extern ulonglong __umoddi3(ulonglong numerator, ulonglong denominator);
+extern longlong __divmoddi4(longlong numerator, longlong denominator, longlong *remainder);
+extern ulonglong __udivmoddi4(ulonglong numerator, ulonglong denominator, ulonglong *remainder);
+extern int __divsi3(int numerator, int denominator);
+extern int __modsi3(int numerator, int denominator);
+extern uint __udivsi3(uint numerator, uint denominator);
+extern uint __umodsi3(uint numerator, uint denominator);
+extern float __aeabi_l2f(longlong value);
+extern double __aeabi_l2d(longlong value);
+extern float __aeabi_ul2f(ulonglong value);
+extern double __aeabi_ul2d(ulonglong value);
+extern longlong __aeabi_f2lz(float value);
+extern longlong __aeabi_d2lz(double value);
+extern ulonglong __aeabi_f2ulz(float value);
+extern ulonglong __aeabi_d2ulz(double value);
+extern void __aeabi_memcpy(void *dest, void *src, size_t n);
+extern void __aeabi_memcpy4(void *dest, void *src, size_t n);
+extern void __aeabi_memcpy8(void *dest, void *src, size_t n);
+extern void __aeabi_memmove(void *dest, void *src, size_t n);
+extern void __aeabi_memmove4(void *dest, void *src, size_t n);
+extern void __aeabi_memmove8(void *dest, void *src, size_t n);
+extern void __aeabi_memset(void *dest, size_t n, int c);
+extern void __aeabi_memset4(void *dest, size_t n, int c);
+extern void __aeabi_memset8(void *dest, size_t n, int c);
+extern void __aeabi_memclr(void *dest, size_t n);
+extern void __aeabi_memclr4(void *dest, size_t n);
+extern void __aeabi_memclr8(void *dest, size_t n);
 
 // What the kernel is asked for directly, where no C function declared above
 // has both its name and its arguments. A system call goes by `sys_` and the
