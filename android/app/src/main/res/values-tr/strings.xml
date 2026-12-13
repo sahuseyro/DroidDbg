@@ -279,6 +279,17 @@
     <string name="rule_show_hint">hiçbir şey ya da arg0, str(arg1)</string>
     <string name="rule_and_returns">Dönüş değeri de</string>
     <string name="rule_returns_note">bir fonksiyonun ilk satırı için</string>
+    <string name="rule_hook">Hook: çağrıyı değiştir</string>
+    <string name="rule_hook_help">Program burada verilen değerlerle devam eder. Her değişikliği register = değer diye yazın; değerler register\'ların geldiği hâliyle hesaplanır.</string>
+    <string name="rule_change">Girişte değiştir</string>
+    <string name="rule_change_hint">hiçbir şey ya da arg1 = 0</string>
+    <string name="rule_change_return">Dönüşte değiştir</string>
+    <string name="rule_change_return_hint">hiçbir şey ya da ret = 1</string>
+    <string name="rule_return_at_once">Hiç çalıştırma</string>
+    <string name="rule_return_at_once_note">çağırana hemen döner, yukarıda verilen değerle</string>
+    <string name="rule_hook_sets">%1$s · değiştirir: %2$s</string>
+    <string name="rule_hook_sets_on_return">%1$s · dönüşte değiştirir: %2$s</string>
+    <string name="rule_hook_at_once">%1$s · çalıştırmadan döner</string>
     <string name="rule_skip">Atla</string>
     <string name="rule_skip_hint">yok</string>
     <string name="rule_times">Sınır</string>

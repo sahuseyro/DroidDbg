@@ -57,8 +57,9 @@ OPTIONS:
 
 An assistant can be wrong, so by default it may look but not break:
 
-    --allow-write         Offer write_memory, set_register and drop_signal,
-                          which change the program being looked at.
+    --allow-write         Offer write_memory, set_register, drop_signal and
+                          breakpoints that hook calls, which change the
+                          program being looked at.
     --allow-system        Let it attach to, write to and restart what the
                           device depends on: init, Android's system
                           processes, the root manager, DroidDbg itself.
@@ -79,7 +80,9 @@ and search_memory to look around without disturbing the process; attach to stop 
 set_breakpoint or set_watchpoint and resume with wait_ms to catch code as it runs; registers, \
 backtrace, stack and step to see what it does; detach when done. A breakpoint can carry a \
 condition, and with log it notes every call of a function, its arguments and what it returns, \
-without stopping the app: read the notes with breakpoint_log. strings and find_references \
+without stopping the app: read the notes with breakpoint_log. Where writing is allowed, a \
+breakpoint can also hook a call: change its arguments with set, what it returns with \
+set_on_return, or return at once without running it with return_at_once. strings and find_references \
 lead from a text to the code that uses it; value_search and value_refine find where a number \
 is kept; trace_syscalls and syscall_log show the files and sockets a process touches; signals \
 chooses which signals stop the process, to catch a crash where it happens; changed_code \

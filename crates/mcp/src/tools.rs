@@ -289,14 +289,17 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "set_breakpoint",
-        about: "Stop the process whenever any thread reaches this address. Works while it runs. With condition it stops only when that holds. With log it does not stop at all: each arrival is noted, with the values named in capture, and the process runs on; read the notes with breakpoint_log. To follow every call of a function with its arguments and result, put it on the function with log, capture (\"arg0, arg1, str(arg2)\") and returns. Setting one where there already is one replaces it and starts its count again. Each arrival that is looked at halts every thread for a moment, a millisecond or two in an app with a hundred threads and twice that with returns, so a condition or a log on code that runs thousands of times a second slows the app down a great deal: prefer a place that is reached less often, or end it with limit.",
+        about: "Stop the process whenever any thread reaches this address. Works while it runs. With condition it stops only when that holds. With log it does not stop at all: each arrival is noted, with the values named in capture, and the process runs on; read the notes with breakpoint_log. To follow every call of a function with its arguments and result, put it on the function with log, capture (\"arg0, arg1, str(arg2)\") and returns. As a hook it changes the call instead: set changes registers and arguments on arrival, set_on_return changes what the call returns, and return_at_once returns from the function without running it; a hook logs and lets the process run on unless log is false. Setting one where there already is one replaces it and starts its count again. Each arrival that is looked at halts every thread for a moment, a millisecond or two in an app with a hundred threads and twice that with returns, so a condition or a log on code that runs thousands of times a second slows the app down a great deal: prefer a place that is reached less often, or end it with limit.",
         params: &[
             PID,
             ("address", "string", ADDRESS, true),
             ("condition", "string", CONDITION, false),
             ("log", "boolean", "Note each arrival that counts and let the process run on, instead of stopping it", false),
             ("capture", "string", "What to note of each arrival that counts: up to 16 expressions as in condition, separated by commas, for example \"arg0, str(arg1), u32[arg2+8], caller\". Shown by breakpoint_log, and with the stop when the breakpoint stops", false),
-            ("returns", "boolean", "With log, on the first instruction of a function: also note what each noted call returns", false),
+            ("returns", "boolean", "With log, on the first instruction of a function: also note what each noted call returns, as the function returned it, before a hook changes it", false),
+            ("set", "string", "Hook: registers to change on each arrival that counts, separated by commas, each written register = value with the value as in condition, for example \"arg1 = 0, x2 = arg0 + 16\". All values are worked out from the registers as they came, so \"arg0 = arg1, arg1 = arg0\" swaps the two", false),
+            ("set_on_return", "string", "Hook, on the first instruction of a function: registers to change where each call that counts returns, as in set, for example \"ret = 1\"; there, ret is what the function returned", false),
+            ("return_at_once", "boolean", "Hook, on the first instruction of a function: return to the caller at once without running the function; give what it returns with set_on_return, as in \"ret = 0\", or ret is left as it was. Not for 32-bit programs", false),
             ("skip", "integer", "Let this many arrivals that count go by before the first one that stops or is noted", false),
             ("limit", "integer", "Remove the breakpoint by itself once it has stopped or noted this many times", false),
         ],
@@ -773,6 +776,23 @@ fn rule_text(info: &BreakpointInfo) -> String {
     if rule.returns {
         parts.push("notes what the call returns".to_string());
     }
+    if !rule.set.is_empty() {
+        parts.push(format!("sets {}", rule.set.join(", ")));
+    }
+    if rule.return_at_once {
+        parts.push("returns at once without running the function".to_string());
+    }
+    if !rule.on_return.is_empty() {
+        parts.push(format!(
+            "{} {}",
+            if rule.return_at_once {
+                "returning"
+            } else {
+                "where the call returns, sets"
+            },
+            rule.on_return.join(", ")
+        ));
+    }
     parts.push(if rule.condition.is_empty() {
         format!("reached {}", times(info.hits))
     } else {
@@ -780,7 +800,7 @@ fn rule_text(info: &BreakpointInfo) -> String {
     });
     if info.failed > 0 {
         parts.push(format!(
-            "its condition could not be worked out {}, those arrivals were let by; the last \
+            "it could not be worked out {}, those arrivals were let by unchanged; the last \
              time because: {}",
             times(info.failed),
             info.failure.as_deref().unwrap_or("unknown")
@@ -802,29 +822,46 @@ fn rule(args: &Value) -> Result<BreakRule, String> {
         let given = number(args, key)?.unwrap_or(0);
         u32::try_from(given).map_err(|_| format!("{key} is too large"))
     };
-    let capture = match args.get("capture") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(list)) => expressions(list),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(|one| one.trim().to_string()))
-            .collect::<Option<Vec<String>>>()
-            .ok_or("capture must be a text: expressions separated by commas")?,
-        Some(_) => return Err("capture must be a text: expressions separated by commas".into()),
+    let list = |key: &str, what: &str| {
+        let wrong = || format!("{key} must be a text: {what} separated by commas");
+        let given = match args.get(key) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(list)) => expressions(list),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(|one| one.trim().to_string()))
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(wrong)?,
+            Some(_) => return Err(wrong()),
+        };
+        if given.len() > MAX_CAPTURES {
+            return Err(format!(
+                "{key} takes at most {MAX_CAPTURES} {what}, and this is {}",
+                given.len()
+            ));
+        }
+        Ok(given)
     };
-    if capture.len() > MAX_CAPTURES {
-        return Err(format!(
-            "capture takes at most {MAX_CAPTURES} expressions, and this is {}",
-            capture.len()
-        ));
-    }
+    let capture = list("capture", "expressions")?;
+    let set = list("set", "changes such as arg1 = 0")?;
+    let on_return = list("set_on_return", "changes such as ret = 0")?;
+    let return_at_once = flag("return_at_once")?;
+    let changes = !set.is_empty() || !on_return.is_empty() || return_at_once;
+    // A hook is there to change the call and let the program run on.
+    let log = match args.get("log") {
+        None | Some(Value::Null) if changes => true,
+        _ => flag("log")?,
+    };
     Ok(BreakRule {
         condition: text(args, "condition").unwrap_or("").trim().to_string(),
         skip: count("skip")?,
         limit: count("limit")?,
-        log: flag("log")?,
+        log,
         capture,
         returns: flag("returns")?,
+        set,
+        on_return,
+        return_at_once,
     })
 }
 
@@ -1130,6 +1167,15 @@ impl Server {
                  the programs it looks at. Only the person who started it can allow that, with \
                  --allow-write."
             ));
+        }
+        if name == "set_breakpoint" && !self.guard.write && rule(args).is_ok_and(|r| r.changes()) {
+            return Err(
+                "set, set_on_return and return_at_once are switched off: a breakpoint that \
+                 changes the call is a hook, and this server was started without permission to \
+                 change the programs it looks at. Only the person who started it can allow \
+                 that, with --allow-write."
+                    .into(),
+            );
         }
         match name {
             "list_processes" => self.list_processes(args),
@@ -3327,6 +3373,20 @@ impl Server {
                     .into(),
             );
         }
+        let kept = details
+            .iter()
+            .find(|info| info.addr == addr || info.addr == addr & !1);
+        if rule.changes() && kept.is_some_and(|info| !info.rule.changes()) {
+            // A daemon from before hooks has set one that only notes,
+            // which would leave the call as it was without a word.
+            let _ = self.ask(Command::RemoveBreakpoint { pid, addr });
+            return Err(
+                "The debugger on the device is older than this server and cannot change a \
+                 call, so no breakpoint is set at this address now. Ask the person to update \
+                 DroidDbg on the device to the version of this server."
+                    .into(),
+            );
+        }
         self.keep_rules(pid, &details)?;
         let place = self.locate(pid, &[addr])?.remove(0).unwrap_or_default();
         let mut out = format!(
@@ -4090,6 +4150,7 @@ mod tests {
                 log: true,
                 capture: vec!["arg0".into(), "str(arg1)".into()],
                 returns: true,
+                ..BreakRule::default()
             }
         );
         // A list is taken as one, too.
@@ -4101,6 +4162,26 @@ mod tests {
         assert!(rule(&json!({"capture": many}))
             .unwrap_err()
             .contains("at most"));
+    }
+
+    #[test]
+    fn a_hook_is_read_and_lets_the_process_run_on() {
+        let hook = rule(&json!({
+            "set": "arg0 = arg1, arg1 = arg0",
+            "set_on_return": ["ret = 1"],
+        }))
+        .unwrap();
+        assert_eq!(hook.set, ["arg0 = arg1", "arg1 = arg0"]);
+        assert_eq!(hook.on_return, ["ret = 1"]);
+        assert!(hook.log && hook.changes() && !hook.return_at_once);
+        // Asked to stop, it does.
+        let stopping = rule(&json!({"set": "x0 = 0", "log": false})).unwrap();
+        assert!(!stopping.log);
+        let at_once = rule(&json!({"return_at_once": true})).unwrap();
+        assert!(at_once.return_at_once && at_once.log);
+        assert!(rule(&json!({"set": 3})).unwrap_err().contains("set"));
+        // Nothing changes, nothing is a hook.
+        assert!(!rule(&json!({"capture": "arg0"})).unwrap().changes());
     }
 
     #[test]

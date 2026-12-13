@@ -281,6 +281,10 @@ class SessionViewModel(
     /** The expressions to note, as typed: separated by commas. */
     var ruleCapture by mutableStateOf("")
     var ruleReturns by mutableStateOf(false)
+    /** What a hook changes on arrival and where the call returns, as typed. */
+    var ruleSet by mutableStateOf("")
+    var ruleOnReturn by mutableStateOf("")
+    var ruleReturnAtOnce by mutableStateOf(false)
     var ruleSkip by mutableStateOf("")
     var ruleLimit by mutableStateOf("")
     /** Why the daemon would not take the rule as written. */
@@ -799,6 +803,9 @@ class SessionViewModel(
         ruleCondition = rule?.condition ?: ""
         ruleCapture = rule?.capture?.joinToString(", ") ?: ""
         ruleReturns = rule?.returns ?: false
+        ruleSet = rule?.set?.joinToString(", ") ?: ""
+        ruleOnReturn = rule?.onReturn?.joinToString(", ") ?: ""
+        ruleReturnAtOnce = rule?.returnAtOnce ?: false
         ruleSkip = rule?.skip?.takeIf { it > 0 }?.toString() ?: ""
         ruleLimit = rule?.limit?.takeIf { it > 0 }?.toString() ?: ""
         tab = SessionTab.Code
@@ -824,6 +831,10 @@ class SessionViewModel(
             capture = splitExpressions(ruleCapture),
             // Only a breakpoint that runs on can wait for the return.
             returns = ruleTraces && ruleReturns,
+            set = splitExpressions(ruleSet),
+            onReturn = splitExpressions(ruleOnReturn),
+            // Only a breakpoint that runs on can return from the call.
+            returnAtOnce = ruleTraces && ruleReturnAtOnce,
         )
         ruleSaving = true
         ruleError = null

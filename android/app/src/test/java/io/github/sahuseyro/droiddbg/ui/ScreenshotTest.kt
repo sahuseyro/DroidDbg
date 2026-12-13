@@ -852,6 +852,26 @@ class ScreenshotTest {
         check(open !in vm.breakpoints && vm.ruleAt(open) == null) { "breakpoints: ${vm.breakpoints}" }
     }
 
+    /** A hook that keeps the shell from opening the file: `open` returns -1 without running. */
+    @Test
+    fun aHookReturnsFromAFunctionWithoutRunningIt() {
+        val (vm, open) = aboutToTrace()
+        vm.ruleCapture = "str(arg0)"
+        vm.ruleReturnAtOnce = true
+        vm.ruleOnReturn = "ret = -1"
+        shoot("session-hook") { SessionScreen(vm, onBack = {}) }
+        vm.submitRule()
+        waitUntil(5_000) { vm.ruleTarget == null && !vm.ruleSaving }
+        check(vm.ruleError == null) { "rule refused: ${vm.ruleError}" }
+        check(vm.ruleAt(open)?.returnAtOnce == true && vm.ruleAt(open)?.onReturn == listOf("ret = -1")) { "rule: ${vm.ruleAt(open)}" }
+        vm.resume()
+        waitUntil(10_000) { vm.arrivals.count { it.returned } > 10 && !vm.busy }
+        vm.pause()
+        waitUntil(10_000) { vm.target == TargetState.Stopped && !vm.busy }
+        val back = vm.arrivals.filter { it.returned }
+        check(back.all { it.ret == ULong.MAX_VALUE && it.values[0].text == "/proc/sys/kernel/ostype" }) { "arrivals: ${back.take(4)}" }
+    }
+
     /** The start of libc in [vm]'s target: its ELF header. */
     private fun libcStart(vm: SessionViewModel): ULong =
         vm.regions.first { it.path.substringAfterLast('/').startsWith("libc.so") && it.offset == 0uL }.start

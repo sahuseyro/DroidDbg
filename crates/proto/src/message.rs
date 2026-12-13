@@ -583,6 +583,22 @@ pub struct BreakRule {
     /// note as well what the function returns, when it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns: bool,
+    /// Registers to change at each arrival that is acted on, each written
+    /// `register = value`, as in `arg1 = 0` or `x0 = arg0 + 8`. Every value
+    /// is worked out from the registers as they were on arrival. This is a
+    /// hook: the function goes on with what it is given here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<String>,
+    /// For a breakpoint on a function's first instruction: registers to
+    /// change when the call returns, as in `ret = 1`, so that the caller
+    /// gets what is given here and not what the function returned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_return: Vec<String>,
+    /// For a breakpoint on a function's first instruction: do not run the
+    /// function, return from it at once to its caller, with `on_return`
+    /// giving what it returns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_at_once: bool,
 }
 
 impl BreakRule {
@@ -590,6 +606,12 @@ impl BreakRule {
     /// every time, note nothing.
     pub fn is_plain(&self) -> bool {
         *self == BreakRule::default()
+    }
+
+    /// Whether it changes what the program does: a hook, which a
+    /// connection that may only look is not given.
+    pub fn changes(&self) -> bool {
+        !self.set.is_empty() || !self.on_return.is_empty() || self.return_at_once
     }
 }
 

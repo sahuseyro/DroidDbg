@@ -1,0 +1,1 @@
+• Hooks: a breakpoint on a function can change the arguments it gets, change what it returns, or return at once without running it, while the app runs on

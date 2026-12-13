@@ -30,7 +30,7 @@ use libc::{c_int, c_long, pid_t};
 
 use crate::arm32;
 use crate::disasm::{self, Arch, Decoded};
-use crate::expr::{Expr, Scene, Value};
+use crate::expr::{Assignment, Expr, Scene, Value};
 use crate::mem::ProcMem;
 pub use crate::spawn::Told;
 use crate::{procfs, regs, spawn, syscalls, unwind, watch, Error, Result};
@@ -565,10 +565,13 @@ struct Rule {
     given: BreakRule,
     condition: Option<Expr>,
     capture: Vec<Expr>,
+    /// What a hook changes on arrival, and where the call returns.
+    set: Vec<Assignment>,
+    on_return: Vec<Assignment>,
 }
 
-/// A call that a breakpoint noted being made, until the function returns
-/// and that is noted too.
+/// A call that a breakpoint noted being made, or that a hook changes
+/// the return of, until the function returns and that is seen to.
 struct Awaited {
     tid: i32,
     /// Where the function returns to.
@@ -580,6 +583,18 @@ struct Awaited {
     /// The breakpoint, and which of its arrivals this was.
     from: u64,
     count: u64,
+    /// The rule of the breakpoint as it was then: whether the return is
+    /// noted, and what it changes there.
+    rule: Arc<Rule>,
+}
+
+/// The words of the registers `assignments` write, and what goes in
+/// each, all worked out against `scene`; or why one cannot be.
+fn work_out(
+    assignments: &[Assignment],
+    scene: &Scene,
+) -> std::result::Result<Vec<(usize, u64)>, String> {
+    assignments.iter().map(|a| a.work_out(scene)).collect()
 }
 
 /// What a captured expression came to, as it is noted.
@@ -1332,11 +1347,11 @@ impl Engine {
         if let Some(tracee) = self.threads.get_mut(&tid) {
             tracee.unheard = false;
         }
-        let Ok(raw) = self.raw_regs(tid) else {
+        let Ok(mut raw) = self.raw_regs(tid) else {
             return Hit::Pass;
         };
         let (addr, sp) = (raw[regs::PC], raw[regs::SP]);
-        self.note_return(tid, &raw);
+        self.note_return(tid, &mut raw);
         // Whatever this thread was still to return to from further down
         // the stack than it now is, it left some other way.
         self.awaited.retain(|a| a.tid != tid || a.min_sp >= sp);
@@ -1430,10 +1445,103 @@ impl Engine {
             ret: None,
             last,
         });
-        if given.returns {
-            self.await_return(addr, tid, count, raw);
+        if let Err(why) = self.hook(addr, tid, count, &rule, raw) {
+            self.fail(addr, why);
         }
         !given.log
+    }
+
+    /// Counts a failure of the rule of the breakpoint at `addr`, which
+    /// the user is told of with the breakpoint.
+    fn fail(&mut self, addr: u64, why: String) {
+        if let Some(breakpoint) = self.breakpoints.get_mut(&addr) {
+            breakpoint.failed += 1;
+            breakpoint.failure = Some(why);
+        }
+    }
+
+    /// Does what the rule of the breakpoint at `addr` does to the call
+    /// `tid` is making, its arrival `count` there: changes what it is
+    /// given, returns from it at once, or has its return seen to. A hook
+    /// that cannot be worked out changes nothing at all of the call.
+    fn hook(
+        &mut self,
+        addr: u64,
+        tid: i32,
+        count: u64,
+        rule: &Arc<Rule>,
+        raw: &[u64; regs::WORDS],
+    ) -> std::result::Result<(), String> {
+        let given = &rule.given;
+        let mut fresh = *raw;
+        // Every value is worked out from the registers as the thread came,
+        // so that `arg0 = arg1` and `arg1 = arg0` swap the two.
+        let set = self.with_scene(tid, raw, |scene| work_out(&rule.set, scene));
+        let set = set.map_err(|why| format!("what it sets: {why}"))?;
+        for (at, value) in set {
+            fresh[at] = value;
+        }
+        let mut returned = false;
+        if given.return_at_once {
+            let at = self
+                .return_place(raw)
+                .map(|(at, _)| at)
+                .filter(|&at| self.check_code(at).is_ok())
+                .ok_or("where the function returns to could not be read, so it was run")?;
+            fresh[regs::PC] = at;
+            if !cfg!(target_arch = "aarch64") {
+                // The return address the call pushed comes off the stack.
+                fresh[regs::SP] += 8;
+            }
+            let back = self.with_scene(tid, &fresh, |scene| work_out(&rule.on_return, scene));
+            let back = back.map_err(|why| format!("what it returns: {why}"))?;
+            for (at, value) in back {
+                fresh[at] = value;
+            }
+            returned = true;
+        } else if given.returns || !rule.on_return.is_empty() {
+            let awaited = self.await_return(addr, tid, count, &fresh, rule.clone());
+            if !awaited && !rule.on_return.is_empty() {
+                return Err(
+                    "where the function returns to could not be watched, so what it returns \
+                     was left as it was"
+                        .into(),
+                );
+            }
+        }
+        if fresh != *raw {
+            self.write_regs(tid, &mut fresh)
+                .map_err(|e| format!("the registers could not be written: {e}"))?;
+            // Back where the call was made from, the thread may stand on
+            // another breakpoint, which it is to run into, not step past.
+            if self.breakpoints.contains_key(&fresh[regs::PC]) && fresh[regs::PC] != addr {
+                if let Some(tracee) = self.threads.get_mut(&tid) {
+                    tracee.unheard = true;
+                }
+            }
+        }
+        if returned && given.returns {
+            self.note_hit(HitRecord {
+                addr,
+                tid,
+                count,
+                values: Vec::new(),
+                ret: self.result_word().map(|index| fresh[index]),
+                last: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// The word of the registers a function returns its value in.
+    fn result_word(&self) -> Option<usize> {
+        if self.narrow {
+            regs::narrow::index("r0")
+        } else if cfg!(target_arch = "aarch64") {
+            regs::index("x0")
+        } else {
+            regs::index("rax")
+        }
     }
 
     /// Where a thread standing on a function's first instruction returns
@@ -1455,18 +1563,26 @@ impl Engine {
         (mem.read(raw[regs::SP], &mut word).ok()? == 8).then(|| (u64::from_le_bytes(word), false))
     }
 
-    /// Has the return of the call `tid` is making noted when it comes:
+    /// Has the return of the call `tid` is making seen to when it comes:
     /// the thread stands on the first instruction of the function the
     /// breakpoint at `from` is on, as that breakpoint's arrival `count`.
-    fn await_return(&mut self, from: u64, tid: i32, count: u64, raw: &[u64; regs::WORDS]) {
+    /// Returns whether it will be.
+    fn await_return(
+        &mut self,
+        from: u64,
+        tid: i32,
+        count: u64,
+        raw: &[u64; regs::WORDS],
+        rule: Arc<Rule>,
+    ) -> bool {
         if self.awaited.len() >= MAX_AWAITED {
-            return;
+            return false;
         }
         let Some((at, thumb)) = self.return_place(raw) else {
-            return;
+            return false;
         };
         if self.check_code(at).is_err() {
-            return;
+            return false;
         }
         // It gets its trap when the target next runs.
         self.breakpoints
@@ -1478,14 +1594,18 @@ impl Engine {
             min_sp: raw[regs::SP],
             from,
             count,
+            rule,
         });
+        true
     }
 
-    /// Notes the return of every call of `tid` that was noted being made
-    /// and that comes back to where the thread now stands, with the
-    /// stack back where it was. A function that ended by jumping to
-    /// another has returned with that one: both come back here at once.
-    fn note_return(&mut self, tid: i32, raw: &[u64; regs::WORDS]) {
+    /// Sees to the return of every call of `tid` that was awaited and
+    /// that comes back to where the thread now stands, with the stack
+    /// back where it was: notes what it returns, and makes the changes a
+    /// hook makes there, to the thread and to `raw`. A function that
+    /// ended by jumping to another has returned with that one: both come
+    /// back here at once.
+    fn note_return(&mut self, tid: i32, raw: &mut [u64; regs::WORDS]) {
         if self.awaited.is_empty() {
             return;
         }
@@ -1494,14 +1614,7 @@ impl Engine {
         if !self.awaited.iter().any(back) {
             return;
         }
-        let ret_at = if self.narrow {
-            regs::narrow::index("r0")
-        } else if cfg!(target_arch = "aarch64") {
-            regs::index("x0")
-        } else {
-            regs::index("rax")
-        };
-        let ret = ret_at.map(|index| raw[index]);
+        let ret_at = self.result_word();
         let (mut returned, waiting): (Vec<Awaited>, Vec<Awaited>) =
             std::mem::take(&mut self.awaited)
                 .into_iter()
@@ -1510,15 +1623,44 @@ impl Engine {
         // The call made last, deepest in the stack, is the first to end.
         returned.reverse();
         returned.sort_by_key(|a| a.min_sp);
+        let came = *raw;
+        let mut hooked = Vec::new();
         for call in returned {
-            self.note_hit(HitRecord {
-                addr: call.from,
-                tid,
-                count: call.count,
-                values: Vec::new(),
-                ret,
-                last: false,
-            });
+            if call.rule.given.returns {
+                // What the function returned, before a hook changed it.
+                self.note_hit(HitRecord {
+                    addr: call.from,
+                    tid,
+                    count: call.count,
+                    values: Vec::new(),
+                    ret: ret_at.map(|index| raw[index]),
+                    last: false,
+                });
+            }
+            if call.rule.on_return.is_empty() {
+                continue;
+            }
+            hooked.push(call.from);
+            let back = self.with_scene(tid, raw, |scene| work_out(&call.rule.on_return, scene));
+            match back {
+                Ok(back) => {
+                    for (at, value) in back {
+                        raw[at] = value;
+                    }
+                }
+                Err(why) => self.fail(call.from, format!("what it returns: {why}")),
+            }
+        }
+        if *raw != came {
+            if let Err(e) = self.write_regs(tid, raw) {
+                for from in hooked {
+                    self.fail(
+                        from,
+                        format!("the registers could not be written where it returned: {e}"),
+                    );
+                }
+                *raw = came;
+            }
         }
     }
 
@@ -1899,6 +2041,28 @@ impl Engine {
                     .into(),
             );
         }
+        if given.set.len() > MAX_CAPTURES || given.on_return.len() > MAX_CAPTURES {
+            return wrong(format!(
+                "a breakpoint sets at most {MAX_CAPTURES} registers on arrival, and as many \
+                 where the call returns"
+            ));
+        }
+        if given.return_at_once {
+            if self.narrow {
+                return wrong(
+                    "a call of a 32-bit program cannot be returned from at once yet; set \
+                     what it returns instead"
+                        .into(),
+                );
+            }
+            if !given.log {
+                return wrong(
+                    "a breakpoint that returns from the call at once has to log, and let the \
+                     program run on: stopped there, the call would be half gone"
+                        .into(),
+                );
+            }
+        }
         let read = |source: &str, what: &str| {
             if source.len() > MAX_EXPRESSION {
                 return Err(Error::BadRequest(format!(
@@ -1926,10 +2090,29 @@ impl Engine {
             .iter()
             .map(|source| read(source.trim(), "what to note"))
             .collect::<Result<Vec<Expr>>>()?;
+        let assign = |sources: &[String], what: &str| {
+            sources
+                .iter()
+                .map(|source| {
+                    let source = source.trim();
+                    if source.len() > MAX_EXPRESSION {
+                        return Err(Error::BadRequest(format!(
+                            "{what} is longer than {MAX_EXPRESSION} characters"
+                        )));
+                    }
+                    Assignment::parse(source, self.narrow)
+                        .map_err(|why| Error::BadRequest(format!("{what} `{source}`: {why}")))
+                })
+                .collect::<Result<Vec<Assignment>>>()
+        };
+        let set = assign(&given.set, "what to set")?;
+        let on_return = assign(&given.on_return, "what to set where it returns")?;
         Ok(Some(Arc::new(Rule {
             given,
             condition,
             capture,
+            set,
+            on_return,
         })))
     }
 
@@ -2580,8 +2763,8 @@ impl Engine {
         // Stepped to where a call that was noted comes back to, the
         // thread never runs into the breakpoint that waits for it there.
         if !self.awaited.is_empty() {
-            if let Ok(raw) = self.raw_regs(tid) {
-                self.note_return(tid, &raw);
+            if let Ok(mut raw) = self.raw_regs(tid) {
+                self.note_return(tid, &mut raw);
             }
         }
         result

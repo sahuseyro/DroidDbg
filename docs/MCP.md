@@ -168,7 +168,7 @@ stays right when the program is started again.
 | `pause` | Stops a running process |
 | `run_to` | Runs until an address is reached |
 | `wait_for_stop` | Waits for a breakpoint, watchpoint or signal |
-| `set_breakpoint`, `remove_breakpoint` | Stops when an instruction is reached: every time, or only when a `condition` holds. With `log` it does not stop but notes each arrival with the values named in `capture`, and with `returns` what the function returned |
+| `set_breakpoint`, `remove_breakpoint` | Stops when an instruction is reached: every time, or only when a `condition` holds. With `log` it does not stop but notes each arrival with the values named in `capture`, and with `returns` what the function returned. As a hook (with `--allow-write`) it changes the call: `set` changes arguments and registers on arrival, `set_on_return` what the call returns, and `return_at_once` returns without running the function |
 | `breakpoint_log` | Reads what such breakpoints have noted |
 | `set_watchpoint`, `remove_watchpoint` | Stops when memory is written or read |
 | `signals` | Shows or chooses the signals the process is stopped for; a stop for one says the address of the fault or who sent it |
@@ -205,6 +205,19 @@ A condition and each captured value is an expression over the thread that
 arrived: registers, `arg0` to `arg15`, `ret`, `caller`, `tid`, memory as
 `[address]` or `u32[address]`, texts as `str(address)`, and the usual
 operators. [PROTOCOL.md](PROTOCOL.md#breakpoints-with-a-rule) has all of it.
+
+A hook changes the calls instead of only noting them. With `--allow-write`,
+and the device allowing writing too:
+
+```
+set_breakpoint  address=libapp.so!is_debug_build  set_on_return="ret = 1"
+set_breakpoint  address=libapp.so!send_report  return_at_once=true  set_on_return="ret = 0"
+set_breakpoint  address=libc.so!open  set="arg1 = 0"  condition="str(arg0) endswith \".cfg\""
+```
+
+The first makes a function return 1 whatever it worked out, the second
+returns 0 without running the function at all, and the third opens those
+files read-only whatever flags the caller passed.
 
 ## What to keep in mind
 
