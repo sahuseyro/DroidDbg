@@ -1,0 +1,1 @@
+• Breakpoints with their rules, watchpoints and patches are kept per app and set again at the next attach, those in a library as soon as it loads

@@ -715,12 +715,15 @@ class ScreenshotTest {
      * A shell that keeps opening a file, stopped, with the editor open for a
      * breakpoint on the function that opens it.
      */
-    private fun aboutToTrace(): Pair<SessionViewModel, ULong> {
+    private fun aboutToTrace(kept: File? = null): Pair<SessionViewModel, ULong> {
         target.destroyForcibly()
         target = ProcessBuilder("sh", "-c", "while :; do read line < /proc/sys/kernel/ostype; done").start()
         targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
         Thread.sleep(150)
-        val vm = SessionViewModel(client, scope, targetPid, "sh", "sh -c while :; do read line < /proc/sys/kernel/ostype; done")
+        val vm = SessionViewModel(
+            client, scope, targetPid, "sh", "sh -c while :; do read line < /proc/sys/kernel/ostype; done",
+            sessionFile = kept,
+        )
         waitUntil(5_000) { vm.regions.isNotEmpty() }
         vm.tab = SessionTab.Code
         vm.attach()
@@ -841,6 +844,59 @@ class ScreenshotTest {
         val noted = vm.arrivals.toList()
         check(noted.size == 1 && noted[0].count == 3L && noted[0].values[0].text == "/proc/sys/kernel/ostype") { "$noted" }
         check(open !in vm.breakpoints && vm.ruleAt(open) == null) { "breakpoints: ${vm.breakpoints}" }
+    }
+
+    /** The start of libc in [vm]'s target: its ELF header. */
+    private fun libcStart(vm: SessionViewModel): ULong =
+        vm.regions.first { it.path.substringAfterLast('/').startsWith("libc.so") && it.offset == 0uL }.start
+
+    /**
+     * A breakpoint with its rule, a watchpoint and a patch, set in one run
+     * of a program, are set again in the next, where libc is elsewhere.
+     */
+    @Test
+    fun whatWasSetIsSetAgainTheNextTime() {
+        val kept = File.createTempFile("session", ".json").also { it.delete() }
+        try {
+            val (first, open) = aboutToTrace(kept)
+            first.submitRule()
+            waitUntil(5_000) { first.ruleTarget == null && !first.ruleSaving }
+            check(first.ruleError == null) { "rule refused: ${first.ruleError}" }
+            // Padding in the ELF header, which nothing reads.
+            val libc = libcStart(first)
+            first.toggleWatchpoint(libc)
+            waitUntil(5_000) { first.watchpointAt(libc) != null }
+            first.select(libc + 9u)
+            first.typeNibble(0x5)
+            first.typeNibble(0xa)
+            waitUntil(5_000) { first.edited.isNotEmpty() }
+            // The patches are kept once typing has rested.
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+            waitUntil(10_000) {
+                val text = if (kept.exists()) kept.readText() else ""
+                text.contains("\"original\":\"00\"") && text.contains("\"watchpoints\"") && text.contains("str(arg0)")
+            }
+            first.leave()
+            val openOffset = open - libc
+
+            val (second, _) = aboutToTrace(kept)
+            second.editRule(null)
+            waitUntil(10_000) { second.notice?.startsWith("Set again from last time") == true }
+            val libcNow = libcStart(second)
+            val openNow = libcNow + openOffset
+            check(libcNow != libc) { "libc is where it was" }
+            assertEquals("Set again from last time: 1 breakpoint, 1 watchpoint and 1 patch.", second.notice)
+            check(second.ruleAt(openNow)?.capture == listOf("str(arg0)", "arg1")) { "rule: ${second.ruleAt(openNow)}" }
+            check(second.watchpointAt(libcNow)?.len == 8) { "watchpoints: ${second.watchpoints}" }
+            val byte = runBlocking { client.call(Command.ReadMem(targetPid, libcNow + 9u, 1)).payload }
+            assertEquals(0x5a, byte[0].toInt())
+            // Removed, it is no longer kept.
+            second.toggleBreakpoint(openNow)
+            waitUntil(5_000) { openNow !in second.breakpoints }
+            waitUntil(5_000) { !kept.readText().contains("str(arg0)") }
+        } finally {
+            kept.delete()
+        }
     }
 
     @Test

@@ -154,7 +154,10 @@ private fun Connected(state: DaemonState.Ready, appScope: CoroutineScope, remote
             // Keyed by pid so each target gets its own state and its own detach.
             val session: SessionViewModel = viewModel(
                 key = "session-${shown.pid}",
-                factory = SessionFactory(state.client, appScope, shown, File(context.filesDir, "notes"), caught == shown.pid),
+                factory = SessionFactory(
+                    state.client, appScope, shown, File(context.filesDir, "notes"), caught == shown.pid,
+                    File(context.filesDir, "sessions"),
+                ),
             )
             val close = {
                 session.leave()
@@ -185,6 +188,8 @@ private class SessionFactory(
     private val target: ProcessEntry,
     private val notesDir: File,
     private val caught: Boolean,
+    /** Where each program's breakpoints, watchpoints and patches are kept for the next attach. */
+    private val sessionsDir: File,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -193,6 +198,7 @@ private class SessionFactory(
         val program = (target.packageName ?: target.name).replace(Regex("[^A-Za-z0-9._-]"), "_")
         return SessionViewModel(
             client, appScope, target.pid, target.title, target.subtitle, File(notesDir, "$program.json"), caught,
+            sessionFile = File(sessionsDir, "$program.json"),
         ) as T
     }
 }

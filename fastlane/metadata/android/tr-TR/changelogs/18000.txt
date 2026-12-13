@@ -1,0 +1,1 @@
+• Breakpoint'ler kurallarıyla, watchpoint'ler ve yamalar uygulama başına saklanır; bir sonraki bağlanmada yeniden kurulur, bir kütüphanedekiler o kütüphane yüklenir yüklenmez

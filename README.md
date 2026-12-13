@@ -191,6 +191,10 @@ In the app:
 - References to any instruction: the calls, jumps and pointers that lead
   to it
 - Your own labels and comments in the listing, kept per app between runs
+- Breakpoints with their rules, watchpoints and patches kept per app as
+  well, by their place in their file: the next attach sets them again,
+  those in a library as soon as it is loaded, and a patch only over the
+  bytes it was made over
 - **Trace** on a function's first line: every call is listed with the
   arguments, texts and memory you ask to be shown and with what it
   returned, while the app runs on

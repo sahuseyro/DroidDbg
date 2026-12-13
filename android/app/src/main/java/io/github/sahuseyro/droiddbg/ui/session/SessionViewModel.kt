@@ -57,6 +57,10 @@ import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.parseAddress
 import io.github.sahuseyro.droiddbg.ui.splitExpressions
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -169,6 +173,8 @@ class SessionViewModel(
     private val notesFile: File? = null,
     /** The daemon started the target itself and already holds it stopped. */
     caught: Boolean = false,
+    /** Where breakpoints, watchpoints and patches are kept for the next attach; nowhere if null. */
+    private val sessionFile: File? = null,
 ) : ViewModel() {
     var tab by mutableStateOf(SessionTab.Maps)
     var target by mutableStateOf(TargetState.Detached)
@@ -321,6 +327,23 @@ class SessionViewModel(
     /** The changes still in place, while their list is open. */
     var patches by mutableStateOf<List<PatchEntry>?>(null)
         private set
+
+    // What is kept for next time, by its place in its file.
+    private val lastTime: Deferred<SavedSession> = appScope.async(Dispatchers.IO) {
+        sessionFile?.let { file -> runCatching { sessionJson.decodeFromString<SavedSession>(file.readText()) }.getOrNull() }
+            ?: SavedSession.Empty
+    }
+    private var keptLoaded = false
+    private val keptBreakpoints = LinkedHashMap<Place, SavedBreakpoint>()
+    private val keptWatchpoints = LinkedHashMap<Place, SavedWatchpoint>()
+    private val keptPatches = LinkedHashMap<Place, SavedPatch>()
+    /** Kept places not set again yet, because their file is not loaded yet. */
+    private val waiting = HashSet<Place>()
+    private var waitJob: Job? = null
+    private var patchSave: Job? = null
+    /** Counts the states handed to be written, so that an older one never overwrites a newer. */
+    private var keptSerial = 0L
+    @Volatile private var keptWritten = 0L
 
     // System calls
     var tracing by mutableStateOf(false)
@@ -534,6 +557,7 @@ class SessionViewModel(
         stepsSinceStop = 0
         stopsOn = client.request<Reply.Signals>(Command.Signals(pid)).stop
         afterStop()
+        setAgain(onlyWaiting = false)
     }
 
     fun detach() = command {
@@ -688,9 +712,12 @@ class SessionViewModel(
                     Command.SetWatchpoint(pid, addr, len)
                 }
                 watchpoints = client.request<Reply.Watchpoints>(change).watchpoints
+                val set = watchpointAt(addr)
                 if (existing == null) {
-                    val set = watchpointAt(addr)
                     notice = "Watching ${set?.len ?: 0} bytes at ${addr.hex()}. The process stops when they are written."
+                }
+                keep(addr) { place ->
+                    if (set == null) keptWatchpoints.remove(place) else keptWatchpoints[place] = SavedWatchpoint(place, set.len, set.access)
                 }
             }
         }
@@ -703,9 +730,13 @@ class SessionViewModel(
         }
         viewModelScope.launch {
             guarded {
-                val change = if (addr in breakpoints) Command.RemoveBreakpoint(pid, addr) else Command.SetBreakpoint(pid, addr)
+                val removing = addr in breakpoints
+                val change = if (removing) Command.RemoveBreakpoint(pid, addr) else Command.SetBreakpoint(pid, addr)
                 useBreakpoints(client.request<Reply.Breakpoints>(change))
                 name(breakpoints)
+                keep(addr) { place ->
+                    if (removing) keptBreakpoints.remove(place) else keptBreakpoints[place] = SavedBreakpoint(place)
+                }
             }
         }
     }
@@ -784,6 +815,7 @@ class SessionViewModel(
                 useBreakpoints(client.request<Reply.Breakpoints>(Command.SetBreakpoint(pid, addr, rule)))
                 ruleTarget = null
                 name(breakpoints)
+                keep(addr) { place -> keptBreakpoints[place] = SavedBreakpoint(place, rule) }
             } catch (e: DaemonException) {
                 // What is wrong with an expression is said where it was typed.
                 if (e.code == ErrorCodes.NOT_ATTACHED || e.code == ErrorCodes.NO_SUCH_PROCESS) {
@@ -1116,6 +1148,7 @@ class SessionViewModel(
                     edited[addr] = Unit
                     lastWrite = addr to (lastWrite?.second ?: 0) + 1
                     moveCursor(1)
+                    keepPatchesSoon()
                 }
             }
         }
@@ -1454,9 +1487,13 @@ class SessionViewModel(
     // ---- Patches ----
 
     private fun usePatches(answer: Answer) {
+        patches = patchEntries(answer)
+    }
+
+    private fun patchEntries(answer: Answer): List<PatchEntry> {
         val list = (answer.reply as? Reply.Patches)?.patches ?: throw IOException("unexpected reply ${answer.reply}")
         var offset = 0
-        patches = list.map { patch ->
+        return list.map { patch ->
             val bytes = { answer.payload.copyOfRange(minOf(offset, answer.payload.size), minOf(offset + patch.len, answer.payload.size)).also { offset += patch.len } }
             PatchEntry(patch.addr, bytes(), bytes())
         }
@@ -1484,6 +1521,7 @@ class SessionViewModel(
                 }
                 refreshMemory()
                 if (code.isNotEmpty()) reloadCode()
+                keepPatches(patches.orEmpty())
             }
         }
     }
@@ -1512,6 +1550,217 @@ class SessionViewModel(
     fun clearCalls() {
         calls.clear()
         callCount = 0
+    }
+
+    // ---- What is kept for next time ----
+
+    /** Takes in what was kept the last time, once. */
+    private suspend fun loadKept() {
+        if (keptLoaded) return
+        val stored = lastTime.await()
+        if (keptLoaded) return
+        // Whatever was set while the file was read is newer than it.
+        stored.breakpoints.forEach { keptBreakpoints.putIfAbsent(it.place, it) }
+        stored.watchpoints.forEach { keptWatchpoints.putIfAbsent(it.place, it) }
+        stored.patches.forEach { keptPatches.putIfAbsent(it.place, it) }
+        keptLoaded = true
+    }
+
+    /** Reads the memory map again if [addr] is in a file loaded since it was last read. */
+    private suspend fun placeNow(addr: ULong): Place? {
+        book.placeOf(addr)?.let { return it }
+        if (book.regionAt(addr) != null) return null
+        useRegions(client.request<Reply.Maps>(Command.Maps(pid)).regions)
+        return book.placeOf(addr)
+    }
+
+    /**
+     * Has [change] make what is kept for [addr] what it is now, and files it.
+     * Keeping is an extra: failing at it must not fail what was done.
+     */
+    private suspend fun keep(addr: ULong, change: (Place) -> Unit) {
+        try {
+            val place = placeNow(addr) ?: return
+            loadKept()
+            change(place)
+            waiting.remove(place)
+            writeKept()
+        } catch (e: DaemonException) {
+            return
+        } catch (e: IOException) {
+            return
+        }
+    }
+
+    /** Files the patches once the bytes being typed have come to a rest. */
+    private fun keepPatchesSoon() {
+        patchSave?.cancel()
+        patchSave = viewModelScope.launch {
+            delay(PATCH_SAVE_DELAY)
+            try {
+                keepPatches(patchEntries(client.call(Command.Patches(pid))))
+            } catch (e: DaemonException) {
+                return@launch
+            } catch (e: IOException) {
+                return@launch
+            }
+        }
+    }
+
+    /**
+     * Keeps [list], every patch now in place. A patch kept for a file that is
+     * not loaded now stays as it was kept.
+     */
+    private suspend fun keepPatches(list: List<PatchEntry>) {
+        try {
+            useRegions(client.request<Reply.Maps>(Command.Maps(pid)).regions)
+        } catch (e: DaemonException) {
+            return
+        }
+        loadKept()
+        keptPatches.values.removeAll { book.addressOf(it.place) != null }
+        for (patch in list) {
+            val place = book.placeOf(patch.addr) ?: continue
+            keptPatches[place] = SavedPatch(place, patch.original.toHexString(), patch.current.toHexString())
+            waiting.remove(place)
+        }
+        writeKept()
+    }
+
+    private fun writeKept() {
+        val file = sessionFile ?: return
+        val kept = SavedSession(keptBreakpoints.values.toList(), keptWatchpoints.values.toList(), keptPatches.values.toList())
+        val serial = ++keptSerial
+        appScope.launch(Dispatchers.IO) {
+            synchronized(file) {
+                // A later state may have been written first; it is the one to keep.
+                if (serial < keptWritten) return@synchronized
+                keptWritten = serial
+                runCatching {
+                    if (kept.isEmpty) {
+                        file.delete()
+                    } else {
+                        file.parentFile?.mkdirs()
+                        file.writeText(sessionJson.encodeToString(kept))
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Sets again what was kept the last time: everything, after an attach,
+     * or what still waited for its file to load.
+     */
+    private suspend fun setAgain(onlyWaiting: Boolean) {
+        loadKept()
+        if (keptBreakpoints.isEmpty() && keptWatchpoints.isEmpty() && keptPatches.isEmpty()) return
+        if (onlyWaiting && waiting.isEmpty()) return
+        val fresh = client.request<Reply.Maps>(Command.Maps(pid)).regions
+        if (fresh != regions) useRegions(fresh)
+        if (!onlyWaiting) waiting.clear()
+        val wanted = if (onlyWaiting) HashSet(waiting) else null
+        val left = HashSet<Place>()
+        var setBreakpoints = 0
+        var setWatchpoints = 0
+        var setPatches = 0
+        var failed = 0
+        /** Runs [block]; false where the daemon would not do it for this one alone. */
+        suspend fun done(block: suspend () -> Unit): Boolean = try {
+            block()
+            true
+        } catch (e: DaemonException) {
+            if (e.code == ErrorCodes.NOT_ATTACHED || e.code == ErrorCodes.NO_SUCH_PROCESS) throw e
+            failed++
+            false
+        }
+        for (saved in keptBreakpoints.values.toList()) {
+            if (wanted != null && saved.place !in wanted) continue
+            val addr = book.addressOf(saved.place)
+            if (addr == null) {
+                left += saved.place
+            } else if (addr !in breakpoints && done {
+                    useBreakpoints(client.request<Reply.Breakpoints>(Command.SetBreakpoint(pid, addr, saved.rule)))
+                }
+            ) {
+                setBreakpoints++
+            }
+        }
+        for (saved in keptWatchpoints.values.toList()) {
+            if (wanted != null && saved.place !in wanted) continue
+            val addr = book.addressOf(saved.place)
+            if (addr == null) {
+                left += saved.place
+            } else if (watchpointAt(addr) == null && done {
+                    watchpoints = client.request<Reply.Watchpoints>(
+                        Command.SetWatchpoint(pid, addr, saved.len, saved.access),
+                    ).watchpoints
+                }
+            ) {
+                setWatchpoints++
+            }
+        }
+        for (saved in keptPatches.values.toList()) {
+            if (wanted != null && saved.place !in wanted) continue
+            val addr = book.addressOf(saved.place)
+            val original = saved.original.hexBytes() ?: continue
+            val current = saved.current.hexBytes() ?: continue
+            if (addr == null) {
+                left += saved.place
+                continue
+            }
+            done {
+                val now = client.call(Command.ReadMem(pid, addr, current.size)).payload
+                when {
+                    now.contentEquals(current) -> {}
+                    // Only over the bytes it was made over: the file may have changed since.
+                    !now.contentEquals(original) -> failed++
+                    client.request<Reply.Written>(Command.WriteMem(pid, addr), current).len == current.size -> {
+                        for (i in current.indices) edited[addr + i.toULong()] = Unit
+                        setPatches++
+                    }
+                    else -> failed++
+                }
+            }
+        }
+        waiting.clear()
+        waiting += left
+        if (setBreakpoints > 0) name(breakpoints)
+        if (setPatches > 0) {
+            refreshMemory()
+            if (code.isNotEmpty()) reloadCode()
+        }
+        val set = listOfNotNull(
+            counted(setBreakpoints, "breakpoint"),
+            counted(setWatchpoints, "watchpoint"),
+            counted(setPatches, "patch", "patches"),
+        )
+        val told = buildList {
+            if (set.isNotEmpty()) {
+                val what = set.dropLast(1).joinToString(", ").let { if (it.isEmpty()) set.last() else "$it and ${set.last()}" }
+                add(if (onlyWaiting) "Set again from last time, now that its library is loaded: $what." else "Set again from last time: $what.")
+            }
+            if (!onlyWaiting && left.isNotEmpty()) {
+                add("${left.size} more ${if (left.size == 1) "waits" else "wait"} for ${if (left.size == 1) "its library" else "their libraries"} to load.")
+            }
+            if (failed > 0) add("$failed could not be set again.")
+        }
+        if (told.isNotEmpty()) notice = told.joinToString(" ")
+        if (waiting.isNotEmpty()) waitForLibraries()
+    }
+
+    /** Looks for the files of what waits, now and then, while the target is attached. */
+    private fun waitForLibraries() {
+        if (waitJob?.isActive == true) return
+        waitJob = viewModelScope.launch {
+            val began = SystemClock.elapsedRealtime()
+            while (waiting.isNotEmpty() && attached) {
+                val soon = SystemClock.elapsedRealtime() - began < WAIT_QUICKLY_FOR
+                delay(if (soon) WAIT_QUICK else WAIT_SLOW)
+                if (!attached) break
+                guarded { setAgain(onlyWaiting = true) }
+            }
+        }
     }
 
     // ---- Labels and comments ----
@@ -1615,5 +1864,12 @@ class SessionViewModel(
         /** How much of the stack is shown, in 8-byte words. */
         private const val STACK_WORDS = 96
         private val UNMAPPED_WINDOW: ULong = 0x10000u
+        /** How long typing must rest before the patches are kept. */
+        private const val PATCH_SAVE_DELAY = 800L
+        /** How often, and for how long that often, the files of what waits are looked for. */
+        private const val WAIT_QUICK = 400L
+        private const val WAIT_QUICKLY_FOR = 30_000L
+        private const val WAIT_SLOW = 3_000L
+        private val sessionJson = Json { ignoreUnknownKeys = true }
     }
 }
