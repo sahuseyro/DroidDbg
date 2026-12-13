@@ -1,0 +1,6 @@
+• Breakpoints with a condition, a count to let by, or a trace of every call
+• Choose the signals to stop for
+• Signature search with bytes left open
+• From a computer: save libraries and Java code as they are in memory
+• Find code changed in memory after loading, and import slots led elsewhere
+• List the JNI native methods an app registers

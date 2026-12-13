@@ -1,0 +1,29 @@
+<p>DroidDbg, telefonun kendi üzerinde çalışan, yerel (native) kod için bir hata ayıklayıcı ve çalışma zamanı analiz aracıdır. Bilgisayar ya da USB kablosu gerekmez: bir süreç seçin, kodunu okuyun, bir breakpoint'te durdurun ve adım adım ilerleyin; hepsi dokunmatik ekranda.</p>
+
+<p><b>Root gereklidir.</b> Uygulama kendi küçük yardımcısını root yöneticiniz (Magisk, KernelSU, APatch) üzerinden başlatır ve onunla başka hiçbir uygulamanın erişemeyeceği özel bir kanal üzerinden konuşur.</p>
+
+<p><b>Kod</b></p>
+<ul>
+<li>arm64, x86_64 ve 32-bit ARM ile Thumb için disassembly; yüklü her kütüphaneden fonksiyon adları, çağrılar, atlamalar ve metinler anlamlarıyla yazılmış hâlde</li>
+<li>Uygulamaya gömülü Ghidra decompiler ile bir fonksiyonun tamamını C olarak okuma</li>
+<li>Breakpoint, içine / üzerinden / dışına adım, bir satıra kadar çalıştırma</li>
+<li>Koşullu breakpoint'ler, ilk gelişleri atlayan ya da uygulama durmadan her çağrıyı argümanları ve dönüş değeriyle kaydeden (trace) breakpoint'ler</li>
+<li>Seçilen baytlar yazıldığında ya da okunduğunda duran donanım watchpoint'leri</li>
+<li>Register'lar, çağrı yığını ve stack görünümü; bir register'a dokunup değiştirme</li>
+<li>Hangi sinyallerde durulacağı, örneğin bir çökme; nerede ve neden olduğuyla</li>
+</ul>
+
+<p><b>Bellek</b></p>
+<ul>
+<li>Bellek haritası; değer inceleyici ve hex klavyeli hex editörü</li>
+<li>Bayt, metin ve sayı arama; bazı baytları boş bırakılmış imzalar (ör. fd 7b ?? a9)</li>
+<li>Tur tur sayı arama: değişen, aynı kalan, artan ya da azalan yerleri tutma</li>
+<li>Bellekteki metinler ve her birini kullanan kod</li>
+<li>Yapılan her yamanın listesi ve orijinal baytları geri koyma</li>
+<li>Bir sürecin yaptığı sistem çağrılarının kaydı: dosyalar, soketler ve çekirdeğin cevabı</li>
+</ul>
+
+<p><b>Yapay zekâ asistanları ve bilgisayarlar için</b></p>
+<p>Bir komut satırı istemcisi ve bir MCP sunucusu, bir bilgisayarın ya da bir yapay zekâ asistanının aynı hata ayıklayıcıyı şifreli bir bağlantı üzerinden kullanmasını sağlar. Oradan kütüphaneler bellekteki hâliyle kaydedilebilir, çalışırken açılan Java kodu bulunabilir ve yüklendikten sonra bellekte değiştirilmiş kod tespit edilebilir.</p>
+
+<p>DroidDbg, GPL-3.0 lisanslı özgür yazılımdır. Erken geliştirme aşamasındadır; pürüzler olabilir.</p>

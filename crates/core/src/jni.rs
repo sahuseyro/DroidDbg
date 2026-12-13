@@ -29,6 +29,8 @@ pub struct NativeMethod {
 const MAX_TEXT: usize = 512;
 /// How much of a region is read at once.
 const CHUNK: usize = 1 << 20;
+/// The size of the smallest page; reading stops at the end of one at worst.
+const PAGE: u64 = 4096;
 
 /// Whether `name` can be the name of a Java method.
 fn is_method_name(name: &str) -> bool {
@@ -116,7 +118,10 @@ pub fn find_tables(
             let mut data = vec![0u8; len];
             let got = memory.read(at, &mut data);
             if got < 3 * width {
-                break;
+                // A page that cannot be read, as a guard page in a thread's
+                // stack is: what comes after it may be read again.
+                at = (at | (PAGE - 1)) + 1;
+                continue;
             }
             data.truncate(got);
             let word = |i: usize| {
@@ -239,5 +244,59 @@ mod tests {
             ("check", "()Z")
         );
         std::hint::black_box(&table);
+    }
+
+    /// Linux's `MADV_GUARD_INSTALL`: the pages fault when touched, yet stay
+    /// part of their region, as newer C libraries guard thread stacks.
+    const MADV_GUARD_INSTALL: i32 = 102;
+
+    #[test]
+    fn a_table_after_a_page_that_cannot_be_read_is_found() {
+        let me = std::process::id() as i32;
+        let page = PAGE as usize;
+        // SAFETY: a fresh private mapping of our own, unmapped below.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                3 * page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // SAFETY: the first page of the mapping above.
+        let guarded = unsafe { libc::madvise(base, page, MADV_GUARD_INSTALL) } == 0;
+        let entry = (base as u64) + 2 * PAGE;
+        let words = [
+            b"nativeInit\0".as_ptr() as u64,
+            b"()V\0".as_ptr() as u64,
+            native_one as *const () as usize as u64,
+        ];
+        // SAFETY: the third page of the mapping, readable and writable.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), entry as *mut u64, 3) };
+        let regions = crate::procfs::maps(me).unwrap();
+        let searched: Vec<MapRegion> = regions
+            .iter()
+            .filter(|r| r.start <= base as u64 && (base as u64) < r.end)
+            .cloned()
+            .collect();
+        let memory = ProcMem::open(me, false).unwrap();
+        let (found, _) = find_tables(&memory, &regions, &searched, 8, 10_000);
+        let mut byte = [0u8; 1];
+        let first_read = memory.read(base as u64, &mut byte).unwrap_or(0);
+        // SAFETY: the mapping made above, no longer used.
+        unsafe { libc::munmap(base, 3 * page) };
+        assert!(
+            found
+                .iter()
+                .any(|m| m.entry == entry && m.name == "nativeInit"),
+            "guard page installed: {guarded}; {found:?}"
+        );
+        // Where the kernel guards pages that way, the first cannot be read.
+        if guarded {
+            assert_eq!(first_read, 0);
+        }
     }
 }

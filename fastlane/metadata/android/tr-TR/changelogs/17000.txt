@@ -1,0 +1,6 @@
+• Koşullu, ilk gelişleri atlayan ya da her çağrıyı kaydeden breakpoint'ler
+• Hangi sinyallerde durulacağını seçme
+• Bazı baytları boş bırakılmış imza arama
+• Bilgisayardan: kütüphaneleri ve Java kodunu bellekteki hâliyle kaydetme
+• Yüklendikten sonra bellekte değişen kodu ve başka yere yönlendirilmiş import'ları bulma
+• Uygulamanın kaydettiği JNI native metotlarını listeleme
