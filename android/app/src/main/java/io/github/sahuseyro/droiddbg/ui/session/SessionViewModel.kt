@@ -1,6 +1,7 @@
 package io.github.sahuseyro.droiddbg.ui.session
 
 import android.os.SystemClock
+import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.Answer
 import io.github.sahuseyro.droiddbg.proto.BreakRule
 import io.github.sahuseyro.droiddbg.proto.BreakpointInfo
@@ -50,6 +52,7 @@ import io.github.sahuseyro.droiddbg.ui.Location
 import io.github.sahuseyro.droiddbg.ui.Module
 import io.github.sahuseyro.droiddbg.ui.PatternKind
 import io.github.sahuseyro.droiddbg.ui.Signature
+import io.github.sahuseyro.droiddbg.ui.UiText
 import io.github.sahuseyro.droiddbg.ui.groupModules
 import io.github.sahuseyro.droiddbg.ui.parseSignature
 import io.github.sahuseyro.droiddbg.ui.encodePattern
@@ -66,13 +69,21 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-enum class SessionTab(val label: String) {
-    Maps("Map"), Code("Code"), Memory("Memory"), Registers("Thread"), Search("Search")
+enum class SessionTab(@StringRes val labelRes: Int) {
+    Maps(R.string.tab_map),
+    Code(R.string.tab_code),
+    Memory(R.string.tab_memory),
+    Registers(R.string.tab_thread),
+    Search(R.string.tab_search),
 }
 
 /** What the thread tab shows of the selected thread, or of the process it is in. */
-enum class ThreadView(val label: String) {
-    Registers("Registers"), Calls("Calls"), Stack("Stack"), Syscalls("Syscalls"), Signals("Signals")
+enum class ThreadView(@StringRes val labelRes: Int) {
+    Registers(R.string.view_registers),
+    Calls(R.string.view_calls),
+    Stack(R.string.view_stack),
+    Syscalls(R.string.view_syscalls),
+    Signals(R.string.view_signals),
 }
 
 /**
@@ -94,15 +105,15 @@ data class Arrival(
 )
 
 /** What the search tab looks for. */
-enum class SearchMode(val label: String) {
+enum class SearchMode(@StringRes val labelRes: Int) {
     /** An exact run of bytes. */
-    Hex("Hex"),
+    Hex(R.string.hex),
     /** An exact text. */
-    Text("Text"),
+    Text(R.string.mode_text),
     /** A number, narrowed down as it changes. */
-    Number("Number"),
+    Number(R.string.mode_number),
     /** Every string in memory that contains the text. */
-    Strings("Strings"),
+    Strings(R.string.mode_strings),
 }
 
 /** One place a number search still holds, with the value there now. */
@@ -145,7 +156,13 @@ class CodeLine(val insn: Instruction, val bytes: ByteArray) {
 
 enum class TargetState { Detached, Running, Stopped, Exited }
 
-/** The address range the hex view scrolls over. */
+/** A search the app itself turns down before asking the daemon, with why. */
+private class Refusal(val text: UiText) : Exception()
+
+/** What the daemon said, in its own words: not translated. */
+private fun DaemonException.said(): UiText = UiText.Plain(message ?: code)
+
+/** The address range the hex view scrolls over; an empty [label] is unmapped memory. */
 data class MemoryRange(val start: ULong, val end: ULong, val label: String, val perms: String)
 
 /** One cached chunk of target memory; bytes past [valid] are unreadable. */
@@ -189,7 +206,7 @@ class SessionViewModel(
         private set
 
     /** One-shot message for the snackbar; cleared by the UI once shown. */
-    var notice by mutableStateOf<String?>(null)
+    var notice by mutableStateOf<UiText?>(null)
 
     // Maps
     var regions by mutableStateOf<List<MapRegion>>(emptyList())
@@ -267,7 +284,7 @@ class SessionViewModel(
     var ruleSkip by mutableStateOf("")
     var ruleLimit by mutableStateOf("")
     /** Why the daemon would not take the rule as written. */
-    var ruleError by mutableStateOf<String?>(null)
+    var ruleError by mutableStateOf<UiText?>(null)
         private set
     var ruleSaving by mutableStateOf(false)
         private set
@@ -379,7 +396,7 @@ class SessionViewModel(
         private set
     var searchTruncated by mutableStateOf(false)
         private set
-    var searchError by mutableStateOf<String?>(null)
+    var searchError by mutableStateOf<UiText?>(null)
         private set
     /** What the last search looked for: what every hit holds. */
     var searchPattern by mutableStateOf<Signature?>(null)
@@ -523,9 +540,9 @@ class SessionViewModel(
                 ErrorCodes.NOT_ATTACHED -> if (target != TargetState.Exited) target = TargetState.Detached
                 ErrorCodes.NO_SUCH_PROCESS -> if (attached) target = TargetState.Exited
             }
-            notice = e.message
+            notice = e.said()
         } catch (e: IOException) {
-            notice = "Lost the connection to the daemon."
+            notice = UiText.of(R.string.lost_connection)
         }
     }
 
@@ -673,7 +690,7 @@ class SessionViewModel(
         val tid = selectedTid ?: return
         val value = parseAddress(registerInput)
         if (value == null) {
-            notice = "\"${registerInput.trim()}\" is not a hex number."
+            notice = UiText.of(R.string.notice_not_hex_number, registerInput.trim())
             return
         }
         command {
@@ -699,7 +716,7 @@ class SessionViewModel(
      */
     fun toggleWatchpoint(addr: ULong) {
         if (!attached) {
-            notice = "Attach to the process to use watchpoints."
+            notice = UiText.of(R.string.notice_attach_watchpoints)
             return
         }
         viewModelScope.launch {
@@ -714,7 +731,7 @@ class SessionViewModel(
                 watchpoints = client.request<Reply.Watchpoints>(change).watchpoints
                 val set = watchpointAt(addr)
                 if (existing == null) {
-                    notice = "Watching ${set?.len ?: 0} bytes at ${addr.hex()}. The process stops when they are written."
+                    notice = UiText.of(R.string.notice_watching, set?.len ?: 0, addr.hex())
                 }
                 keep(addr) { place ->
                     if (set == null) keptWatchpoints.remove(place) else keptWatchpoints[place] = SavedWatchpoint(place, set.len, set.access)
@@ -725,7 +742,7 @@ class SessionViewModel(
 
     fun toggleBreakpoint(addr: ULong) {
         if (!attached) {
-            notice = "Attach to the process to use breakpoints."
+            notice = UiText.of(R.string.notice_attach_breakpoints)
             return
         }
         viewModelScope.launch {
@@ -774,7 +791,7 @@ class SessionViewModel(
         if (addr == null) return
         if (!attached) {
             ruleTarget = null
-            notice = "Attach to the process to use breakpoints."
+            notice = UiText.of(R.string.notice_attach_breakpoints)
             return
         }
         val rule = ruleAt(addr)
@@ -791,14 +808,14 @@ class SessionViewModel(
     fun submitRule() {
         val addr = ruleTarget ?: return
         if (ruleSaving) return
-        fun count(text: String, what: String): Int? {
+        fun count(text: String, @StringRes wrong: Int): Int? {
             val typed = text.trim()
             val number = if (typed.isEmpty()) 0 else typed.toIntOrNull()?.takeIf { it >= 0 }
-            if (number == null) ruleError = "$what is a number of arrivals, like 2."
+            if (number == null) ruleError = UiText.of(wrong)
             return number
         }
-        val skip = count(ruleSkip, "Skip") ?: return
-        val limit = count(ruleLimit, "Times") ?: return
+        val skip = count(ruleSkip, R.string.rule_skip_not_number) ?: return
+        val limit = count(ruleLimit, R.string.rule_times_not_number) ?: return
         val rule = BreakRule(
             condition = ruleCondition.trim(),
             skip = skip,
@@ -822,10 +839,10 @@ class SessionViewModel(
                     ruleTarget = null
                     guarded { throw e }
                 } else {
-                    ruleError = e.message?.replaceFirstChar(Char::uppercaseChar)
+                    ruleError = UiText.Plain((e.message ?: e.code).replaceFirstChar(Char::uppercaseChar))
                 }
             } catch (e: IOException) {
-                notice = "Lost the connection to the daemon."
+                notice = UiText.of(R.string.lost_connection)
             }
             ruleSaving = false
         }
@@ -858,7 +875,7 @@ class SessionViewModel(
     /** Has the target stopped for [signal] from now on, or no longer. */
     fun toggleSignal(signal: Int) {
         if (!attached) {
-            notice = "Attach to the process to choose its signals."
+            notice = UiText.of(R.string.notice_attach_signals)
             return
         }
         viewModelScope.launch {
@@ -960,9 +977,9 @@ class SessionViewModel(
                     codeJump = Jump(addr, (codeJump?.serial ?: 0) + 1)
                 }
             } catch (e: DaemonException) {
-                if (epoch == codeEpoch && tab == SessionTab.Code) notice = "No code at ${addr.hex()}."
+                if (epoch == codeEpoch && tab == SessionTab.Code) notice = UiText.of(R.string.notice_no_code, addr.hex())
             } catch (e: IOException) {
-                notice = "Lost the connection to the daemon."
+                notice = UiText.of(R.string.lost_connection)
             }
             if (epoch == codeEpoch) codeLoading = false
         }
@@ -1095,7 +1112,7 @@ class SessionViewModel(
             // Not in the map we have: show a window around it anyway.
             val base = addr and PAGE_MASK.inv()
             val start = if (base >= UNMAPPED_WINDOW) base - UNMAPPED_WINDOW else 0uL
-            MemoryRange(start, base + UNMAPPED_WINDOW, "unmapped", "----")
+            MemoryRange(start, base + UNMAPPED_WINDOW, "", "----")
         }
         cursor = addr
         pendingNibble = null
@@ -1107,7 +1124,7 @@ class SessionViewModel(
     fun submitAddress() {
         val addr = parseAddress(addressInput)
         if (addr == null) {
-            notice = "\"${addressInput.trim()}\" is not a hex address."
+            notice = UiText.of(R.string.notice_not_hex_address, addressInput.trim())
         } else {
             goTo(addr)
         }
@@ -1233,10 +1250,12 @@ class SessionViewModel(
                 val started = SystemClock.elapsedRealtime()
                 block()
                 searchMillis = SystemClock.elapsedRealtime() - started
+            } catch (e: Refusal) {
+                searchError = e.text
             } catch (e: DaemonException) {
-                searchError = e.message
+                searchError = e.said()
             } catch (e: IOException) {
-                searchError = "Lost the connection to the daemon."
+                searchError = UiText.of(R.string.lost_connection)
             }
             searching = false
         }
@@ -1258,14 +1277,14 @@ class SessionViewModel(
         }
         if (signature == null) {
             searchError = if (kind == PatternKind.Hex) {
-                "Hex bytes come in pairs of digits, like de ad be ef, with ?? for a byte that may be anything."
+                UiText.of(R.string.search_hex_invalid)
             } else {
-                "Type the text to look for."
+                UiText.of(R.string.search_type_text)
             }
             return
         }
         if (!signature.anchored) {
-            searchError = "At least one byte must be given whole: with every byte open there is nothing to look for."
+            searchError = UiText.of(R.string.search_all_open)
             return
         }
         val module = stringsModule.trim()
@@ -1294,8 +1313,8 @@ class SessionViewModel(
                         }
                     }
                     if (stretches.isEmpty()) {
-                        val what = if (searchWritableOnly) "writable memory" else "memory"
-                        throw DaemonException("bad_request", "No loaded file with \"$module\" in its name has $what to search.")
+                        val why = if (searchWritableOnly) R.string.search_no_file_writable else R.string.search_no_file_memory
+                        throw Refusal(UiText.of(why, module))
                     }
                     stretches
                 }
@@ -1335,7 +1354,7 @@ class SessionViewModel(
         val kind = numberKind
         val value = encodePattern(kind, searchInput)
         if (value == null) {
-            searchError = "\"${searchInput.trim()}\" is not a valid ${kind.label} number."
+            searchError = UiText.of(R.string.search_not_a_number, searchInput.trim(), UiText.of(kind.labelRes))
             return
         }
         searchJob {
@@ -1358,7 +1377,7 @@ class SessionViewModel(
         val current = valueSearch ?: return
         val value = if (filter == ScanFilter.Equal) {
             encodePattern(current.kind, searchInput) ?: run {
-                searchError = "Type the ${current.kind.label} number the value has now."
+                searchError = UiText.of(R.string.search_type_number_now, UiText.of(current.kind.labelRes))
                 return
             }
         } else {
@@ -1382,7 +1401,7 @@ class SessionViewModel(
         val query = searchInput.trim()
         searchJob {
             val covered = searchedRegions(writableOnly = false)
-            if (covered.isEmpty()) throw DaemonException("bad_request", "No loaded file has \"${stringsModule.trim()}\" in its name.")
+            if (covered.isEmpty()) throw Refusal(UiText.of(R.string.search_no_file_named, stringsModule.trim()))
             val found = ArrayList<FoundString>()
             var more = false
             for (region in covered) {
@@ -1531,7 +1550,7 @@ class SessionViewModel(
     /** Turns the system call log on, for the calls named in the filter, or off. */
     fun traceCalls(on: Boolean) {
         if (!attached) {
-            notice = "Attach to the process to log its system calls."
+            notice = UiText.of(R.string.notice_attach_syscalls)
             return
         }
         val only = syscallFilter.split(',', ' ').filter { it.isNotBlank() }
@@ -1730,22 +1749,24 @@ class SessionViewModel(
             refreshMemory()
             if (code.isNotEmpty()) reloadCode()
         }
-        val set = listOfNotNull(
-            counted(setBreakpoints, "breakpoint"),
-            counted(setWatchpoints, "watchpoint"),
-            counted(setPatches, "patch", "patches"),
-        )
+        val set = buildList {
+            if (setBreakpoints > 0) add(UiText.plural(R.plurals.count_breakpoints, setBreakpoints))
+            if (setWatchpoints > 0) add(UiText.plural(R.plurals.count_watchpoints, setWatchpoints))
+            if (setPatches > 0) add(UiText.plural(R.plurals.count_patches, setPatches))
+        }
         val told = buildList {
             if (set.isNotEmpty()) {
-                val what = set.dropLast(1).joinToString(", ").let { if (it.isEmpty()) set.last() else "$it and ${set.last()}" }
-                add(if (onlyWaiting) "Set again from last time, now that its library is loaded: $what." else "Set again from last time: $what.")
+                val what = when (set.size) {
+                    1 -> set[0]
+                    2 -> UiText.of(R.string.list_two, set[0], set[1])
+                    else -> UiText.of(R.string.list_three, set[0], set[1], set[2])
+                }
+                add(UiText.of(if (onlyWaiting) R.string.set_again_loaded else R.string.set_again, what))
             }
-            if (!onlyWaiting && left.isNotEmpty()) {
-                add("${left.size} more ${if (left.size == 1) "waits" else "wait"} for ${if (left.size == 1) "its library" else "their libraries"} to load.")
-            }
-            if (failed > 0) add("$failed could not be set again.")
+            if (!onlyWaiting && left.isNotEmpty()) add(UiText.plural(R.plurals.set_again_waiting, left.size))
+            if (failed > 0) add(UiText.plural(R.plurals.set_again_failed, failed))
         }
-        if (told.isNotEmpty()) notice = told.joinToString(" ")
+        if (told.isNotEmpty()) notice = UiText.Joined(told)
         if (waiting.isNotEmpty()) waitForLibraries()
     }
 

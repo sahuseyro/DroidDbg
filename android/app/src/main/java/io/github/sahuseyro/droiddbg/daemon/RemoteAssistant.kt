@@ -2,6 +2,8 @@ package io.github.sahuseyro.droiddbg.daemon
 
 import android.content.Context
 import android.util.Log
+import io.github.sahuseyro.droiddbg.R
+import io.github.sahuseyro.droiddbg.ui.UiText
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,12 +15,12 @@ sealed interface RemoteState {
     data object Off : RemoteState
 
     /** Trying to reach the other machine; [detail] is why it has not yet. */
-    data class Reaching(val detail: String? = null) : RemoteState
+    data class Reaching(val detail: UiText? = null) : RemoteState
 
     data object Connected : RemoteState
 
     /** Given up; trying again would end the same way. */
-    data class Failed(val detail: String) : RemoteState
+    data class Failed(val detail: UiText) : RemoteState
 }
 
 /**
@@ -58,7 +60,7 @@ class RemoteAssistant(private val context: Context) {
         val started = try {
             ProcessBuilder(su, "-c", command).start()
         } catch (e: IOException) {
-            _state.value = RemoteState.Failed(e.message ?: "Could not start the daemon.")
+            _state.value = RemoteState.Failed(e.message?.let { UiText.Plain(it) } ?: UiText.of(R.string.remote_could_not_start))
             return
         }
         process = started
@@ -134,18 +136,17 @@ class RemoteAssistant(private val context: Context) {
         }
 
         /** What is wrong with a pasted text that holds no address line. */
-        fun whyNot(pasted: String): String {
+        fun whyNot(pasted: String): UiText {
             val text = pasted.filterNot { it in "`'\"" }.trim()
             val after = text.substringAfter('#', "")
             val key = keyIn(after).ifEmpty { after.trim().takeWhile { !it.isWhitespace() } }
             return when {
-                text.isEmpty() -> "Paste the address line the assistant gave you."
-                '#' !in text -> "The line has no key. It ends in # followed by $KEY_DIGITS letters and digits; copy all of it."
-                key.length < KEY_DIGITS ->
-                    "The key after # is cut short: ${key.length} of $KEY_DIGITS characters arrived. Copy the whole line again."
-                key.length > KEY_DIGITS -> "The key after # is too long: ${key.length} characters instead of $KEY_DIGITS."
-                key.any { it !in HEX } -> "The key after # holds a character that does not belong in it. Copy the line again."
-                else -> "The part before # is not an address. It looks like 203.0.113.7:7333."
+                text.isEmpty() -> UiText.of(R.string.remote_paste_line)
+                '#' !in text -> UiText.of(R.string.remote_no_key, KEY_DIGITS)
+                key.length < KEY_DIGITS -> UiText.of(R.string.remote_key_short, key.length, KEY_DIGITS)
+                key.length > KEY_DIGITS -> UiText.of(R.string.remote_key_long, key.length, KEY_DIGITS)
+                key.any { it !in HEX } -> UiText.of(R.string.remote_key_bad_char)
+                else -> UiText.of(R.string.remote_not_address)
             }
         }
 
@@ -154,10 +155,16 @@ class RemoteAssistant(private val context: Context) {
             val what = said.substringAfter("remote: ", "")
             return when {
                 what.startsWith("connected") -> RemoteState.Connected
-                what.startsWith("disconnected") -> RemoteState.Reaching("The connection was lost.")
-                what.startsWith("cannot reach") -> RemoteState.Reaching(what.substringAfter(": ").replaceFirstChar { it.uppercase() })
+                what.startsWith("disconnected") -> RemoteState.Reaching(UiText.of(R.string.remote_connection_lost))
+                // What the daemon says is passed on as it says it.
+                what.startsWith("cannot reach") ->
+                    RemoteState.Reaching(UiText.Plain(what.substringAfter(": ").replaceFirstChar { it.uppercase() }))
                 what.startsWith("refused: ") -> RemoteState.Failed(
-                    if ("same key" in what) "The other machine has a different key. Copy its address line again." else what.removePrefix("refused: ").replaceFirstChar { it.uppercase() },
+                    if ("same key" in what) {
+                        UiText.of(R.string.remote_wrong_key)
+                    } else {
+                        UiText.Plain(what.removePrefix("refused: ").replaceFirstChar { it.uppercase() })
+                    },
                 )
                 else -> null
             }

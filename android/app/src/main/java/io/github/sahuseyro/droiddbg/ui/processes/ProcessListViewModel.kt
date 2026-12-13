@@ -7,12 +7,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.annotation.StringRes
 import androidx.lifecycle.viewModelScope
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.DaemonException
 import io.github.sahuseyro.droiddbg.proto.ProcessInfo
 import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.ui.UiText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,9 +40,11 @@ data class ProcessEntry(
 /** An installed app that can be started from its launcher entry. */
 data class InstalledApp(val packageName: String, val label: String)
 
-enum class ProcessFilter { Apps, System, All }
+enum class ProcessFilter(@StringRes val labelRes: Int) {
+    Apps(R.string.filter_apps), System(R.string.filter_system), All(R.string.filter_all)
+}
 
-enum class ProcessSort(val label: String) { Memory("By memory"), Name("By name") }
+enum class ProcessSort(@StringRes val labelRes: Int) { Memory(R.string.sort_memory), Name(R.string.sort_name) }
 
 data class ProcessListState(
     val all: List<ProcessEntry> = emptyList(),
@@ -47,13 +52,13 @@ data class ProcessListState(
     val filter: ProcessFilter = ProcessFilter.Apps,
     val sort: ProcessSort = ProcessSort.Memory,
     val loading: Boolean = false,
-    val error: String? = null,
+    val error: UiText? = null,
     /** The list shows installed apps to start, instead of what is running. */
     val picking: Boolean = false,
     val installed: List<InstalledApp> = emptyList(),
     /** The package being started right now. */
     val starting: String? = null,
-    val startError: String? = null,
+    val startError: UiText? = null,
 ) {
     /** The installed apps the search box leaves. */
     val startable: List<InstalledApp>
@@ -123,9 +128,9 @@ class ProcessListViewModel(application: Application) : AndroidViewModel(applicat
                 val entries = withContext(Dispatchers.Default) { processes.map(::toEntry) }
                 state.copy(all = entries, loading = false)
             } catch (e: DaemonException) {
-                state.copy(loading = false, error = e.message)
+                state.copy(loading = false, error = UiText.Plain(e.message ?: e.code))
             } catch (e: IOException) {
-                state.copy(loading = false, error = "Lost the connection to the daemon.")
+                state.copy(loading = false, error = UiText.of(R.string.lost_connection))
             }
         }
     }
@@ -154,9 +159,9 @@ class ProcessListViewModel(application: Application) : AndroidViewModel(applicat
                 onStarted(ProcessEntry(pid, 0, app.packageName, app.packageName, packageName = app.packageName, label = app.label))
                 refresh(client)
             } catch (e: DaemonException) {
-                state = state.copy(starting = null, startError = e.message)
+                state = state.copy(starting = null, startError = UiText.Plain(e.message ?: e.code))
             } catch (e: IOException) {
-                state = state.copy(starting = null, startError = "Lost the connection to the daemon.")
+                state = state.copy(starting = null, startError = UiText.of(R.string.lost_connection))
             }
         }
     }

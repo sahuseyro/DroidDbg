@@ -46,9 +46,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.ui.IconButton
+import io.github.sahuseyro.droiddbg.ui.UiText
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 
@@ -148,7 +151,11 @@ internal fun PseudocodeView(vm: SessionViewModel, shown: Pseudocode, modifier: M
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    "as C · " + (shown.symbol?.module ?: vm.locate(shown.entry)?.name ?: "unmapped") + " · " + shown.entry.hex(),
+                    stringResource(
+                        R.string.pseudocode_as_c,
+                        shown.symbol?.module ?: vm.locate(shown.entry)?.name ?: stringResource(R.string.unmapped),
+                        shown.entry.hex(),
+                    ),
                     style = Dbg.DataTiny,
                     color = Dbg.TextDim,
                     maxLines = 1,
@@ -157,22 +164,28 @@ internal fun PseudocodeView(vm: SessionViewModel, shown: Pseudocode, modifier: M
             }
             IconButton(
                 Icons.Filled.ContentCopy,
-                "Copy the C text",
+                stringResource(R.string.pseudocode_copy),
                 onClick = {
                     clipboard.setText(AnnotatedString(shown.text))
-                    vm.notice = "Copied ${shown.lines.size} lines."
+                    vm.notice = UiText.of(R.string.notice_copied, shown.lines.size)
                 },
                 size = 36.dp,
                 background = Color.Transparent,
             )
             IconButton(
                 Icons.Filled.Segment,
-                "Show its instructions",
+                stringResource(R.string.pseudocode_instructions),
                 onClick = { vm.openCode(shown.entry) },
                 size = 36.dp,
                 background = Color.Transparent,
             )
-            IconButton(Icons.Filled.Close, "Back to the listing", onClick = vm::closePseudocode, size = 36.dp, background = Color.Transparent)
+            IconButton(
+                Icons.Filled.Close,
+                stringResource(R.string.back_to_listing),
+                onClick = vm::closePseudocode,
+                size = 36.dp,
+                background = Color.Transparent,
+            )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
 
@@ -232,13 +245,15 @@ internal fun PseudocodeView(vm: SessionViewModel, shown: Pseudocode, modifier: M
                                 Box(Modifier.width(numberWidth).padding(end = 10.dp), contentAlignment = Alignment.CenterEnd) {
                                     Icon(
                                         if (unfolded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                        contentDescription = if (unfolded) "Hide the local variables" else "Show the local variables",
+                                        contentDescription = stringResource(
+                                            if (unfolded) R.string.pseudocode_hide_locals else R.string.pseudocode_show_locals,
+                                        ),
                                         tint = Dbg.TextFaint,
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
                                 Text(
-                                    "  ${locals.count()} local variables",
+                                    "  " + stringResource(R.string.pseudocode_locals, locals.count()),
                                     style = CStyle,
                                     color = Dbg.TextFaint,
                                     fontStyle = FontStyle.Italic,
@@ -257,8 +272,7 @@ internal fun PseudocodeView(vm: SessionViewModel, shown: Pseudocode, modifier: M
                     }
                     item {
                         Text(
-                            "Worked out from the machine code by the Ghidra decompiler.\n" +
-                                "Names and types are its guesses, not the program's own.",
+                            stringResource(R.string.pseudocode_note),
                             style = Dbg.Caption,
                             color = Dbg.TextFaint,
                             modifier = Modifier.padding(start = 12.dp + numberWidth, top = 14.dp),

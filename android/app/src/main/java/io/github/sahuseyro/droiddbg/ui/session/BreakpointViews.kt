@@ -35,8 +35,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.BreakRule
 import io.github.sahuseyro.droiddbg.proto.Captured
 import io.github.sahuseyro.droiddbg.ui.Button
@@ -49,20 +52,24 @@ import io.github.sahuseyro.droiddbg.ui.TextInput
 import io.github.sahuseyro.droiddbg.ui.grouped
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.notedNumber
+import io.github.sahuseyro.droiddbg.ui.resolve
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 
 /** What a breakpoint does, in a line. */
-fun BreakRule.summary(): String = buildString {
-    if (log) {
-        append(if (capture.isEmpty()) "Traces each arrival" else "Traces " + capture.joinToString(", "))
-        if (returns) append(" and the return")
-    } else {
-        append("Stops")
-        if (capture.isNotEmpty()) append(", showing " + capture.joinToString(", "))
+@Composable
+fun BreakRule.summary(): String {
+    val shown = capture.joinToString(", ")
+    var text = when {
+        log && capture.isEmpty() -> stringResource(if (returns) R.string.rule_traces_each_returns else R.string.rule_traces_each)
+        log -> stringResource(if (returns) R.string.rule_traces_returns else R.string.rule_traces, shown)
+        capture.isNotEmpty() -> stringResource(R.string.rule_stops_showing, shown)
+        condition.isEmpty() -> stringResource(R.string.rule_stops_every_time)
+        else -> stringResource(R.string.rule_stops)
     }
-    if (condition.isNotEmpty()) append(" when $condition") else if (!log && capture.isEmpty()) append(" every time")
-    if (skip > 0) append(" · not the first $skip")
-    if (limit > 0) append(" · $limit time${if (limit == 1) "" else "s"}, then gone")
+    if (condition.isNotEmpty()) text = stringResource(R.string.rule_when_holds, text, condition)
+    if (skip > 0) text = stringResource(R.string.rule_skips, text, skip)
+    if (limit > 0) text = pluralStringResource(R.plurals.rule_limit, limit, text, limit)
+    return text
 }
 
 /** The mark of a breakpoint: round for one that stops, a diamond for one that runs on. */
@@ -96,20 +103,26 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (set) "Breakpoint" else "New breakpoint",
+                    stringResource(if (set) R.string.rule_breakpoint else R.string.rule_new),
                     style = Dbg.Small,
                     fontWeight = FontWeight.SemiBold,
                     color = Dbg.Text,
                 )
                 Text(
-                    "at " + vm.placeName(addr),
+                    stringResource(R.string.rule_at, vm.placeName(addr)),
                     style = Dbg.DataTiny,
                     color = Dbg.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(Icons.Filled.Close, "Back to the listing", onClick = { vm.editRule(null) }, size = 36.dp, background = Color.Transparent)
+            IconButton(
+                Icons.Filled.Close,
+                stringResource(R.string.back_to_listing),
+                onClick = { vm.editRule(null) },
+                size = 36.dp,
+                background = Color.Transparent,
+            )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
         Column(
@@ -119,25 +132,23 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val traceLabel = stringResource(R.string.rule_trace_run_on)
+            val stopLabel = stringResource(R.string.rule_stop_here)
             SlidingTabs(
                 options = listOf(false, true),
                 selected = vm.ruleTraces,
-                label = { if (it) "Trace and run on" else "Stop here" },
+                label = { if (it) traceLabel else stopLabel },
                 onSelect = { vm.ruleTraces = it },
             )
             Text(
-                if (vm.ruleTraces) {
-                    "Each time a thread gets here it is noted in the trace, and the program runs on."
-                } else {
-                    "The program stops when a thread gets here."
-                },
+                stringResource(if (vm.ruleTraces) R.string.rule_traces_help else R.string.rule_stops_help),
                 style = Dbg.Caption,
             )
             TextInput(
                 value = vm.ruleCondition,
                 onValueChange = { vm.ruleCondition = it },
-                placeholder = "always, or arg0 == 3",
-                label = "When",
+                placeholder = stringResource(R.string.rule_when_hint),
+                label = stringResource(R.string.rule_when),
                 mono = true,
                 imeAction = ImeAction.Next,
                 height = 44.dp,
@@ -145,8 +156,8 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
             TextInput(
                 value = vm.ruleCapture,
                 onValueChange = { vm.ruleCapture = it },
-                placeholder = "nothing, or arg0, str(arg1)",
-                label = "Show",
+                placeholder = stringResource(R.string.rule_show_hint),
+                label = stringResource(R.string.rule_show),
                 mono = true,
                 imeAction = ImeAction.Done,
                 onSubmit = vm::submitRule,
@@ -155,20 +166,20 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
             if (vm.ruleTraces) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Chip(
-                        label = "And what it returns",
+                        label = stringResource(R.string.rule_and_returns),
                         selected = vm.ruleReturns,
                         onClick = { vm.ruleReturns = !vm.ruleReturns },
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text("for a function's first line", style = Dbg.Caption, maxLines = 2, modifier = Modifier.weight(1f))
+                    Text(stringResource(R.string.rule_returns_note), style = Dbg.Caption, maxLines = 2, modifier = Modifier.weight(1f))
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextInput(
                     value = vm.ruleSkip,
                     onValueChange = { vm.ruleSkip = it },
-                    placeholder = "none",
-                    label = "Skip",
+                    placeholder = stringResource(R.string.rule_skip_hint),
+                    label = stringResource(R.string.rule_skip),
                     mono = true,
                     keyboardType = KeyboardType.Number,
                     height = 44.dp,
@@ -177,8 +188,8 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
                 TextInput(
                     value = vm.ruleLimit,
                     onValueChange = { vm.ruleLimit = it },
-                    placeholder = "any",
-                    label = "Times",
+                    placeholder = stringResource(R.string.rule_times_hint),
+                    label = stringResource(R.string.rule_times),
                     mono = true,
                     keyboardType = KeyboardType.Number,
                     height = 44.dp,
@@ -186,10 +197,10 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
                 )
             }
             val error = vm.ruleError
-            if (error != null) Text(error, style = Dbg.Small, color = Dbg.Danger)
+            if (error != null) Text(error.resolve(), style = Dbg.Small, color = Dbg.Danger)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    if (set) "Save" else "Set",
+                    stringResource(if (set) R.string.save else R.string.rule_set),
                     onClick = vm::submitRule,
                     style = ButtonStyle.Accent,
                     enabled = !vm.ruleSaving,
@@ -198,7 +209,7 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
                 )
                 if (set) {
                     Button(
-                        "Remove",
+                        stringResource(R.string.rule_remove),
                         onClick = {
                             vm.toggleBreakpoint(addr)
                             vm.editRule(null)
@@ -209,10 +220,7 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
                 }
             }
             Text(
-                "Skip lets the first arrivals by, and after Times of them the breakpoint removes itself.\n" +
-                    "arg0, arg1 … are the arguments of the function that begins here, and registers go by " +
-                    "their names. [x] is what memory holds at x and str(x) the text there. " +
-                    "Compare with == != < >, join with && and ||.",
+                stringResource(R.string.rule_help),
                 style = Dbg.Caption,
                 color = Dbg.TextFaint,
             )
@@ -253,37 +261,41 @@ fun TraceLog(vm: SessionViewModel, modifier: Modifier = Modifier) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    when (vm.arrivalCount) {
-                        0L -> "Trace"
-                        1L -> "1 arrival"
-                        else -> "${grouped(vm.arrivalCount)} arrivals"
+                    when (val count = vm.arrivalCount) {
+                        0L -> stringResource(R.string.trace)
+                        else -> pluralStringResource(R.plurals.trace_arrivals, count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), grouped(count))
                     },
                     style = Dbg.Small,
                     fontWeight = FontWeight.SemiBold,
                     color = Dbg.Text,
                 )
                 Text(
-                    if (vm.arrivalCount > arrivals.size) "newest ${grouped(arrivals.size.toLong())} kept" else "at breakpoints with a rule",
+                    if (vm.arrivalCount > arrivals.size) {
+                        stringResource(R.string.newest_kept, grouped(arrivals.size.toLong()))
+                    } else {
+                        stringResource(R.string.trace_at_rules)
+                    },
                     style = Dbg.DataTiny,
                     color = Dbg.TextDim,
                     maxLines = 1,
                 )
             }
-            if (arrivals.isNotEmpty()) Button("Clear", onClick = vm::clearTrace, style = ButtonStyle.Soft, height = 30.dp)
+            if (arrivals.isNotEmpty()) Button(stringResource(R.string.clear), onClick = vm::clearTrace, style = ButtonStyle.Soft, height = 30.dp)
             Spacer(Modifier.width(4.dp))
-            IconButton(Icons.Filled.Close, "Back to the listing", onClick = vm::closeTrace, size = 36.dp, background = Color.Transparent)
+            IconButton(
+                Icons.Filled.Close,
+                stringResource(R.string.back_to_listing),
+                onClick = vm::closeTrace,
+                size = 36.dp,
+                background = Color.Transparent,
+            )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
         if (arrivals.isEmpty()) {
             val tracing = vm.breakInfo.values.any { it.rule.log }
             EmptyState(
-                if (tracing) "Waiting for an arrival" else "Nothing traced",
-                if (tracing) {
-                    "Nothing has reached a tracing breakpoint yet. The list fills as the program runs."
-                } else {
-                    "Select a line of code and tap Trace: every time the program gets there is listed here, " +
-                        "with what you ask to be shown, and the program runs on."
-                },
+                stringResource(if (tracing) R.string.trace_waiting else R.string.trace_none),
+                stringResource(if (tracing) R.string.trace_waiting_body else R.string.trace_none_body),
             )
             return
         }

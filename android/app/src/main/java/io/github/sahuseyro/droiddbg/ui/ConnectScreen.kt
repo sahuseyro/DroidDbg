@@ -33,7 +33,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import io.github.sahuseyro.droiddbg.R
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,28 +93,24 @@ fun ConnectScreen(
 
     val (heading, body) = when (failed?.reason) {
         null -> if (ready != null) {
-            "Root granted" to "The daemon runs as root and answers only this app."
+            R.string.connect_root_granted to R.string.connect_root_granted_body
         } else {
-            "Getting root" to
-                "DroidDbg starts its daemon through su, from whichever root manager you use. If it asks, or lists DroidDbg, allow it."
+            R.string.connect_getting_root to R.string.connect_getting_root_body
         }
-        FailReason.NoRoot -> "No root found" to
-            "DroidDbg needs root to read and control other processes. No su binary was found on this device."
-        FailReason.RootDenied -> "Root was not granted" to
-            "Open your root manager, allow DroidDbg, then come back. DroidDbg tries again on its own when you return."
-        FailReason.Lost -> "The daemon stopped" to
-            "The connection to the daemon was lost. Any attached process was released and keeps running."
-        FailReason.Other -> "Could not start" to "The daemon failed to start."
+        FailReason.NoRoot -> R.string.connect_no_root to R.string.connect_no_root_body
+        FailReason.RootDenied -> R.string.connect_root_denied to R.string.connect_root_denied_body
+        FailReason.Lost -> R.string.connect_lost to R.string.connect_lost_body
+        FailReason.Other -> R.string.connect_other to R.string.connect_other_body
     }
 
     val steps = listOf(
         Step("app", "DroidDbg", "uid ${android.os.Process.myUid()} · untrusted_app"),
         Step(
             "su",
-            "Your root manager",
+            stringResource(R.string.connect_root_manager),
             when (failed?.reason) {
-                FailReason.NoRoot -> "no su binary found"
-                FailReason.RootDenied -> "root not granted"
+                FailReason.NoRoot -> stringResource(R.string.connect_no_su)
+                FailReason.RootDenied -> stringResource(R.string.connect_not_granted)
                 else -> "${ready?.su ?: "su"} -c droiddbgd --stdio"
             },
         ),
@@ -134,9 +132,9 @@ fun ConnectScreen(
     }
 
     Column(modifier.fillMaxSize().padding(start = 28.dp, end = 28.dp, top = 56.dp, bottom = 28.dp)) {
-        Text(heading, style = Dbg.Title.copy(fontSize = 32.sp, lineHeight = 34.sp))
+        Text(stringResource(heading), style = Dbg.Title.copy(fontSize = 32.sp, lineHeight = 34.sp))
         Spacer(Modifier.height(12.dp))
-        Text(body, style = Dbg.Body.copy(fontSize = 16.sp, lineHeight = 24.sp), color = Dbg.TextDim)
+        Text(stringResource(body), style = Dbg.Body.copy(fontSize = 16.sp, lineHeight = 24.sp), color = Dbg.TextDim)
 
         BoxWithConstraints(Modifier.padding(start = 18.dp, top = 40.dp).fillMaxWidth().weight(1f, fill = false)) {
             val height = maxHeight.coerceAtMost(380.dp).coerceAtLeast(240.dp)
@@ -153,11 +151,11 @@ fun ConnectScreen(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (ready != null) {
                     Text(
-                        "Daemon ${ready.hello.daemonVersion} answered in ${ready.elapsedMs} ms as uid 0.",
+                        stringResource(R.string.connect_answered, ready.hello.daemonVersion, ready.elapsedMs),
                         style = Dbg.Small.copy(fontSize = 14.sp),
                     )
                 }
-                Button("Show processes", onClick = onContinue, modifier = Modifier.fillMaxWidth(), height = 52.dp)
+                Button(stringResource(R.string.connect_show_processes), onClick = onContinue, modifier = Modifier.fillMaxWidth(), height = 52.dp)
             }
         }
         AnimatedVisibility(
@@ -166,8 +164,8 @@ fun ConnectScreen(
             exit = fadeOut(),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (failed != null) Text(failed.detail, style = Dbg.DataSmall)
-                Button("Try again", onClick = onRetry, modifier = Modifier.fillMaxWidth(), height = 52.dp)
+                if (failed != null) Text(failed.detail.resolve(), style = Dbg.DataSmall)
+                Button(stringResource(R.string.connect_try_again), onClick = onRetry, modifier = Modifier.fillMaxWidth(), height = 52.dp)
             }
         }
     }

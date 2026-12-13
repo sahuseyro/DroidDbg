@@ -35,6 +35,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.sahuseyro.droiddbg.DroidDbgApplication
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.daemon.DaemonState
 import io.github.sahuseyro.droiddbg.daemon.FailReason
 import io.github.sahuseyro.droiddbg.daemon.RemoteAssistant
@@ -173,7 +174,7 @@ private fun deviceInfo(context: Context, hello: Reply.Hello): DeviceInfo {
     val memory = ActivityManager.MemoryInfo()
     context.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory)
     return DeviceInfo(
-        model = Build.MODEL.ifEmpty { "Android device" },
+        model = Build.MODEL.ifEmpty { context.getString(R.string.android_device) },
         arch = hello.arch,
         kernel = hello.kernel,
         selinux = hello.selinux,

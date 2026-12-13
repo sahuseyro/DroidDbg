@@ -68,13 +68,6 @@ fun AddressBook.addressOf(place: Place): ULong? {
     return region.start + (place.offset - region.offset)
 }
 
-/** "1 patch", "3 patches"; null for none. */
-fun counted(count: Int, one: String, many: String = "${one}s"): String? = when (count) {
-    0 -> null
-    1 -> "1 $one"
-    else -> "$count $many"
-}
-
 fun ByteArray.toHexString(): String = joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
 fun String.hexBytes(): ByteArray? {

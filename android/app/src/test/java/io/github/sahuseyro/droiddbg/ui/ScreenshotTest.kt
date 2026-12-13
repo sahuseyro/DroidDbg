@@ -47,7 +47,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import android.os.Looper
+import io.github.sahuseyro.droiddbg.R
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
@@ -115,6 +117,10 @@ class ScreenshotTest {
             shadowOf(Looper.getMainLooper()).idle()
         }
     }
+
+    /** What a message reads as in the app's own language, English here. */
+    private val UiText?.english: String?
+        get() = this?.resolve(RuntimeEnvironment.getApplication())
 
     private fun session(): SessionViewModel {
         val vm = SessionViewModel(client, scope, targetPid, "sh", "sh -c while :; do :; done")
@@ -206,20 +212,20 @@ class ScreenshotTest {
         assertEquals("vps.example.org:7333#$key", RemoteAssistant.pairingIn("vps.example.org:7333#$key"))
         assertEquals(null, RemoteAssistant.pairingIn("203.0.113.7:7333"))
         assertEquals(null, RemoteAssistant.pairingIn("203.0.113.7:7333#${key.take(40)}"))
-        assertTrue("40 of 64" in RemoteAssistant.whyNot("203.0.113.7:7333#${key.take(40)}"))
-        assertTrue("no key" in RemoteAssistant.whyNot("203.0.113.7:7333"))
+        assertTrue("40 of 64" in RemoteAssistant.whyNot("203.0.113.7:7333#${key.take(40)}").english!!)
+        assertTrue("no key" in RemoteAssistant.whyNot("203.0.113.7:7333").english!!)
     }
 
     @Test
     fun whatTheRemoteDaemonSaysIsUnderstood() {
         assertEquals(RemoteState.Connected, RemoteAssistant.report("droiddbgd: remote: connected to 203.0.113.7:7333"))
         assertEquals(
-            RemoteState.Reaching("Connection refused (os error 111)"),
+            RemoteState.Reaching(UiText.Plain("Connection refused (os error 111)")),
             RemoteAssistant.report("droiddbgd: remote: cannot reach 203.0.113.7:7333: connection refused (os error 111)"),
         )
         assertTrue(RemoteAssistant.report("droiddbgd: remote: disconnected") is RemoteState.Reaching)
         val wrongKey = RemoteAssistant.report("droiddbgd: remote: refused: the other side does not have the same key")
-        assertTrue(wrongKey is RemoteState.Failed && "different key" in wrongKey.detail)
+        assertTrue(wrongKey is RemoteState.Failed && "different key" in wrongKey.detail.english!!)
         assertEquals(null, RemoteAssistant.report("droiddbgd: warning: not running as root"))
     }
 
@@ -301,13 +307,13 @@ class ScreenshotTest {
         // The same bytes with all of them open are nothing to look for, and say so.
         vm.searchInput = "?? ?? 4?"
         vm.search()
-        assertTrue(vm.searchError, vm.searchError!!.contains("given whole"))
+        assertTrue(vm.searchError.english, vm.searchError.english!!.contains("given whole"))
         // A file that is not loaded has no memory to search.
         vm.searchInput = "7f 45 4c 46"
         vm.stringsModule = "no-such-file"
         vm.search()
         waitUntil(10_000) { !vm.searching }
-        assertTrue(vm.searchError, vm.searchError!!.contains("no-such-file"))
+        assertTrue(vm.searchError.english, vm.searchError.english!!.contains("no-such-file"))
         // Plain bytes in all of memory are still found the old way: every loaded file begins with these.
         vm.stringsModule = ""
         vm.search()
@@ -437,7 +443,7 @@ class ScreenshotTest {
         waitUntil(30_000) { vm.references != null && !vm.referencesLoading }
         vm.decompile(vm.references!!.refs.first().addr)
         waitUntil(30_000) { !vm.decompiling }
-        val shown = checkNotNull(vm.pseudocode) { "notice: ${vm.notice}" }
+        val shown = checkNotNull(vm.pseudocode) { "notice: ${vm.notice.english}" }
         check("\"Bad substitution\"" in shown.text) { shown.text }
         check(shown.lines.size > 5 && shown.lines.last() == "}") { shown.text }
         shoot("session-code-pseudocode") { SessionScreen(vm, onBack = {}) }
@@ -776,13 +782,13 @@ class ScreenshotTest {
         vm.ruleCondition = "arg0 = 3"
         vm.submitRule()
         waitUntil(5_000) { vm.ruleError != null && !vm.ruleSaving }
-        check("==" in vm.ruleError!!) { vm.ruleError!! }
+        check("==" in vm.ruleError.english!!) { vm.ruleError.english!! }
         check(vm.ruleTarget == open && vm.ruleAt(open) == null)
         shoot("check-rule-error") { SessionScreen(vm, onBack = {}) }
         vm.ruleCondition = ""
         vm.ruleSkip = "two"
         vm.submitRule()
-        check(vm.ruleError!!.startsWith("Skip is a number")) { vm.ruleError!! }
+        check(vm.ruleError.english!!.startsWith("Skip is a number")) { vm.ruleError.english!! }
     }
 
     @Test
@@ -881,11 +887,11 @@ class ScreenshotTest {
 
             val (second, _) = aboutToTrace(kept)
             second.editRule(null)
-            waitUntil(10_000) { second.notice?.startsWith("Set again from last time") == true }
+            waitUntil(10_000) { second.notice.english?.startsWith("Set again from last time") == true }
             val libcNow = libcStart(second)
             val openNow = libcNow + openOffset
             check(libcNow != libc) { "libc is where it was" }
-            assertEquals("Set again from last time: 1 breakpoint, 1 watchpoint and 1 patch.", second.notice)
+            assertEquals("Set again from last time: 1 breakpoint, 1 watchpoint and 1 patch.", second.notice.english)
             check(second.ruleAt(openNow)?.capture == listOf("str(arg0)", "arg1")) { "rule: ${second.ruleAt(openNow)}" }
             check(second.watchpointAt(libcNow)?.len == 8) { "watchpoints: ${second.watchpoints}" }
             val byte = runBlocking { client.call(Command.ReadMem(targetPid, libcNow + 9u, 1)).payload }
@@ -997,6 +1003,23 @@ class ScreenshotTest {
         shoot("session-function") { SessionScreen(vm, onBack = {}) }
     }
 
+    /** The same screen in Turkish, to see that the longer words still fit. */
+    @Test
+    @Config(qualifiers = "tr-w411dp-h891dp-420dpi")
+    fun codeOfAFunctionInTurkish() {
+        val vm = session()
+        vm.tab = SessionTab.Code
+        vm.codeInput = "malloc"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        val malloc = vm.symbolHits!!.first().addr
+        vm.openCode(malloc)
+        waitUntil(5_000) { vm.code.isNotEmpty() && !vm.codeLoading }
+        vm.codeSelected = vm.code.first { it.addr > malloc && it.insn.kind == InstructionKind.Branch }.addr
+        vm.codeInput = ""
+        shoot("tr-session-function") { SessionScreen(vm, onBack = {}) }
+    }
+
     @Test
     fun connectStarting() {
         shoot("connect-starting") { ConnectScreen(DaemonState.Starting, onRetry = {}) }
@@ -1006,7 +1029,7 @@ class ScreenshotTest {
     fun connectFailure() {
         shoot("connect-denied") {
             ConnectScreen(
-                DaemonState.Failed(FailReason.RootDenied, "The daemon exited before answering."),
+                DaemonState.Failed(FailReason.RootDenied, UiText.of(R.string.daemon_exited_early)),
                 onRetry = {},
             )
         }

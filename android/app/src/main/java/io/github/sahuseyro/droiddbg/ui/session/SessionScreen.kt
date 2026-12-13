@@ -48,7 +48,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.StopReason
 import io.github.sahuseyro.droiddbg.ui.AppTile
 import io.github.sahuseyro.droiddbg.ui.Button
@@ -58,6 +60,7 @@ import io.github.sahuseyro.droiddbg.ui.Settle
 import io.github.sahuseyro.droiddbg.ui.SlidingTabs
 import io.github.sahuseyro.droiddbg.ui.StepIcons
 import io.github.sahuseyro.droiddbg.ui.pressable
+import io.github.sahuseyro.droiddbg.ui.resolve
 import io.github.sahuseyro.droiddbg.ui.signalName
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import io.github.sahuseyro.droiddbg.ui.tileTint
@@ -75,10 +78,11 @@ fun SessionScreen(
 ) {
     Column(modifier.fillMaxSize().background(Dbg.Ink)) {
         SessionHeader(vm, icon, onBack)
+        val labels = SessionTab.entries.map { stringResource(it.labelRes) }
         SlidingTabs(
             options = SessionTab.entries,
             selected = vm.tab,
-            label = { it.label },
+            label = { labels[it.ordinal] },
             onSelect = { vm.tab = it },
             modifier = Modifier.padding(horizontal = 16.dp),
         )
@@ -118,7 +122,7 @@ private fun SessionHeader(vm: SessionViewModel, icon: ImageBitmap?, onBack: () -
             Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).clickable(onClick = onBack),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to processes", tint = Dbg.Text, modifier = Modifier.size(22.dp))
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back_to_processes), tint = Dbg.Text, modifier = Modifier.size(22.dp))
         }
         Spacer(Modifier.width(6.dp))
         AppTile(icon, vm.title, tileTint(vm.subtitle, system = false), size = 38.dp)
@@ -133,17 +137,18 @@ private fun SessionHeader(vm: SessionViewModel, icon: ImageBitmap?, onBack: () -
 }
 
 /** The target's state in a word; for a stopped target, why it stopped. */
+@Composable
 private fun SessionViewModel.look(): Pair<String, Color> = when (target) {
-    TargetState.Detached -> "Detached" to Dbg.TextDim
-    TargetState.Running -> "Running" to Dbg.Heap
-    TargetState.Exited -> "Exited" to Dbg.Danger
+    TargetState.Detached -> stringResource(R.string.state_detached) to Dbg.TextDim
+    TargetState.Running -> stringResource(R.string.running) to Dbg.Heap
+    TargetState.Exited -> stringResource(R.string.state_exited) to Dbg.Danger
     TargetState.Stopped -> {
         val stop = lastStop
         when (stop?.reason) {
-            null, StopReason.Interrupt -> "Paused" to Dbg.CopperLight
-            StopReason.Trap -> "Stepped" to Dbg.CopperLight
-            StopReason.Breakpoint -> "Breakpoint" to Dbg.CodeText
-            StopReason.Watchpoint -> "Watchpoint" to Dbg.Address
+            null, StopReason.Interrupt -> stringResource(R.string.state_paused) to Dbg.CopperLight
+            StopReason.Trap -> stringResource(R.string.state_stepped) to Dbg.CopperLight
+            StopReason.Breakpoint -> stringResource(R.string.state_breakpoint) to Dbg.CodeText
+            StopReason.Watchpoint -> stringResource(R.string.state_watchpoint) to Dbg.Address
             StopReason.Signal -> signalName(stop.signal) to Dbg.Danger
         }
     }
@@ -186,11 +191,20 @@ private fun Dock(vm: SessionViewModel) {
             // dock; why it stopped is on the pill in the header.
             // The step buttons share what Detach and Run leave, so that on a
             // narrow screen they give way and Run keeps its label.
-            IconButton(Icons.Filled.LinkOff, "Detach", onClick = vm::detach, enabled = idle, size = 44.dp)
-            StepButton(StepIcons.Into, "Into", "Step into: one instruction", vm::step, idle, Modifier.weight(1f))
-            StepButton(StepIcons.Over, "Over", "Step over: a call runs until it returns", vm::stepOver, idle, Modifier.weight(1f))
-            StepButton(StepIcons.Out, "Out", "Step out: run until this function returns", vm::stepOut, idle, Modifier.weight(1f))
-            Button("Run", onClick = vm::resume, style = ButtonStyle.Accent, icon = Icons.Filled.PlayArrow, enabled = idle)
+            IconButton(Icons.Filled.LinkOff, stringResource(R.string.detach), onClick = vm::detach, enabled = idle, size = 44.dp)
+            StepButton(
+                StepIcons.Into, stringResource(R.string.step_into), stringResource(R.string.step_into_description),
+                vm::step, idle, Modifier.weight(1f),
+            )
+            StepButton(
+                StepIcons.Over, stringResource(R.string.step_over), stringResource(R.string.step_over_description),
+                vm::stepOver, idle, Modifier.weight(1f),
+            )
+            StepButton(
+                StepIcons.Out, stringResource(R.string.step_out), stringResource(R.string.step_out_description),
+                vm::stepOut, idle, Modifier.weight(1f),
+            )
+            Button(stringResource(R.string.run), onClick = vm::resume, style = ButtonStyle.Accent, icon = Icons.Filled.PlayArrow, enabled = idle)
             return@Row
         }
         val (title, detail, color) = dockText(vm)
@@ -209,10 +223,10 @@ private fun Dock(vm: SessionViewModel) {
             }
         }
         when (vm.target) {
-            TargetState.Detached -> Button("Attach", onClick = vm::attach, style = ButtonStyle.Accent, enabled = idle)
+            TargetState.Detached -> Button(stringResource(R.string.attach), onClick = vm::attach, style = ButtonStyle.Accent, enabled = idle)
             TargetState.Running -> {
-                IconButton(Icons.Filled.LinkOff, "Detach", onClick = vm::detach, enabled = idle)
-                Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = idle)
+                IconButton(Icons.Filled.LinkOff, stringResource(R.string.detach), onClick = vm::detach, enabled = idle)
+                Button(stringResource(R.string.pause), onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = idle)
             }
             else -> Unit
         }
@@ -245,17 +259,22 @@ private fun StepButton(
     }
 }
 
+@Composable
 private fun dockText(vm: SessionViewModel): Triple<String, String, Color> = when (vm.target) {
-    TargetState.Detached -> Triple("Not attached", "Memory tools work without attaching", Dbg.Text)
-    TargetState.Running -> Triple("Running", "pid ${vm.pid} · ${vm.threads.size} threads", Dbg.Heap)
+    TargetState.Detached -> Triple(stringResource(R.string.not_attached), stringResource(R.string.dock_not_attached_detail), Dbg.Text)
+    TargetState.Running -> Triple(
+        stringResource(R.string.running),
+        stringResource(R.string.dock_running_detail, vm.pid, vm.threads.size),
+        Dbg.Heap,
+    )
     TargetState.Exited -> {
         val status = vm.exitStatus
-        val how = when (status?.kind) {
-            "code" -> "with code ${status.value}"
-            "signal" -> "on ${signalName(status.value ?: 0)}"
-            else -> ""
+        val title = when (status?.kind) {
+            "code" -> stringResource(R.string.dock_exited_code, status.value.toString())
+            "signal" -> stringResource(R.string.dock_exited_signal, signalName(status.value ?: 0))
+            else -> stringResource(R.string.state_exited)
         }
-        Triple("Exited $how".trim(), "The session is closed", Dbg.Danger)
+        Triple(title, stringResource(R.string.dock_session_closed), Dbg.Danger)
     }
     // A stopped target's dock holds controls, not text.
     TargetState.Stopped -> Triple("", "", Dbg.CopperLight)
@@ -276,7 +295,7 @@ private fun Notice(vm: SessionViewModel) {
         exit = fadeOut(tween(200)),
     ) {
         Text(
-            message ?: "",
+            message?.resolve() ?: "",
             style = Dbg.Small,
             color = Dbg.Ink,
             modifier = Modifier
