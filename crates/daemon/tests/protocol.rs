@@ -251,7 +251,14 @@ fn a_function_comes_back_as_c() {
     // From an address inside it, the whole function.
     let inside = count_in_greeting as *const () as u64 + 4;
     let reply = client
-        .call(Command::Decompile { pid, addr: inside }, &[])
+        .call(
+            Command::Decompile {
+                pid,
+                addr: inside,
+                mode: None,
+            },
+            &[],
+        )
         .unwrap();
     let Reply::Pseudocode {
         entry,
@@ -272,7 +279,14 @@ fn a_function_comes_back_as_c() {
     assert!(text.contains("\"25 letters of greeting\""), "{text}");
     assert!(text.contains("return"), "{text}");
 
-    let nowhere = client.call(Command::Decompile { pid, addr: 8 }, &[]);
+    let nowhere = client.call(
+        Command::Decompile {
+            pid,
+            addr: 8,
+            mode: None,
+        },
+        &[],
+    );
     assert_eq!(remote_code(nowhere), ErrorCode::MemoryFault);
 }
 

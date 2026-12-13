@@ -667,7 +667,11 @@ impl Engine {
             return;
         }
         let Ok(raw) = self.raw_regs(tid) else { return };
-        let frame = syscalls::frame(&raw);
+        let narrow = self.narrow;
+        let frame = match narrow {
+            true => syscalls::narrow::frame(&raw),
+            false => syscalls::frame(&raw),
+        };
         let pending = self.threads.get_mut(&tid).and_then(|t| t.syscall.take());
         if let Some(pending) = pending {
             if let Some(mut call) = pending {
@@ -681,7 +685,18 @@ impl Engine {
         if frame.entering == Some(false) {
             return;
         }
-        let name = syscalls::name(frame.nr);
+        let (name, arity) = match narrow {
+            true => {
+                let name = syscalls::narrow::name(frame.nr);
+                let arity = syscalls::narrow::arity(&name);
+                (name, arity)
+            }
+            false => {
+                let name = syscalls::name(frame.nr);
+                let arity = syscalls::arity(&name);
+                (name, arity)
+            }
+        };
         let wanted = self
             .syscalls
             .as_ref()
@@ -691,7 +706,7 @@ impl Engine {
             nr: frame.nr,
             path: syscalls::path_argument(&name).and_then(|i| self.read_path(frame.args[i])),
             name: name.clone(),
-            args: frame.args[..syscalls::arity(&name).unwrap_or(frame.args.len())].to_vec(),
+            args: frame.args[..arity.unwrap_or(frame.args.len())].to_vec(),
             ret: None,
         });
         let inside = if syscalls::never_returns(&name) {
@@ -720,14 +735,12 @@ impl Engine {
     }
 
     fn trace_syscalls(&mut self, enabled: bool, only: Vec<String>) -> Result<()> {
-        if self.narrow && enabled {
-            return Err(Error::BadRequest(
-                "system calls of a 32-bit process cannot be logged yet: they are numbered \
-                 differently"
-                    .into(),
-            ));
-        }
-        if let Some(unknown) = only.iter().find(|n| syscalls::number(n).is_none()) {
+        let narrow = self.narrow;
+        let known = |name: &String| match narrow {
+            true => syscalls::narrow::number(name).is_some(),
+            false => syscalls::number(name).is_some(),
+        };
+        if let Some(unknown) = only.iter().find(|name| !known(name)) {
             return Err(Error::BadRequest(format!(
                 "no system call is named {unknown}"
             )));

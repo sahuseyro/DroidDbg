@@ -838,6 +838,13 @@ const MAX_FILLED: u64 = 0x100_0000;
 /// the code that breakpoint traps stand in for. `threads` are stopped
 /// threads by number, each with what it holds in the register called
 /// [`THREAD_HINT`].
+/// What was asked for: an address in the function, and for 32-bit ARM
+/// code which of its two encodings the function is in, if that was said.
+pub struct Asked {
+    pub addr: u64,
+    pub mode: Option<arm32::Mode>,
+}
+
 pub fn decompile(
     arch: Arch,
     memory: &ProcMem,
@@ -845,10 +852,12 @@ pub fn decompile(
     process: &mut Process<'_>,
     threads: &[(i32, u64)],
     narrow: bool,
-    addr: u64,
+    asked: Asked,
 ) -> Result<Pseudocode, String> {
+    let Asked { addr, mode } = asked;
     // Which instruction set a pointer to 32-bit ARM code says is not part
     // of where the code is.
+    let odd = narrow && addr & 1 == 1;
     let addr = if narrow { addr & !1 } else { addr };
     // Of the starts a symbol and the unwind table give, the nearer one: a
     // stripped file's symbols are few, and far from most of its code.
@@ -858,9 +867,13 @@ pub fn decompile(
     let symbol = process.name(entry).filter(|s| s.offset == 0);
     let language = match (narrow, arch) {
         (true, _) => {
-            // Its file says which of the two sets a function is in; where
-            // that has no name for it, the code itself has to.
-            let thumb = process.thumb_at(entry).unwrap_or_else(|| {
+            // Who asks may say which of the two sets a function is in.
+            // Otherwise its file does; where that has no name for it, an
+            // odd address means Thumb, as it does in a pointer to code,
+            // and failing that the code itself has to say.
+            let asked = mode.map(|mode| mode == arm32::Mode::Thumb);
+            let known = asked.or_else(|| process.thumb_at(entry));
+            let thumb = known.or(odd.then_some(true)).unwrap_or_else(|| {
                 let mut code = [0u8; 16];
                 let got = memory.read(entry & !3, &mut code).unwrap_or(0);
                 unhide(&mut code[..got], entry & !3, hidden);

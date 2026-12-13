@@ -17,8 +17,9 @@ use crate::{procfs, Result};
 const CHUNK: usize = 1 << 20;
 const PAGE: u64 = 4096;
 /// Bytes read beyond a chunk so an instruction pair or an operand that
-/// straddles its end is still seen whole.
-const LOOKAHEAD: usize = 16;
+/// straddles its end is still seen whole, and so is the word 32-bit ARM
+/// code keeps a little after itself for an instruction to load.
+const LOOKAHEAD: usize = 4096 + 16;
 
 fn sign_extend(value: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
@@ -107,6 +108,270 @@ fn x86_refs(code: &[u8], base: u64, limit: usize, target: u64, out: &mut Vec<(u6
     }
 }
 
+/// What is looked for in 32-bit ARM code.
+#[derive(Clone, Copy)]
+struct Sought {
+    target: u64,
+    /// Whether the target is code, a pointer to which may be odd to say
+    /// that the code is Thumb.
+    code: bool,
+}
+
+impl Sought {
+    fn is(&self, addr: u64) -> bool {
+        let addr = addr & 0xffff_ffff;
+        addr == self.target || (self.code && addr == self.target | 1)
+    }
+}
+
+/// A reference found in 32-bit ARM code, and whether it was found by
+/// reading the bytes as Thumb.
+type Narrow = (u64, RefKind, bool);
+
+/// The word of four bytes at `addr`, where the bytes at hand reach it.
+fn word_at(code: &[u8], base: u64, addr: u64) -> Option<u32> {
+    let at = usize::try_from(addr.checked_sub(base)?).ok()?;
+    let bytes = code.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// How many instructions after one that loads a word are looked at for
+/// the one that adds the place it is at itself, which is how code that
+/// runs wherever it is loaded comes by an address.
+const ADDS_WITHIN: usize = 8;
+
+/// References to what is sought among the bytes `code` at `base`, read as
+/// ARM instructions.
+fn arm_refs(code: &[u8], base: u64, limit: usize, sought: Sought, out: &mut Vec<Narrow>) {
+    let word = |i: usize| word_at(code, base, base + i as u64);
+    let mut found = |pc: u64, kind: RefKind| out.push((pc, kind, false));
+    let mut i = (4 - (base % 4) as usize) % 4;
+    while i < limit {
+        let Some(w) = word(i) else { break };
+        let pc = base + i as u64;
+        i += 4;
+        let cond = w >> 28;
+        let far = (sign_extend((w & 0x00ff_ffff) as u64, 24) << 2) as u64;
+        // blx to Thumb code, which may start halfway through a word
+        if w & 0xfe00_0000 == 0xfa00_0000 {
+            let half = ((w >> 24) & 1) as u64 * 2;
+            if sought.is(pc.wrapping_add(8).wrapping_add(far) + half) {
+                found(pc, RefKind::Call);
+            }
+            continue;
+        }
+        if cond == 0xf {
+            continue;
+        }
+        // b, bl
+        if w & 0x0e00_0000 == 0x0a00_0000 {
+            if sought.is(pc.wrapping_add(8).wrapping_add(far)) {
+                found(
+                    pc,
+                    match (w & 0x0100_0000 != 0, cond) {
+                        (true, _) => RefKind::Call,
+                        (false, 0xe) => RefKind::Jump,
+                        (false, _) => RefKind::Branch,
+                    },
+                );
+            }
+            continue;
+        }
+        // add or sub of a number to the place the instruction is at
+        let number = (w & 0xff).rotate_right(((w >> 8) & 0xf) * 2) as u64;
+        match w & 0x0fff_0000 {
+            0x028f_0000 if sought.is(pc + 8 + number) => found(pc, RefKind::Address),
+            0x024f_0000 if sought.is((pc + 8).wrapping_sub(number)) => found(pc, RefKind::Address),
+            _ => {}
+        }
+        // movw, then movt into the same register
+        if w & 0x0ff0_0000 == 0x0300_0000 {
+            let half = |w: u32| ((w >> 4) & 0xf000 | w & 0xfff) as u64;
+            if let Some(next) =
+                word(i).filter(|next| next & 0x0ff0_0000 == 0x0340_0000 && (next ^ w) & 0xf000 == 0)
+            {
+                if sought.is(half(next) << 16 | half(w)) {
+                    found(pc, RefKind::Address);
+                }
+            }
+            continue;
+        }
+        // ldr of a word kept near the code
+        if w & 0x0f7f_0000 != 0x051f_0000 {
+            continue;
+        }
+        let reg = (w >> 12) & 0xf;
+        let offset = (w & 0xfff) as u64;
+        let kept = match w & 0x0080_0000 {
+            0 => (pc + 8).wrapping_sub(offset),
+            _ => pc + 8 + offset,
+        };
+        let Some(value) = word_at(code, base, kept) else {
+            continue;
+        };
+        if sought.is(value as u64) {
+            found(pc, RefKind::Address);
+            continue;
+        }
+        for later in 0..ADDS_WITHIN {
+            let Some(next) = word(i + later * 4) else {
+                break;
+            };
+            let (first, second) = ((next >> 16) & 0xf, next & 0xf);
+            // add rd, pc, reg, either way round, or ldr rd, [pc, reg]
+            let adds = next & 0x0fe0_0ff0 == 0x0080_0000
+                && ((first, second) == (15, reg) || (first, second) == (reg, 15));
+            let loads = next & 0x0ff0_0ff0 == 0x0790_0000 && (first, second) == (15, reg);
+            if adds || loads {
+                let at = base + (i + later * 4) as u64;
+                if sought.is((value as u64).wrapping_add(at + 8)) {
+                    found(at, RefKind::Address);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// As [`arm_refs`], with the bytes read as Thumb instructions.
+fn thumb_refs(code: &[u8], base: u64, limit: usize, sought: Sought, out: &mut Vec<Narrow>) {
+    let half = |i: usize| {
+        code.get(i..i + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
+    };
+    let mut found = |pc: u64, kind: RefKind| out.push((pc, kind, true));
+    // The word a load takes, and after it the add of where that add is.
+    let loaded = |i: usize, reg: u32, kept: u64, out: &mut dyn FnMut(u64, RefKind)| {
+        let Some(value) = word_at(code, base, kept) else {
+            return;
+        };
+        let pc = base + i as u64;
+        if sought.is(value as u64) {
+            return out(pc, RefKind::Address);
+        }
+        let mut at = i;
+        for _ in 0..ADDS_WITHIN {
+            at += match half(at) {
+                Some(h) if h >= 0xe800 => 4,
+                Some(_) => 2,
+                None => return,
+            };
+            let Some(h) = half(at) else { return };
+            // add reg, pc
+            if h & 0xff78 == 0x4478 && (h & 7 | (h >> 4) & 8) == reg {
+                let place = base + at as u64;
+                if sought.is((value as u64).wrapping_add(place + 4)) {
+                    out(place, RefKind::Address);
+                }
+                return;
+            }
+        }
+    };
+    let mut i = (base % 2) as usize;
+    while i < limit {
+        let Some(h) = half(i) else { break };
+        let pc = base + i as u64;
+        let ahead = pc + 4;
+        let aligned = ahead & !3;
+        if h < 0xe800 {
+            let near = |bits: u32, width: u32| {
+                ahead.wrapping_add((sign_extend(bits as u64, width) << 1) as u64)
+            };
+            match h {
+                // b
+                _ if h & 0xf800 == 0xe000 => {
+                    if sought.is(near(h & 0x7ff, 11)) {
+                        found(pc, RefKind::Jump);
+                    }
+                }
+                // b on a condition
+                _ if h & 0xf000 == 0xd000 && (h >> 8) & 0xf < 0xe => {
+                    if sought.is(near(h & 0xff, 8)) {
+                        found(pc, RefKind::Branch);
+                    }
+                }
+                // cbz, cbnz
+                _ if h & 0xf500 == 0xb100 => {
+                    let forward = ((h >> 9) & 1) << 6 | ((h >> 3) & 0x1f) << 1;
+                    if sought.is(ahead + forward as u64) {
+                        found(pc, RefKind::Branch);
+                    }
+                }
+                // adr
+                _ if h & 0xf800 == 0xa000 => {
+                    if sought.is(aligned + (h & 0xff) as u64 * 4) {
+                        found(pc, RefKind::Address);
+                    }
+                }
+                // ldr of a word kept near the code
+                _ if h & 0xf800 == 0x4800 => {
+                    let kept = aligned + (h & 0xff) as u64 * 4;
+                    loaded(i, (h >> 8) & 7, kept, &mut found);
+                }
+                _ => {}
+            }
+            i += 2;
+            continue;
+        }
+        let Some(second) = half(i + 2) else { break };
+        let sign = (h >> 10) & 1;
+        let (j1, j2) = ((second >> 13) & 1, (second >> 11) & 1);
+        if h & 0xf800 == 0xf000 && second & 0x8000 != 0 {
+            let low = second & 0x7ff;
+            let wide = sign << 23 | (j1 ^ sign ^ 1) << 22 | (j2 ^ sign ^ 1) << 21;
+            let wide = (sign_extend((wide | (h & 0x3ff) << 11 | low) as u64, 24) << 1) as u64;
+            match (second >> 14 & 1, second >> 12 & 1) {
+                (1, 1) if sought.is(ahead.wrapping_add(wide)) => found(pc, RefKind::Call),
+                // blx to ARM code, which starts on a whole word
+                (1, 0) if low & 1 == 0 && sought.is(aligned.wrapping_add(wide)) => {
+                    found(pc, RefKind::Call)
+                }
+                (0, 1) if sought.is(ahead.wrapping_add(wide)) => found(pc, RefKind::Jump),
+                (0, 0) if (h >> 6) & 0xf < 0xe => {
+                    let bits = sign << 19 | j2 << 18 | j1 << 17 | (h & 0x3f) << 11 | low;
+                    let to = ahead.wrapping_add((sign_extend(bits as u64, 20) << 1) as u64);
+                    if sought.is(to) {
+                        found(pc, RefKind::Branch);
+                    }
+                }
+                _ => {}
+            }
+        } else if h & 0xff7f == 0xf85f {
+            // ldr.w of a word kept near the code
+            let offset = (second & 0xfff) as u64;
+            let kept = match h & 0x80 {
+                0 => aligned.wrapping_sub(offset),
+                _ => aligned + offset,
+            };
+            loaded(i, second >> 12, kept, &mut found);
+        } else if second & 0x8000 == 0 {
+            let number = (sign << 11 | (second >> 12 & 7) << 8 | second & 0xff) as u64;
+            match h & 0xfbff {
+                // adr.w, forwards and backwards
+                0xf20f if sought.is(aligned + number) => found(pc, RefKind::Address),
+                0xf2af if sought.is(aligned.wrapping_sub(number)) => found(pc, RefKind::Address),
+                _ => {}
+            }
+            // movw, then movt into the same register
+            if h & 0xfbf0 == 0xf240 {
+                let value = |h: u32, second: u32| {
+                    (h & 0xf) << 12 | (second >> 12 & 7) << 8 | (h >> 10 & 1) << 11 | second & 0xff
+                };
+                if let (Some(h2), Some(second2)) = (half(i + 4), half(i + 6)) {
+                    let pairs = h2 & 0xfbf0 == 0xf2c0
+                        && second2 & 0x8000 == 0
+                        && (second2 ^ second) & 0x0f00 == 0;
+                    let whole = (value(h2, second2) << 16 | value(h, second)) as u64;
+                    if pairs && sought.is(whole) {
+                        found(pc, RefKind::Address);
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+}
+
 fn code_refs(
     arch: Arch,
     code: &[u8],
@@ -147,9 +412,54 @@ fn code_refs(
 /// Code and memory that refer to `target`, code first, each in address
 /// order. The flag is true when there were more than `max`.
 pub fn find(pid: i32, target: u64, max: usize) -> Result<(Vec<(u64, RefKind)>, bool)> {
+    let mut out = Vec::new();
+    sweep(pid, max, &mut out, |code, base, limit, out| {
+        code_refs(Arch::NATIVE, code, base, limit, target, out)
+    })?;
+    pointers(pid, &target.to_le_bytes(), max, &mut out)?;
+    Ok(cut(out, max))
+}
+
+/// As [`find`], in a 32-bit ARM process. Its code is in two encodings and
+/// the bytes do not say which, so they are read as both, and `thumb` is
+/// asked which of the two the code at each place found really is. `code`
+/// says whether the target is code, pointers to which may be odd.
+pub fn find_narrow(
+    pid: i32,
+    target: u64,
+    code: bool,
+    max: usize,
+    mut thumb: impl FnMut(u64) -> bool,
+) -> Result<(Vec<(u64, RefKind)>, bool)> {
+    let sought = Sought { target, code };
+    let mut out = Vec::new();
+    sweep(pid, max, &mut out, |bytes, base, limit, out| {
+        let mut found = Vec::new();
+        arm_refs(bytes, base, limit, sought, &mut found);
+        thumb_refs(bytes, base, limit, sought, &mut found);
+        found.retain(|&(addr, _, as_thumb)| thumb(addr) == as_thumb);
+        found.sort_unstable_by_key(|&(addr, ..)| addr);
+        out.extend(found.into_iter().map(|(addr, kind, _)| (addr, kind)));
+    })?;
+    let pointer = |addr: u64| (addr as u32).to_le_bytes();
+    pointers(pid, &pointer(target), max, &mut out)?;
+    if code {
+        pointers(pid, &pointer(target | 1), max, &mut out)?;
+    }
+    Ok(cut(out, max))
+}
+
+/// Hands `look` the target's code a chunk at a time: the bytes, where
+/// they are, and how many of them are the chunk's own, the rest being
+/// what follows it.
+fn sweep(
+    pid: i32,
+    max: usize,
+    out: &mut Vec<(u64, RefKind)>,
+    mut look: impl FnMut(&[u8], u64, usize, &mut Vec<(u64, RefKind)>),
+) -> Result<()> {
     let regions = procfs::maps(pid)?;
     let mem = ProcMem::open(pid, false)?;
-    let mut out = Vec::new();
     let mut buf = vec![0u8; CHUNK + LOOKAHEAD];
 
     for region in regions.iter().filter(|r| r.executable() && !special(r)) {
@@ -159,14 +469,7 @@ pub fn find(pid: i32, target: u64, max: usize) -> Result<(Vec<(u64, RefKind)>, b
             let want = ((region.end - pos) as usize).min(CHUNK + LOOKAHEAD);
             match mem.read(pos, &mut buf[..want]) {
                 Ok(got) => {
-                    code_refs(
-                        Arch::NATIVE,
-                        &buf[..got],
-                        pos,
-                        chunk.min(got),
-                        target,
-                        &mut out,
-                    );
+                    look(&buf[..got], pos, chunk.min(got), out);
                     pos += chunk.min(got).max(1) as u64;
                     if got < chunk {
                         // Ran into an unreadable page: go on after it.
@@ -177,22 +480,29 @@ pub fn find(pid: i32, target: u64, max: usize) -> Result<(Vec<(u64, RefKind)>, b
             }
         }
     }
+    Ok(())
+}
 
+/// Adds the places in memory that hold `pointer`, while there is room.
+fn pointers(pid: i32, pointer: &[u8], max: usize, out: &mut Vec<(u64, RefKind)>) -> Result<()> {
     if out.len() <= max {
-        let room = max + 1 - out.len();
-        let pointers = scan(
+        let found = scan(
             pid,
-            &target.to_le_bytes(),
+            pointer,
             ScanOptions {
                 writable_only: false,
-                max_matches: room,
+                max_matches: max + 1 - out.len(),
             },
         )?;
-        out.extend(pointers.addrs.into_iter().map(|a| (a, RefKind::Pointer)));
+        out.extend(found.addrs.into_iter().map(|a| (a, RefKind::Pointer)));
     }
+    Ok(())
+}
+
+fn cut(mut out: Vec<(u64, RefKind)>, max: usize) -> (Vec<(u64, RefKind)>, bool) {
     let truncated = out.len() > max;
     out.truncate(max);
-    Ok((out, truncated))
+    (out, truncated)
 }
 
 fn special(region: &MapRegion) -> bool {
@@ -294,6 +604,143 @@ mod tests {
                 (base + 16, RefKind::Address),
             ]
         );
+    }
+
+    /// A little 32-bit ARM code as an assembler made it, loaded at
+    /// 0x10000: Thumb first, then a word it loads, and from 0x1043c ARM,
+    /// with a word of its own at 0x10470.
+    fn narrow_code() -> Vec<u8> {
+        const THUMB: [u16; 26] = [
+            0xf000, 0xfa3a, // 10000: bl 0x10478
+            0xf000, 0xba38, // 10004: b.w 0x10478
+            0xf000, 0x8236, // 10008: beq.w 0x10478
+            0xe010, // 1000c: b 0x10030
+            0xd00f, // 1000e: beq 0x10030
+            0xb170, // 10010: cbz r0, 0x10030
+            0xbf00, // 10012: nop
+            0xf000, 0xea2e, // 10014: blx 0x10474
+            0xa106, // 10018: adr r1, 0x10034
+            0x4a06, // 1001a: ldr r2, [pc, #0x18]
+            0x447a, // 1001c: add r2, pc
+            0xf8df, 0x9014, // 1001e: ldr.w r9, [pc, #0x14]
+            0x44f9, // 10022: add r9, pc
+            0xf245, 0x6378, // 10024: movw r3, #0x5678
+            0xf2c1, 0x2334, // 10028: movt r3, #0x1234
+            0xf20f, 0x4408, // 1002c: adr.w r4, 0x10438
+            0x4770, // 10030: bx lr
+            0xbf00,
+        ];
+        const ARM: [u32; 15] = [
+            0xeb00_000d, // 1043c: bl 0x10478
+            0xea00_000c, // 10440: b 0x10478
+            0x0a00_000b, // 10444: beq 0x10478
+            0xfa00_000a, // 10448: blx 0x10478
+            0xe28f_101c, // 1044c: adr r1, 0x10470
+            0xe59f_2018, // 10450: ldr r2, [pc, #0x18]
+            0xe08f_2002, // 10454: add r2, pc, r2
+            0xe59f_3010, // 10458: ldr r3, [pc, #0x10]
+            0xe320_f000, // 1045c: nop
+            0xe79f_3003, // 10460: ldr r3, [pc, r3]
+            0xe305_3678, // 10464: movw r3, #0x5678
+            0xe341_3234, // 10468: movt r3, #0x1234
+            0xe12f_ff1e, // 1046c: bx lr
+            0x0000_2000, // 10470
+            0xe12f_ff1e, // 10474: bx lr
+        ];
+        let mut code: Vec<u8> = THUMB.iter().flat_map(|h| h.to_le_bytes()).collect();
+        code.extend_from_slice(&0x1000u32.to_le_bytes());
+        code.resize(0x43c, 0);
+        code.extend(ARM.iter().flat_map(|w| w.to_le_bytes()));
+        code.extend_from_slice(&0x4770u16.to_le_bytes());
+        code
+    }
+
+    /// Where the code above refers to `target`, read as one encoding.
+    fn narrow_refs(thumb: bool, target: u64) -> Vec<(u64, RefKind)> {
+        let code = narrow_code();
+        let sought = Sought {
+            target,
+            code: false,
+        };
+        let mut found = Vec::new();
+        // The instructions end where the words they load begin.
+        match thumb {
+            true => thumb_refs(&code, 0x10000, 0x34, sought, &mut found),
+            false => arm_refs(&code[0x43c..], 0x1043c, 0x34, sought, &mut found),
+        }
+        assert!(found.iter().all(|&(_, _, as_thumb)| as_thumb == thumb));
+        found
+            .into_iter()
+            .map(|(addr, kind, _)| (addr, kind))
+            .collect()
+    }
+
+    #[test]
+    fn thumb_instructions_give_their_targets() {
+        let refs = |target| narrow_refs(true, target);
+        assert_eq!(
+            refs(0x10478),
+            [
+                (0x10000, RefKind::Call),
+                (0x10004, RefKind::Jump),
+                (0x10008, RefKind::Branch)
+            ]
+        );
+        assert_eq!(
+            refs(0x10030),
+            [
+                (0x1000c, RefKind::Jump),
+                (0x1000e, RefKind::Branch),
+                (0x10010, RefKind::Branch)
+            ]
+        );
+        // ARM code, which blx goes over to.
+        assert_eq!(refs(0x10474), [(0x10014, RefKind::Call)]);
+        assert_eq!(refs(0x10034), [(0x10018, RefKind::Address)]);
+        assert_eq!(refs(0x10438), [(0x1002c, RefKind::Address)]);
+        assert_eq!(refs(0x1234_5678), [(0x10024, RefKind::Address)]);
+        // A word loaded, and where the add is added to it.
+        assert_eq!(refs(0x1000 + 0x1001c + 4), [(0x1001c, RefKind::Address)]);
+        assert_eq!(refs(0x1000 + 0x10022 + 4), [(0x10022, RefKind::Address)]);
+        // The word itself, where it is the address.
+        assert_eq!(
+            refs(0x1000),
+            [(0x1001a, RefKind::Address), (0x1001e, RefKind::Address)]
+        );
+        assert_eq!(refs(0x10476), []);
+    }
+
+    #[test]
+    fn arm_instructions_give_their_targets() {
+        let refs = |target| narrow_refs(false, target);
+        assert_eq!(
+            refs(0x10478),
+            [
+                (0x1043c, RefKind::Call),
+                (0x10440, RefKind::Jump),
+                (0x10444, RefKind::Branch),
+                (0x10448, RefKind::Call)
+            ]
+        );
+        assert_eq!(refs(0x10470), [(0x1044c, RefKind::Address)]);
+        assert_eq!(refs(0x1234_5678), [(0x10464, RefKind::Address)]);
+        assert_eq!(refs(0x2000 + 0x10454 + 8), [(0x10454, RefKind::Address)]);
+        // The add may come an instruction or two after the load.
+        assert_eq!(refs(0x2000 + 0x10460 + 8), [(0x10460, RefKind::Address)]);
+        assert_eq!(
+            refs(0x2000),
+            [(0x10450, RefKind::Address), (0x10458, RefKind::Address)]
+        );
+    }
+
+    #[test]
+    fn a_pointer_to_thumb_code_may_be_odd() {
+        let sought = |code| Sought {
+            target: 0x10478,
+            code,
+        };
+        assert!(sought(true).is(0x10479) && sought(true).is(0x10478));
+        assert!(!sought(false).is(0x10479) && !sought(true).is(0x1047a));
     }
 
     #[test]

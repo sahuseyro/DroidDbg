@@ -265,7 +265,11 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
             }
         }
         Action::Decompile { pid, addr } => {
-            let cmd = Command::Decompile { pid, addr };
+            let cmd = Command::Decompile {
+                pid,
+                addr,
+                mode: None,
+            };
             if let Reply::Pseudocode {
                 entry,
                 symbol,

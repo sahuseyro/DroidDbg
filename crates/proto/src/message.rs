@@ -234,6 +234,11 @@ pub enum Command {
     Decompile {
         pid: i32,
         addr: u64,
+        /// For 32-bit ARM code, which of its two encodings the function
+        /// is in. Left out, the function's symbol says, then an odd
+        /// address, then the look of the bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<CodeMode>,
     },
     /// What the daemon can tell about its own workings, for finding out
     /// why something about the debugger went wrong. With `pid`, a process

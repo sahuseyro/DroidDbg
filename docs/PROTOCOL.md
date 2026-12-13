@@ -40,8 +40,10 @@ places:
   just after a call, each with `guessed` set: a word left from an earlier
   call can appear as a frame too many.
 - `decompile` reads ARM and Thumb code alike. Which of the two a function
-  is in is taken from its symbol, or from the look of its first bytes
-  where it has none; an odd `addr` is read as the even one below it. What
+  is in is as `mode` says (`arm` or `thumb`); left out, it is taken from
+  the function's symbol, and where it has none an odd `addr` means Thumb,
+  and failing that the look of its first bytes decides. An odd `addr` is
+  read as the even one below it. What
   the runtime keeps for code compiled from Java is not used, so such code
   is read without the names of the methods it calls. Asked for a stub a
   linker made for calling a function of another file, which has no symbol

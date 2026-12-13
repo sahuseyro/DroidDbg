@@ -245,10 +245,11 @@ pub fn path_argument(name: &str) -> Option<usize> {
     Some(match name {
         "open" | "stat" | "lstat" | "access" | "readlink" | "unlink" | "rename" | "mkdir"
         | "rmdir" | "chmod" | "chown" | "execve" | "chdir" | "truncate" | "statfs" | "getxattr"
-        | "setxattr" | "umount2" => 0,
-        "openat" | "mkdirat" | "mknodat" | "fchownat" | "newfstatat" | "unlinkat" | "renameat"
-        | "renameat2" | "linkat" | "readlinkat" | "fchmodat" | "faccessat" | "utimensat"
-        | "statx" | "execveat" | "inotify_add_watch" | "mount" => 1,
+        | "setxattr" | "umount2" | "stat64" | "lstat64" | "statfs64" | "truncate64" | "chown32"
+        | "lchown32" => 0,
+        "openat" | "mkdirat" | "mknodat" | "fchownat" | "newfstatat" | "fstatat64" | "unlinkat"
+        | "renameat" | "renameat2" | "linkat" | "readlinkat" | "fchmodat" | "faccessat"
+        | "utimensat" | "statx" | "execveat" | "inotify_add_watch" | "mount" => 1,
         "symlinkat" => 2,
         _ => return None,
     })
@@ -301,7 +302,7 @@ pub fn arity(name: &str) -> Option<usize> {
 }
 
 pub fn never_returns(name: &str) -> bool {
-    matches!(name, "exit" | "exit_group" | "rt_sigreturn")
+    matches!(name, "exit" | "exit_group" | "rt_sigreturn" | "sigreturn")
 }
 
 /// Where a thread stopped at a system call keeps what the call is about.
@@ -312,6 +313,102 @@ pub struct Frame {
     /// Whether the stop is on the way into the kernel, where that can be
     /// read off the registers.
     pub entering: Option<bool>,
+}
+
+/// The calls of a 32-bit ARM thread, which the kernel numbers differently
+/// and some of which it names differently: `mmap2`, `fstat64`, `getuid32`.
+pub mod narrow {
+    use ::syscalls::arm::Sysno;
+
+    use super::Frame;
+    use crate::regs;
+
+    /// Calls only this processor has, numbered apart from the rest.
+    const OWN: &[(u64, &str)] = &[
+        (0xf0001, "breakpoint"),
+        (0xf0002, "cacheflush"),
+        (0xf0003, "usr26"),
+        (0xf0004, "usr32"),
+        (0xf0005, "set_tls"),
+        (0xf0006, "get_tls"),
+    ];
+
+    pub fn name(nr: u64) -> String {
+        let own = OWN.iter().find(|(n, _)| *n == nr).map(|(_, name)| *name);
+        let known = usize::try_from(nr).ok().and_then(Sysno::new);
+        match own.or(known.map(|known| known.name())) {
+            Some(name) => name.to_string(),
+            None => format!("syscall_{nr}"),
+        }
+    }
+
+    pub fn number(name: &str) -> Option<u64> {
+        let own = OWN.iter().find(|(_, n)| *n == name).map(|(nr, _)| *nr);
+        own.or_else(|| name.parse::<Sysno>().ok().map(|known| known.id() as u64))
+    }
+
+    /// As [`super::arity`]. A 64-bit argument takes two registers here and
+    /// may leave one before it unused, so a call that has one is shown
+    /// with all six.
+    pub fn arity(name: &str) -> Option<usize> {
+        Some(match name {
+            "pread64"
+            | "pwrite64"
+            | "truncate64"
+            | "ftruncate64"
+            | "fallocate"
+            | "sync_file_range"
+            | "arm_sync_file_range"
+            | "fadvise64_64"
+            | "arm_fadvise64_64"
+            | "readahead"
+            | "preadv"
+            | "pwritev"
+            | "preadv2"
+            | "pwritev2" => return None,
+            "getuid32" | "geteuid32" | "getgid32" | "getegid32" => 0,
+            "setuid32" | "setgid32" | "set_tls" | "setfsuid32" | "setfsgid32" => 1,
+            "fstat64"
+            | "stat64"
+            | "lstat64"
+            | "ugetrlimit"
+            | "clock_gettime64"
+            | "clock_getres_time64"
+            | "setreuid32"
+            | "setregid32"
+            | "getgroups32"
+            | "setgroups32" => 2,
+            "fcntl64" | "setresuid32" | "setresgid32" | "getresuid32" | "getresgid32"
+            | "chown32" | "fchown32" | "lchown32" | "statfs64" | "fstatfs64" | "cacheflush" => 3,
+            "fstatat64"
+            | "rt_sigtimedwait_time64"
+            | "clock_nanosleep_time64"
+            | "utimensat_time64"
+            | "timerfd_settime64"
+            | "timer_settime64"
+            | "sendfile64" => 4,
+            "_llseek" | "ppoll_time64" | "_newselect" => 5,
+            "mmap2" | "futex_time64" | "pselect6_time64" => 6,
+            other => return super::arity(other),
+        })
+    }
+
+    /// Where a 32-bit thread stopped at a system call keeps what the call
+    /// is about: the number in `r7`, what it was handed in `r0` to `r5`.
+    pub fn frame(raw: &[u64; regs::WORDS]) -> Frame {
+        Frame {
+            nr: raw[7],
+            args: [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]],
+            // Half a word, with its sign.
+            ret: raw[0] as u32 as i32 as i64,
+            // The kernel marks the stop in r12: 0 going in, 1 coming out.
+            entering: match raw[12] {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -360,5 +457,28 @@ mod tests {
         assert_eq!(numbers.len(), before);
         assert_eq!(path_argument("openat"), Some(1));
         assert_eq!(path_argument("read"), None);
+    }
+
+    #[test]
+    fn a_32_bit_thread_has_calls_and_numbers_of_its_own() {
+        assert_eq!(narrow::name(322), "openat");
+        assert_eq!(narrow::name(192), "mmap2");
+        assert_eq!(narrow::number("mmap2"), Some(192));
+        assert_eq!(narrow::name(0xf0005), "set_tls");
+        assert_eq!(narrow::number("set_tls"), Some(0xf0005));
+        assert_eq!(narrow::name(99_999), "syscall_99999");
+        assert_eq!(narrow::number("no_such_call"), None);
+        assert_eq!(narrow::arity("mmap2"), Some(6));
+        assert_eq!(narrow::arity("openat"), Some(4));
+        // Its place in the file takes two registers after one left unused.
+        assert_eq!(narrow::arity("pread64"), None);
+
+        let mut raw = [0u64; regs::WORDS];
+        raw[..8].copy_from_slice(&[0xffff_fff3, 2, 3, 4, 5, 6, 0, 322]);
+        let frame = narrow::frame(&raw);
+        assert_eq!((frame.nr, frame.args[1], frame.ret), (322, 2, -13));
+        assert_eq!(frame.entering, Some(true));
+        raw[12] = 1;
+        assert_eq!(narrow::frame(&raw).entering, Some(false));
     }
 }

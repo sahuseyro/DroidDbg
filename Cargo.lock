@@ -267,6 +267,7 @@ dependencies = [
  "memchr",
  "object",
  "rustc-demangle",
+ "syscalls",
  "thiserror",
  "yaxpeax-arch",
  "yaxpeax-arm",

@@ -188,7 +188,12 @@ impl Conn {
         }
     }
 
-    fn decompile(&mut self, pid: i32, addr: u64) -> Result<(Reply, Vec<u8>), Fail> {
+    fn decompile(
+        &mut self,
+        pid: i32,
+        addr: u64,
+        mode: Option<CodeMode>,
+    ) -> Result<(Reply, Vec<u8>), Fail> {
         let hidden = self.hidden_code(pid);
         let memory = mem::ProcMem::open(pid, false)?;
         let mut process = self.symbols.process(pid)?;
@@ -225,7 +230,13 @@ impl Conn {
             &mut process,
             &threads,
             narrow,
-            addr,
+            pseudo::Asked {
+                addr,
+                mode: mode.map(|mode| match mode {
+                    CodeMode::Arm => arm32::Mode::Arm,
+                    CodeMode::Thumb => arm32::Mode::Thumb,
+                }),
+            },
         )
         .map_err(|why| Fail(ErrorCode::Internal, format!("cannot decompile: {why}")))?;
         Ok((
@@ -554,23 +565,6 @@ impl Conn {
         }
     }
 
-    /// Refuses what cannot be done to a 32-bit process yet, instead of
-    /// doing it wrongly: its registers and instructions are not those of
-    /// the 64-bit processes this debugger controls.
-    fn supported(&self, cmd: &Command) -> Result<(), Fail> {
-        let (pid, what) = match cmd {
-            Command::FindRefs { pid, .. } => (*pid, "searching its code for references"),
-            _ => return Ok(()),
-        };
-        if procfs::is_32bit(pid) {
-            return Err(Fail(
-                ErrorCode::BadRequest,
-                format!("process {pid} is 32-bit: {what} is not supported yet"),
-            ));
-        }
-        Ok(())
-    }
-
     /// Whether the 32-bit ARM code at `addr` in `pid` is Thumb: what a
     /// thread stopped right there runs, else what the symbol of its
     /// function says, else what the bytes look like.
@@ -611,7 +605,6 @@ impl Conn {
 
     fn dispatch(&mut self, cmd: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>), Fail> {
         self.permitted(&cmd)?;
-        self.supported(&cmd)?;
         let result = self.execute(cmd.clone(), payload);
         // A session whose process is gone is of no further use.
         if let Err(Fail(ErrorCode::NotAttached, why)) = &result {
@@ -846,7 +839,21 @@ impl Conn {
                 plain(Reply::Strings { strings, truncated })
             }
             Command::FindRefs { pid, addr, max } => {
-                let (found, truncated) = refs::find(pid, addr, max.clamp(1, MAX_LISTED) as usize)?;
+                let max = max.clamp(1, MAX_LISTED) as usize;
+                let (found, truncated) = match procfs::is_32bit(pid) {
+                    false => refs::find(pid, addr, max)?,
+                    true => {
+                        // An address in code is the same place whether a
+                        // pointer to it says Thumb or not.
+                        let code = self
+                            .symbols
+                            .process(pid)?
+                            .region_at(addr)
+                            .is_some_and(|region| region.perms.contains('x'));
+                        let addr = if code { addr & !1 } else { addr };
+                        refs::find_narrow(pid, addr, code, max, |at| self.is_thumb(pid, at))?
+                    }
+                };
                 let mut process = self.symbols.process(pid)?;
                 let refs = found
                     .into_iter()
@@ -907,7 +914,7 @@ impl Conn {
                 self.session(pid)?.trace_syscalls(enabled, only)?;
                 plain(Reply::Done {})
             }
-            Command::Decompile { pid, addr } => self.decompile(pid, addr),
+            Command::Decompile { pid, addr, mode } => self.decompile(pid, addr, mode),
             Command::Diagnostics { pid } => {
                 let followed = pid
                     .and_then(|pid| self.sessions.get(&pid))

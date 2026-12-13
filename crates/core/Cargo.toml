@@ -15,6 +15,7 @@ lzma-rs.workspace = true
 memchr.workspace = true
 object.workspace = true
 rustc-demangle.workspace = true
+syscalls = { version = "0.8", default-features = false, features = ["arm"] }
 thiserror.workspace = true
 yaxpeax-arch.workspace = true
 yaxpeax-arm.workspace = true

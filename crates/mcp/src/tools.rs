@@ -245,7 +245,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "decompile",
         about: "Read a function back as C: the whole function the address lies in, with the functions it calls named and the texts it uses shown. Far quicker to understand than disassemble; use that when the exact instructions or their addresses matter. The C is worked out from the machine code, so variable names and types are guesses, and where no symbol marks the function's start the address is taken for its first instruction. Needs no attach.",
-        params: &[PID, ("address", "string", ADDRESS, true)],
+        params: &[
+            PID,
+            ("address", "string", ADDRESS, true),
+            ("mode", "string", "Only for a 32-bit ARM process, and only where the C comes out as nonsense: arm or thumb, the encoding the function is in. Left out, the function's symbol says, then an odd address, which means thumb, then the look of its first bytes", false),
+        ],
     },
     Tool {
         name: "diagnostics",
@@ -385,6 +389,16 @@ fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
                 .map_err(|_| format!("not hex: {}", &digits[i..i + 2]))
         })
         .collect()
+}
+
+/// Which of 32-bit ARM's two encodings the assistant asked code be read as.
+fn code_mode(args: &Value) -> Result<Option<CodeMode>, String> {
+    match text(args, "mode") {
+        None => Ok(None),
+        Some("arm") => Ok(Some(CodeMode::Arm)),
+        Some("thumb") => Ok(Some(CodeMode::Thumb)),
+        Some(other) => Err(format!("mode must be arm or thumb, not {other}")),
+    }
 }
 
 fn symbol_label(symbol: &SymbolRef) -> String {
@@ -1232,13 +1246,7 @@ impl Server {
                 )
             }
         };
-        let mode = match text(args, "mode") {
-            None => None,
-            Some("arm") => Some(CodeMode::Arm),
-            Some("thumb") => Some(CodeMode::Thumb),
-            Some(other) => return Err(format!("mode must be arm or thumb, not {other}")),
-        };
-        self.listing(pid, addr, before, count, mode)
+        self.listing(pid, addr, before, count, code_mode(args)?)
     }
 
     fn find_symbols(&mut self, args: &Value) -> Outcome {
@@ -1869,7 +1877,11 @@ impl Server {
             entry,
             symbol,
             text,
-        } = self.ask(Command::Decompile { pid, addr })?
+        } = self.ask(Command::Decompile {
+            pid,
+            addr,
+            mode: code_mode(args)?,
+        })?
         else {
             return Err("unexpected reply".into());
         };
