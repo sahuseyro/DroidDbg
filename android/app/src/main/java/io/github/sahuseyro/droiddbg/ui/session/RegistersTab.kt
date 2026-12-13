@@ -19,6 +19,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +32,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,8 +46,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import io.github.sahuseyro.droiddbg.proto.Register
+import io.github.sahuseyro.droiddbg.proto.StopInfo
+import io.github.sahuseyro.droiddbg.proto.StopReason
 import io.github.sahuseyro.droiddbg.proto.SyscallRecord
+import io.github.sahuseyro.droiddbg.ui.ChoosableSignals
 import io.github.sahuseyro.droiddbg.ui.isSyscallError
+import io.github.sahuseyro.droiddbg.ui.signalMeaning
+import io.github.sahuseyro.droiddbg.ui.signalName
 import io.github.sahuseyro.droiddbg.ui.syscallArgs
 import io.github.sahuseyro.droiddbg.ui.syscallResult
 import io.github.sahuseyro.droiddbg.proto.Registers
@@ -150,9 +160,21 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
             if (register != null) RegisterEditor(vm, register) else PcCard(vm, registers)
         }
 
+        // A stop for a signal says which, and leaves what becomes of it to choose.
+        val stop = vm.lastStop
+        if (stop != null && stop.reason == StopReason.Signal) SignalCard(vm, stop)
+
+        // Five views side by side. Where the screen is too narrow for them
+        // the row scrolls, and brings the chosen one into sight.
+        val views = rememberScrollState()
+        LaunchedEffect(vm.threadView, views.maxValue) {
+            if (views.maxValue in 1 until Int.MAX_VALUE) {
+                views.animateScrollTo(views.maxValue * vm.threadView.ordinal / ThreadView.entries.lastIndex)
+            }
+        }
         Row(
-            Modifier.horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.horizontalScroll(views).padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             ThreadView.entries.forEach { view ->
                 Chip(
@@ -160,6 +182,7 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
                     detail = vm.frames.size.takeIf { view == ThreadView.Calls && it > 0 }?.toString(),
                     selected = view == vm.threadView,
                     onClick = { vm.threadView = view },
+                    horizontalPadding = 10.dp,
                 )
             }
         }
@@ -169,6 +192,89 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
             ThreadView.Calls -> CallStack(vm)
             ThreadView.Stack -> StackWords(vm, registers)
             ThreadView.Syscalls -> SyscallLog(vm)
+            ThreadView.Signals -> SignalChoice(vm)
+        }
+    }
+}
+
+/** The signal the process stopped for, what it says went wrong, and a way to keep it from the program. */
+@Composable
+private fun SignalCard(vm: SessionViewModel, stop: StopInfo) {
+    val dropped = vm.signalDropped
+    Card(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    signalName(stop.signal) + if (stop.tid != vm.selectedTid) " · thread ${stop.tid}" else "",
+                    style = Dbg.Data,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Dbg.Danger,
+                    maxLines = 1,
+                )
+                val told = listOfNotNull(
+                    signalMeaning(stop.signal),
+                    stop.addr?.let { "The address was ${it.hex()}" + (vm.locate(it)?.let { at -> ", ${at.label}." } ?: ".") },
+                    stop.sender?.let { if (it == vm.pid) "The program sent it to itself." else "Process $it sent it." },
+                )
+                if (told.isNotEmpty()) Text(told.joinToString(" "), style = Dbg.Caption, modifier = Modifier.padding(top = 2.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Button(
+                if (dropped) "Dropped" else "Drop",
+                onClick = vm::dropSignal,
+                style = ButtonStyle.Soft,
+                enabled = !dropped && !vm.busy,
+                height = 36.dp,
+            )
+        }
+        Text(
+            if (dropped) {
+                "The program runs on as if the signal had never been raised."
+            } else {
+                "The program is handed the signal when it runs again. Drop forgets it instead."
+            },
+            style = Dbg.Caption,
+            color = Dbg.TextFaint,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+    }
+}
+
+/** Which signals stop the process before the program gets them. */
+@Composable
+private fun SignalChoice(vm: SessionViewModel) {
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(104.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = DockClearance),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Column(Modifier.padding(bottom = 2.dp)) {
+                Text(
+                    "The process stops when it is sent one of the signals picked here, before the program gets it. " +
+                        "Any other goes straight to the program.",
+                    style = Dbg.Small,
+                )
+                Text(
+                    "SEGV is not picked to begin with: Android's own runtime raises it on purpose, again and again, " +
+                        "and handles it itself.",
+                    style = Dbg.Caption,
+                    color = Dbg.TextFaint,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        items(ChoosableSignals, key = { it }) { signal ->
+            Chip(
+                label = signalName(signal).removePrefix("SIG"),
+                detail = signal.toString(),
+                mono = true,
+                selected = signal in vm.stopsOn,
+                onClick = { vm.toggleSignal(signal) },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }

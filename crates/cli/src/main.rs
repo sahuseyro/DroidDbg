@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{Client, Command, ProtoError, Reply, DEFAULT_SOCKET};
 
 #[derive(Parser)]
@@ -50,15 +51,21 @@ enum Action {
     /// Search memory for a byte pattern
     Scan {
         pid: i32,
-        /// Pattern as hex bytes
-        #[arg(long, value_parser = parse_hex, conflicts_with = "text", required_unless_present = "text")]
-        hex: Option<Vec<u8>>,
+        /// Pattern as hex bytes; ?? leaves a byte open, as in "fd 7b ?? a9"
+        #[arg(long, value_parser = Signature::parse, conflicts_with = "text", required_unless_present = "text")]
+        hex: Option<Signature>,
         /// Pattern as UTF-8 text
         #[arg(long)]
         text: Option<String>,
         /// Only search writable memory
         #[arg(long)]
         writable: bool,
+        /// Only search from this address on
+        #[arg(long, value_parser = parse_u64)]
+        from: Option<u64>,
+        /// Only search up to this address
+        #[arg(long, value_parser = parse_u64)]
+        to: Option<u64>,
         #[arg(long, default_value_t = 1000)]
         max: u32,
     },
@@ -221,15 +228,32 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
             hex,
             text,
             writable,
+            from,
+            to,
             max,
         } => {
-            let pattern = hex.or(text.map(String::into_bytes)).unwrap_or_default();
-            let cmd = Command::Scan {
-                pid,
-                writable_only: writable,
-                max_matches: max,
+            let signature = hex
+                .or(text.map(|text| Signature::exact(text.as_bytes())))
+                .unwrap_or_else(|| Signature::exact(&[]));
+            // Plain bytes anywhere are asked for the way every daemon knows.
+            let found = if signature.is_exact() && from.is_none() && to.is_none() {
+                let cmd = Command::Scan {
+                    pid,
+                    writable_only: writable,
+                    max_matches: max,
+                };
+                client.call(cmd, &signature.pattern)?
+            } else {
+                let cmd = Command::FindSignature {
+                    pid,
+                    start: from,
+                    end: to,
+                    writable_only: writable,
+                    max_matches: max,
+                };
+                client.call(cmd, &signature.payload())?
             };
-            if let Reply::Matches { addrs, truncated } = client.call(cmd, &pattern)?.msg {
+            if let Reply::Matches { addrs, truncated } = found.msg {
                 for addr in &addrs {
                     println!("{addr:#018x}");
                 }

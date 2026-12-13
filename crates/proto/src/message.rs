@@ -36,6 +36,24 @@ pub enum Command {
         #[serde(default = "default_max_matches")]
         max_matches: u32,
     },
+    /// Searches for a signature: bytes of which some bits are left open,
+    /// so that code is found again where the addresses inside it have
+    /// changed. The frame payload holds the pattern and after it, as long
+    /// again, its mask: only the bits set in the mask count. At least one
+    /// byte of the mask must be `ff`. Replies like `scan`.
+    FindSignature {
+        pid: i32,
+        /// Only matches that lie wholly from here on,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<u64>,
+        /// and before here: one library, say. Left out, all memory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u64>,
+        #[serde(default)]
+        writable_only: bool,
+        #[serde(default = "default_max_matches")]
+        max_matches: u32,
+    },
     /// Attach to every thread of the process and stop it.
     Attach {
         pid: i32,

@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use droiddbg_core::debug::Session;
 use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
-use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
+use droiddbg_core::scan::{scan, scan_signature, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::{Process, Symbols};
 use droiddbg_core::{arm32, ehabi, mem, procfs, refs, regs, strings, unwind};
+use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{
     guard, read_frame, write_frame, BreakpointInfo, CodeMode, Command, ErrorCode, ErrorInfo, Event,
     Frame, Instruction, InstructionKind, ProtoError, Reference, Refers, Registers, Reply, Request,
@@ -683,6 +684,29 @@ impl Conn {
                     max_matches: max_matches as usize,
                 };
                 let found = scan(pid, payload, opts)?;
+                plain(Reply::Matches {
+                    addrs: found.addrs,
+                    truncated: found.truncated,
+                })
+            }
+            Command::FindSignature {
+                pid,
+                start,
+                end,
+                writable_only,
+                max_matches,
+            } => {
+                let signature = Signature::from_payload(payload)
+                    .map_err(|why| Fail(ErrorCode::BadRequest, why))?;
+                let within = match (start, end) {
+                    (None, None) => None,
+                    (from, to) => Some((from.unwrap_or(0), to.unwrap_or(u64::MAX))),
+                };
+                let opts = ScanOptions {
+                    writable_only,
+                    max_matches: max_matches.min(MAX_LISTED) as usize,
+                };
+                let found = scan_signature(pid, &signature.pattern, &signature.mask, within, opts)?;
                 plain(Reply::Matches {
                     addrs: found.addrs,
                     truncated: found.truncated,

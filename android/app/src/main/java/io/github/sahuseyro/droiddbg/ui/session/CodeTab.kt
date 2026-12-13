@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.proto.BreakRule
 import io.github.sahuseyro.droiddbg.proto.Instruction
 import io.github.sahuseyro.droiddbg.proto.InstructionKind
 import io.github.sahuseyro.droiddbg.proto.RefKind
@@ -78,6 +79,7 @@ import io.github.sahuseyro.droiddbg.ui.EmptyState
 import io.github.sahuseyro.droiddbg.ui.IconButton
 import io.github.sahuseyro.droiddbg.ui.Settle
 import io.github.sahuseyro.droiddbg.ui.TextInput
+import io.github.sahuseyro.droiddbg.ui.grouped
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.pressable
 import io.github.sahuseyro.droiddbg.ui.twoTone
@@ -233,9 +235,9 @@ private fun NoteLines(note: Note) {
     }
 }
 
-/** Where a label or a comment for one address is typed. */
+/** Where the name and the remark for one address are typed. */
 @Composable
-private fun NoteEditor(vm: SessionViewModel, addr: ULong, field: NoteField) {
+private fun NoteEditor(vm: SessionViewModel, addr: ULong) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -243,10 +245,10 @@ private fun NoteEditor(vm: SessionViewModel, addr: ULong, field: NoteField) {
             .clip(CardShape)
             .background(Dbg.Surface)
             .border(1.dp, Dbg.Line, CardShape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(field.title, style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
+            Text("Note", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
             Spacer(Modifier.width(8.dp))
             Text(
                 vm.locate(addr)?.label ?: addr.hex(),
@@ -256,32 +258,43 @@ private fun NoteEditor(vm: SessionViewModel, addr: ULong, field: NoteField) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            IconButton(Icons.Filled.Close, "Cancel", onClick = { vm.editNote(null) }, size = 36.dp, background = Color.Transparent)
         }
-        Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.padding(end = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             TextInput(
-                value = vm.noteInput,
-                onValueChange = { vm.noteInput = it },
-                placeholder = field.hint,
+                value = vm.noteLabel,
+                onValueChange = { vm.noteLabel = it },
+                placeholder = "a short name",
+                label = "Label",
                 mono = true,
-                imeAction = ImeAction.Done,
-                onSubmit = vm::submitNote,
+                imeAction = ImeAction.Next,
                 height = 44.dp,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.width(8.dp))
-            Button("Save", onClick = vm::submitNote, height = 44.dp)
-            Spacer(Modifier.width(4.dp))
-            IconButton(Icons.Filled.Close, "Cancel", onClick = { vm.editNote(null) }, size = 40.dp, background = Color.Transparent)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextInput(
+                    value = vm.noteComment,
+                    onValueChange = { vm.noteComment = it },
+                    placeholder = "what happens here",
+                    label = "Remark",
+                    mono = true,
+                    imeAction = ImeAction.Done,
+                    onSubmit = vm::submitNote,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Button("Save", onClick = vm::submitNote, height = 44.dp)
+            }
+            Text(
+                if (vm.noteAt(addr) == null) {
+                    "Kept with this program and shown again the next time it is opened."
+                } else {
+                    "Save one empty to remove it."
+                },
+                style = Dbg.Caption,
+            )
         }
-        Text(
-            if (vm.noteAt(addr)?.let { if (field == NoteField.Label) it.label else it.comment }.isNullOrEmpty()) {
-                "Kept with this program and shown again the next time it is opened."
-            } else {
-                "Save it empty to remove it."
-            },
-            style = Dbg.Caption,
-            modifier = Modifier.padding(top = 8.dp),
-        )
     }
 }
 
@@ -375,10 +388,17 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
 
     val pc = vm.registers?.pc?.takeIf { vm.target == TargetState.Stopped }
     Column(modifier.fillMaxSize().padding(bottom = DockClearance)) {
+        // A breakpoint's rule has the tab to itself while it is written:
+        // with the keyboard open there is room for little else.
+        val ruled = vm.ruleTarget
+        if (ruled != null) {
+            RuleEditor(vm, ruled, Modifier.weight(1f))
+            return@Column
+        }
         // A label or comment is typed up here, where the keyboard cannot cover it.
         val note = vm.noteTarget
         if (note != null) {
-            NoteEditor(vm, note.first, note.second)
+            NoteEditor(vm, note)
         } else Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -407,7 +427,8 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
         }
 
         AnimatedVisibility(
-            visible = vm.breakpoints.isNotEmpty() || vm.watchpoints.isNotEmpty(),
+            // What a breakpoint noted stays to be read after the breakpoint has gone.
+            visible = vm.breakpoints.isNotEmpty() || vm.watchpoints.isNotEmpty() || vm.arrivalCount > 0,
             enter = fadeIn(tween(200)) + expandVertically(tween(260, easing = Settle)),
             exit = fadeOut(tween(120)) + shrinkVertically(tween(200)),
         ) {
@@ -418,6 +439,7 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
         val references = vm.references
         val pseudocode = vm.pseudocode
         when {
+            vm.traceOpen -> TraceLog(vm, Modifier.weight(1f))
             pseudocode != null -> PseudocodeView(vm, pseudocode, Modifier.weight(1f))
             vm.decompiling -> EmptyState(
                 "Reading the function as C",
@@ -447,8 +469,31 @@ private fun BreakpointStrip(vm: SessionViewModel) {
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // What the breakpoints noted, as soon as one can note anything.
+        if (vm.arrivalCount > 0 || vm.breakInfo.values.any { !it.rule.isPlain }) {
+            item(key = "trace") {
+                val shape = RoundedCornerShape(15.dp)
+                Row(
+                    Modifier
+                        .height(30.dp)
+                        .clip(shape)
+                        .background(if (vm.traceOpen) Dbg.Raised else Color.Transparent)
+                        .border(1.dp, Dbg.CopperDim, shape)
+                        .pressable { if (vm.traceOpen) vm.closeTrace() else vm.openTrace() }
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Trace", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.CopperLight, maxLines = 1)
+                    if (vm.arrivalCount > 0) {
+                        Spacer(Modifier.width(7.dp))
+                        Text(grouped(vm.arrivalCount), style = Dbg.DataSmall, maxLines = 1)
+                    }
+                }
+            }
+        }
         items(vm.breakpoints, key = { it.toLong() }) { addr ->
             val shape = RoundedCornerShape(15.dp)
+            val rule = vm.ruleAt(addr)
             Row(
                 Modifier
                     .height(30.dp)
@@ -458,14 +503,15 @@ private fun BreakpointStrip(vm: SessionViewModel) {
                     .padding(start = 10.dp, end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(Dbg.Code))
+                BreakMarker(rule)
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    vm.labelAt(addr) ?: vm.names[addr]?.label ?: vm.locate(addr)?.label ?: addr.hex(),
-                    style = Dbg.DataSmall,
-                    color = Dbg.Text,
-                    maxLines = 1,
-                )
+                Text(vm.placeName(addr), style = Dbg.DataSmall, color = Dbg.Text, maxLines = 1)
+                // How often one with a rule has been reached says whether the rule is right.
+                val count = vm.reached[addr] ?: 0L
+                if (rule?.isPlain == false && count > 0) {
+                    Spacer(Modifier.width(7.dp))
+                    Text(grouped(count), style = Dbg.DataTiny, maxLines = 1)
+                }
             }
         }
         // Watchpoints stop the program too; theirs is a place in memory.
@@ -560,7 +606,7 @@ private fun Listing(vm: SessionViewModel, pc: ULong?, modifier: Modifier) {
                         },
                         targetLabel = line.insn.target?.let(vm::labelAt),
                         atPc = line.addr == pc,
-                        breakpoint = line.addr in vm.breakpoints,
+                        rule = vm.ruleAt(line.addr),
                         selected = line.addr == vm.codeSelected,
                         onSelect = { vm.codeSelected = if (vm.codeSelected == line.addr) null else line.addr },
                         onToggleBreakpoint = { vm.toggleBreakpoint(line.addr) },
@@ -703,7 +749,8 @@ private fun CodeRow(
     place: String?,
     targetLabel: String?,
     atPc: Boolean,
-    breakpoint: Boolean,
+    /** What the breakpoint on this line does, if it has one. */
+    rule: BreakRule?,
     selected: Boolean,
     onSelect: () -> Unit,
     onToggleBreakpoint: () -> Unit,
@@ -729,7 +776,7 @@ private fun CodeRow(
             .clickable(onClick = onSelect),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Gutter(atPc, breakpoint, onToggleBreakpoint)
+        Gutter(atPc, rule, onToggleBreakpoint)
         Text(addressText(line.addr), style = Dbg.DataSmall, maxLines = 1)
         Spacer(Modifier.width(12.dp))
         Text(
@@ -750,10 +797,20 @@ private fun addressText(addr: ULong): AnnotatedString = buildAnnotatedString {
     withStyle(SpanStyle(color = Dbg.Address)) { append(digits.substring(split)) }
 }
 
-/** The margin of a line: its breakpoint, and the pc's arrow. Tapping it sets or clears the breakpoint. */
+/**
+ * The margin of a line: its breakpoint, and the pc's arrow. Tapping it sets
+ * or clears the breakpoint. One that stops is round, one that notes the
+ * arrival and runs on a diamond, and one that waits for something to hold
+ * has a hollow middle.
+ */
 @Composable
-private fun Gutter(atPc: Boolean, breakpoint: Boolean, onToggle: () -> Unit) {
-    val dot by animateFloatAsState(if (breakpoint) 1f else 0f, tween(180, easing = Settle), label = "breakpoint")
+private fun Gutter(atPc: Boolean, rule: BreakRule?, onToggle: () -> Unit) {
+    val dot by animateFloatAsState(if (rule != null) 1f else 0f, tween(180, easing = Settle), label = "breakpoint")
+    // The mark keeps its shape while it shrinks away.
+    val last = remember { arrayOfNulls<BreakRule>(1) }
+    if (rule != null) last[0] = rule
+    val traces = last[0]?.log == true
+    val waits = last[0]?.condition?.isNotEmpty() == true
     Box(
         Modifier
             .width(GutterWidth)
@@ -762,8 +819,21 @@ private fun Gutter(atPc: Boolean, breakpoint: Boolean, onToggle: () -> Unit) {
             .drawBehind {
                 val centre = Offset(size.width / 2 + 1.dp.toPx(), size.height / 2)
                 if (dot > 0f) {
-                    drawCircle(Dbg.Code.copy(alpha = 0.22f * dot), radius = 9.dp.toPx() * dot, center = centre)
-                    drawCircle(Dbg.Code, radius = 5.dp.toPx() * dot, center = centre)
+                    if (traces) {
+                        fun diamond(reach: Float) = Path().apply {
+                            moveTo(centre.x, centre.y - reach)
+                            lineTo(centre.x + reach, centre.y)
+                            lineTo(centre.x, centre.y + reach)
+                            lineTo(centre.x - reach, centre.y)
+                            close()
+                        }
+                        drawPath(diamond(10.dp.toPx() * dot), Dbg.Code.copy(alpha = 0.22f * dot))
+                        drawPath(diamond(6.dp.toPx() * dot), Dbg.Code)
+                    } else {
+                        drawCircle(Dbg.Code.copy(alpha = 0.22f * dot), radius = 9.dp.toPx() * dot, center = centre)
+                        drawCircle(Dbg.Code, radius = 5.dp.toPx() * dot, center = centre)
+                    }
+                    if (waits && !atPc) drawCircle(Dbg.Ink, radius = 1.8.dp.toPx() * dot, center = centre)
                 } else {
                     // A faint ring shows where a breakpoint would go.
                     drawCircle(Dbg.Line, radius = 3.dp.toPx(), center = centre, style = Stroke(1.dp.toPx()))
@@ -786,7 +856,7 @@ private fun Gutter(atPc: Boolean, breakpoint: Boolean, onToggle: () -> Unit) {
 private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
     val insn = line.insn
     val stopped = vm.target == TargetState.Stopped
-    val hasBreakpoint = line.addr in vm.breakpoints
+    val rule = vm.ruleAt(line.addr)
     // A branch leads to its target; a pointer to code leads where it points,
     // which is how calls into other libraries are made.
     val follow = insn.directTarget
@@ -836,11 +906,52 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
             )
             null -> {}
         }
+        // What the breakpoint on this line does, and how often it has been reached.
+        if (rule != null) {
+            Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                BreakMarker(rule)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    rule.summary(),
+                    style = Dbg.DataSmall,
+                    color = Dbg.Text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                val count = vm.reached[line.addr] ?: 0L
+                if (count > 0) {
+                    Spacer(Modifier.width(10.dp))
+                    Text("${grouped(count)}×", style = Dbg.DataTiny, maxLines = 1)
+                }
+            }
+            val info = vm.breakInfo[line.addr]
+            if (info != null && info.failed > 0) {
+                Text(
+                    "Its condition could not be worked out ${grouped(info.failed)}× and those arrivals were let by" +
+                        (info.failure?.let { ": $it" } ?: "."),
+                    style = Dbg.Caption,
+                    color = Dbg.Danger,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
         Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                if (hasBreakpoint) "Clear" else "Break",
+                if (rule != null) "Clear" else "Break",
                 onClick = { vm.toggleBreakpoint(line.addr) },
-                style = if (hasBreakpoint) ButtonStyle.Soft else ButtonStyle.Light,
+                style = if (rule != null) ButtonStyle.Soft else ButtonStyle.Light,
+                height = 36.dp,
+                modifier = Modifier.weight(1f),
+            )
+            // A breakpoint that notes each arrival and lets the program run
+            // on; for one that is set, whatever it is to do instead.
+            Button(
+                if (rule != null) "Edit" else "Trace",
+                onClick = { vm.editRule(line.addr, trace = true) },
+                style = ButtonStyle.Soft,
                 height = 36.dp,
                 modifier = Modifier.weight(1f),
             )
@@ -860,36 +971,29 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 height = 36.dp,
                 modifier = Modifier.weight(1.1f),
             )
+        }
+        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 "Hex",
                 onClick = { vm.goTo(if (insn.branches) line.addr else insn.target ?: line.addr) },
                 style = ButtonStyle.Soft,
                 height = 36.dp,
-                modifier = Modifier.weight(0.8f),
+                modifier = Modifier.weight(1f),
             )
-        }
-        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 "Refs",
                 onClick = { vm.findReferences(line.addr) },
                 style = ButtonStyle.Soft,
                 enabled = !vm.referencesLoading,
                 height = 36.dp,
-                modifier = Modifier.weight(0.8f),
-            )
-            Button(
-                "Label",
-                onClick = { vm.editNote(line.addr, NoteField.Label) },
-                style = ButtonStyle.Soft,
-                height = 36.dp,
-                modifier = Modifier.weight(0.9f),
+                modifier = Modifier.weight(1f),
             )
             Button(
                 "Note",
-                onClick = { vm.editNote(line.addr, NoteField.Comment) },
+                onClick = { vm.editNote(line.addr) },
                 style = ButtonStyle.Soft,
                 height = 36.dp,
-                modifier = Modifier.weight(0.9f),
+                modifier = Modifier.weight(1f),
             )
             Button(
                 "As C",
@@ -897,7 +1001,7 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 style = ButtonStyle.Soft,
                 enabled = !vm.decompiling,
                 height = 36.dp,
-                modifier = Modifier.weight(0.9f),
+                modifier = Modifier.weight(1f),
             )
         }
     }

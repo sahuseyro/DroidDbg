@@ -11,7 +11,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.sahuseyro.droiddbg.proto.Answer
+import io.github.sahuseyro.droiddbg.proto.BreakRule
+import io.github.sahuseyro.droiddbg.proto.BreakpointInfo
+import io.github.sahuseyro.droiddbg.proto.Captured
 import io.github.sahuseyro.droiddbg.proto.FoundString
+import io.github.sahuseyro.droiddbg.proto.HitRecord
 import io.github.sahuseyro.droiddbg.proto.RefKind
 import io.github.sahuseyro.droiddbg.proto.Reference
 import io.github.sahuseyro.droiddbg.proto.ScanFilter
@@ -45,10 +49,13 @@ import io.github.sahuseyro.droiddbg.ui.AddressBook
 import io.github.sahuseyro.droiddbg.ui.Location
 import io.github.sahuseyro.droiddbg.ui.Module
 import io.github.sahuseyro.droiddbg.ui.PatternKind
+import io.github.sahuseyro.droiddbg.ui.Signature
 import io.github.sahuseyro.droiddbg.ui.groupModules
+import io.github.sahuseyro.droiddbg.ui.parseSignature
 import io.github.sahuseyro.droiddbg.ui.encodePattern
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.parseAddress
+import io.github.sahuseyro.droiddbg.ui.splitExpressions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.IOException
@@ -59,10 +66,28 @@ enum class SessionTab(val label: String) {
     Maps("Map"), Code("Code"), Memory("Memory"), Registers("Thread"), Search("Search")
 }
 
-/** What the thread tab shows of the selected thread. */
+/** What the thread tab shows of the selected thread, or of the process it is in. */
 enum class ThreadView(val label: String) {
-    Registers("Registers"), Calls("Calls"), Stack("Stack"), Syscalls("Syscalls")
+    Registers("Registers"), Calls("Calls"), Stack("Stack"), Syscalls("Syscalls"), Signals("Signals")
 }
+
+/**
+ * One arrival at a breakpoint that notes them: what its expressions came
+ * to and, where it asks for that too, what the call returned.
+ */
+data class Arrival(
+    val addr: ULong,
+    val tid: Int,
+    /** Which of the breakpoint's arrivals this is, the first being 1. */
+    val count: Long,
+    val values: List<Captured>,
+    /** The expressions [values] are of, one each, where they are known. */
+    val names: List<String>,
+    /** The breakpoint notes returns as well; [ret] holds this one's once it has [returned]. */
+    val awaitsReturn: Boolean,
+    val returned: Boolean = false,
+    val ret: ULong = 0u,
+)
 
 /** What the search tab looks for. */
 enum class SearchMode(val label: String) {
@@ -103,12 +128,6 @@ class PatchEntry(val addr: ULong, val original: ByteArray, val current: ByteArra
 @Serializable
 data class Note(val label: String = "", val comment: String = "") {
     val isEmpty: Boolean get() = label.isEmpty() && comment.isEmpty()
-}
-
-/** Which half of a [Note] is being typed. */
-enum class NoteField(val title: String, val hint: String) {
-    Label("Label", "a short name"),
-    Comment("Comment", "what happens here"),
 }
 
 /** One 8-byte slot of a thread's stack. */
@@ -223,6 +242,52 @@ class SessionViewModel(
         private set
     var breakpoints by mutableStateOf<List<ULong>>(emptyList())
         private set
+    /** What each breakpoint does, by its address; one that only stops has a plain rule. */
+    var breakInfo by mutableStateOf<Map<ULong, BreakpointInfo>>(emptyMap())
+        private set
+    /** How many arrivals each breakpoint has counted, kept up as they are noted. */
+    val reached = mutableStateMapOf<ULong, Long>()
+
+    // A breakpoint's rule, while it is being written.
+    /** The address whose breakpoint is being given a rule. */
+    var ruleTarget by mutableStateOf<ULong?>(null)
+        private set
+    /** Note the arrival and run on, instead of stopping. */
+    var ruleTraces by mutableStateOf(false)
+    var ruleCondition by mutableStateOf("")
+    /** The expressions to note, as typed: separated by commas. */
+    var ruleCapture by mutableStateOf("")
+    var ruleReturns by mutableStateOf(false)
+    var ruleSkip by mutableStateOf("")
+    var ruleLimit by mutableStateOf("")
+    /** Why the daemon would not take the rule as written. */
+    var ruleError by mutableStateOf<String?>(null)
+        private set
+    var ruleSaving by mutableStateOf(false)
+        private set
+
+    // What breakpoints noted
+    /** The newest arrivals, oldest first. */
+    val arrivals = mutableStateListOf<Arrival>()
+    /** Arrivals noted since the list was last cleared, including those no longer kept. */
+    var arrivalCount by mutableLongStateOf(0L)
+        private set
+    /** The list of arrivals is open over the listing. */
+    var traceOpen by mutableStateOf(false)
+        private set
+    /** Counts every arrival ever listed, so that each has a number of its own. */
+    private var arrivalSerial = 0L
+    /** Arrivals whose return is still to come, by breakpoint and count, with their number. */
+    private val awaited = HashMap<Pair<ULong, Long>, Long>()
+
+    // Signals
+    /** The signals the target is stopped for; any other goes straight to the program. */
+    var stopsOn by mutableStateOf<List<Int>>(emptyList())
+        private set
+    /** The stop whose signal was dropped: the program is not handed it. */
+    private var droppedStop by mutableStateOf<StopInfo?>(null)
+    val signalDropped: Boolean get() = droppedStop != null && droppedStop === lastStop
+
     /** Symbols of addresses shown outside the listing; null where none is known. */
     val names = mutableStateMapOf<ULong, SymbolRef?>()
     private var codeEpoch = 0
@@ -246,10 +311,11 @@ class SessionViewModel(
 
     // Labels and comments, by where in its file an address is.
     val notes = mutableStateMapOf<String, Note>()
-    /** The address whose note is being typed, and which half of it. */
-    var noteTarget by mutableStateOf<Pair<ULong, NoteField>?>(null)
+    /** The address whose note is being typed. */
+    var noteTarget by mutableStateOf<ULong?>(null)
         private set
-    var noteInput by mutableStateOf("")
+    var noteLabel by mutableStateOf("")
+    var noteComment by mutableStateOf("")
 
     // Patches
     /** The changes still in place, while their list is open. */
@@ -273,7 +339,10 @@ class SessionViewModel(
     var numberKind by mutableStateOf(PatternKind.Int32)
     var valueSearch by mutableStateOf<ValueSearch?>(null)
         private set
-    /** Part of a file's name: the memory a string search covers. Empty is all. */
+    /**
+     * Part of a file's name: the memory a search for bytes, a text or
+     * strings is kept to. Empty is all of it.
+     */
     var stringsModule by mutableStateOf("")
     var strings by mutableStateOf<List<FoundString>?>(null)
         private set
@@ -289,8 +358,8 @@ class SessionViewModel(
         private set
     var searchError by mutableStateOf<String?>(null)
         private set
-    /** The bytes the last search looked for: what every hit holds. */
-    var searchPattern by mutableStateOf<ByteArray?>(null)
+    /** What the last search looked for: what every hit holds. */
+    var searchPattern by mutableStateOf<Signature?>(null)
         private set
     var searchMillis by mutableStateOf(0L)
         private set
@@ -360,6 +429,48 @@ class SessionViewModel(
                 calls.addAll(event.calls.takeLast(MAX_CALLS))
                 if (calls.size > MAX_CALLS) calls.removeRange(0, calls.size - MAX_CALLS)
             }
+            is Event.Hits -> noteArrivals(event.hits)
+        }
+    }
+
+    /** Files what breakpoints noted: arrivals in their order, each return with its arrival. */
+    private fun noteArrivals(records: List<HitRecord>) {
+        // The number of the oldest arrival still listed; those of this batch
+        // come after the listed ones and are added in one go at the end.
+        val oldest = arrivalSerial - arrivals.size
+        val fresh = ArrayList<Arrival>()
+        for (record in records) {
+            val key = record.addr to record.count
+            val ret = record.ret
+            if (ret != null) {
+                val index = ((awaited.remove(key) ?: continue) - oldest).toInt()
+                when {
+                    index < 0 -> {} // Its arrival is no longer kept.
+                    index < arrivals.size -> arrivals[index] = arrivals[index].copy(returned = true, ret = ret)
+                    else -> (index - arrivals.size).let { fresh[it] = fresh[it].copy(returned = true, ret = ret) }
+                }
+                continue
+            }
+            val rule = breakInfo[record.addr]?.rule
+            val awaits = rule?.returns == true
+            if (awaits) awaited[key] = arrivalSerial
+            val names = rule?.capture?.takeIf { it.size == record.values.size }.orEmpty()
+            fresh += Arrival(record.addr, record.tid, record.count, record.values, names, awaits)
+            arrivalSerial++
+            reached[record.addr] = record.count
+            if (record.last) {
+                // It was to act so many times and has: the daemon took it out.
+                breakpoints = breakpoints - record.addr
+                breakInfo = breakInfo - record.addr
+            }
+        }
+        arrivalCount += fresh.size
+        arrivals.addAll(fresh)
+        if (arrivals.size > MAX_ARRIVALS) arrivals.removeRange(0, arrivals.size - MAX_ARRIVALS)
+        // A call that never returns would be waited for without end.
+        if (awaited.size > MAX_ARRIVALS) {
+            val kept = arrivalSerial - arrivals.size
+            awaited.values.removeAll { it < kept }
         }
     }
 
@@ -368,6 +479,10 @@ class SessionViewModel(
         threads = emptyList()
         registers = null
         breakpoints = emptyList()
+        breakInfo = emptyMap()
+        reached.clear()
+        awaited.clear()
+        ruleTarget = null
         watchpoints = emptyList()
         frames = emptyList()
         stackWords = emptyList()
@@ -417,6 +532,7 @@ class SessionViewModel(
         threads = client.request<Reply.Threads>(Command.Threads(pid)).threads
         selectedTid = threads.firstOrNull { it.tid == pid }?.tid ?: threads.firstOrNull()?.tid
         stepsSinceStop = 0
+        stopsOn = client.request<Reply.Signals>(Command.Signals(pid)).stop
         afterStop()
     }
 
@@ -497,6 +613,8 @@ class SessionViewModel(
         refreshMemory()
         registers?.pc?.let { showCode(it) }
         loadStack()
+        // What a rule has counted moved on while the target ran.
+        if (breakInfo.values.any { !it.rule.isPlain }) refreshBreakpoints()
     }
 
     /** Reads the selected thread's call stack and the top of its stack. */
@@ -586,9 +704,145 @@ class SessionViewModel(
         viewModelScope.launch {
             guarded {
                 val change = if (addr in breakpoints) Command.RemoveBreakpoint(pid, addr) else Command.SetBreakpoint(pid, addr)
-                breakpoints = client.request<Reply.Breakpoints>(change).addrs
+                useBreakpoints(client.request<Reply.Breakpoints>(change))
                 name(breakpoints)
             }
+        }
+    }
+
+    private fun useBreakpoints(reply: Reply.Breakpoints) {
+        breakpoints = reply.addrs
+        breakInfo = reply.details.associateBy { it.addr }
+        reached.keys.retainAll(reply.addrs.toSet())
+        reply.details.forEach { reached[it.addr] = it.hits }
+    }
+
+    /** Asks what the breakpoints have counted by now. */
+    private suspend fun refreshBreakpoints() {
+        if (!attached) return
+        // The tallies are an extra: failing to get them must not fail the caller.
+        try {
+            useBreakpoints(client.request<Reply.Breakpoints>(Command.Breakpoints(pid)))
+        } catch (e: DaemonException) {
+            return
+        }
+    }
+
+    // ---- Breakpoint rules ----
+
+    /** What the breakpoint at [addr] does, if there is one. */
+    fun ruleAt(addr: ULong): BreakRule? = if (addr in breakpoints) breakInfo[addr]?.rule ?: BreakRule.Plain else null
+
+    /**
+     * Opens the editor for the rule of the breakpoint at [addr], which need
+     * not be set yet, or closes it. [trace] says what a new one starts as.
+     */
+    fun editRule(addr: ULong?, trace: Boolean = false) {
+        ruleTarget = addr
+        ruleError = null
+        if (addr == null) return
+        if (!attached) {
+            ruleTarget = null
+            notice = "Attach to the process to use breakpoints."
+            return
+        }
+        val rule = ruleAt(addr)
+        ruleTraces = rule?.log ?: trace
+        ruleCondition = rule?.condition ?: ""
+        ruleCapture = rule?.capture?.joinToString(", ") ?: ""
+        ruleReturns = rule?.returns ?: false
+        ruleSkip = rule?.skip?.takeIf { it > 0 }?.toString() ?: ""
+        ruleLimit = rule?.limit?.takeIf { it > 0 }?.toString() ?: ""
+        tab = SessionTab.Code
+    }
+
+    /** Sets the breakpoint being edited with the rule as it is written. */
+    fun submitRule() {
+        val addr = ruleTarget ?: return
+        if (ruleSaving) return
+        fun count(text: String, what: String): Int? {
+            val typed = text.trim()
+            val number = if (typed.isEmpty()) 0 else typed.toIntOrNull()?.takeIf { it >= 0 }
+            if (number == null) ruleError = "$what is a number of arrivals, like 2."
+            return number
+        }
+        val skip = count(ruleSkip, "Skip") ?: return
+        val limit = count(ruleLimit, "Times") ?: return
+        val rule = BreakRule(
+            condition = ruleCondition.trim(),
+            skip = skip,
+            limit = limit,
+            log = ruleTraces,
+            capture = splitExpressions(ruleCapture),
+            // Only a breakpoint that runs on can wait for the return.
+            returns = ruleTraces && ruleReturns,
+        )
+        ruleSaving = true
+        ruleError = null
+        viewModelScope.launch {
+            try {
+                useBreakpoints(client.request<Reply.Breakpoints>(Command.SetBreakpoint(pid, addr, rule)))
+                ruleTarget = null
+                name(breakpoints)
+            } catch (e: DaemonException) {
+                // What is wrong with an expression is said where it was typed.
+                if (e.code == ErrorCodes.NOT_ATTACHED || e.code == ErrorCodes.NO_SUCH_PROCESS) {
+                    ruleTarget = null
+                    guarded { throw e }
+                } else {
+                    ruleError = e.message?.replaceFirstChar(Char::uppercaseChar)
+                }
+            } catch (e: IOException) {
+                notice = "Lost the connection to the daemon."
+            }
+            ruleSaving = false
+        }
+    }
+
+    // ---- What breakpoints noted ----
+
+    /** Opens the list of arrivals over the listing. */
+    fun openTrace() {
+        traceOpen = true
+        pseudocode = null
+        references = null
+        symbolHits = null
+        tab = SessionTab.Code
+        viewModelScope.launch { refreshBreakpoints() }
+    }
+
+    fun closeTrace() {
+        traceOpen = false
+    }
+
+    fun clearTrace() {
+        arrivals.clear()
+        awaited.clear()
+        arrivalCount = 0
+    }
+
+    // ---- Signals ----
+
+    /** Has the target stopped for [signal] from now on, or no longer. */
+    fun toggleSignal(signal: Int) {
+        if (!attached) {
+            notice = "Attach to the process to choose its signals."
+            return
+        }
+        viewModelScope.launch {
+            guarded {
+                val wanted = if (signal in stopsOn) stopsOn - signal else stopsOn + signal
+                stopsOn = client.request<Reply.Signals>(Command.Signals(pid, wanted)).stop
+            }
+        }
+    }
+
+    /** Forgets the signal the target stopped for, so that the program never gets it. */
+    fun dropSignal() {
+        val stop = lastStop ?: return
+        command {
+            client.request<Reply.Done>(Command.DropSignal(pid))
+            droppedStop = stop
         }
     }
 
@@ -647,8 +901,11 @@ class SessionViewModel(
     /** Opens the listing at [addr] and selects that instruction. */
     fun openCode(addr: ULong) {
         tab = SessionTab.Code
+        // Whatever lies over the listing gives way to it.
         symbolHits = null
         pseudocode = null
+        references = null
+        traceOpen = false
         codeSelected = addr
         showCode(addr)
     }
@@ -952,20 +1209,80 @@ class SessionViewModel(
         }
     }
 
+    /** The regions a search covers: those of the files named, or all; of those, only the writable if asked. */
+    private fun searchedRegions(writableOnly: Boolean): List<MapRegion> {
+        val needle = stringsModule.trim()
+        return regions.filter {
+            it.readable && !it.path.startsWith("[v") && (!writableOnly || it.writable) &&
+                (needle.isEmpty() || it.path.contains(needle, ignoreCase = true))
+        }
+    }
+
     private fun scanFor(kind: PatternKind) {
-        val pattern = encodePattern(kind, searchInput)
-        if (pattern == null) {
-            searchError = if (kind == PatternKind.Hex) "Hex bytes come in pairs of digits, like de ad be ef." else "Type the text to look for."
+        val signature = when (kind) {
+            PatternKind.Hex -> parseSignature(searchInput)
+            else -> encodePattern(kind, searchInput)?.let(::Signature)
+        }
+        if (signature == null) {
+            searchError = if (kind == PatternKind.Hex) {
+                "Hex bytes come in pairs of digits, like de ad be ef, with ?? for a byte that may be anything."
+            } else {
+                "Type the text to look for."
+            }
             return
         }
+        if (!signature.anchored) {
+            searchError = "At least one byte must be given whole: with every byte open there is nothing to look for."
+            return
+        }
+        val module = stringsModule.trim()
         searchJob {
-            val found = client.request<Reply.Matches>(
-                Command.Scan(pid, writableOnly = searchWritableOnly, maxMatches = MAX_MATCHES),
-                pattern,
-            )
-            searchPattern = pattern
-            searchHits = found.addrs.map { SearchHit(it, regionAt(it)) }
-            searchTruncated = found.truncated
+            val found = ArrayList<ULong>()
+            var more = false
+            if (module.isEmpty() && signature.exact) {
+                val reply = client.request<Reply.Matches>(
+                    Command.Scan(pid, writableOnly = searchWritableOnly, maxMatches = MAX_MATCHES),
+                    signature.pattern,
+                )
+                found += reply.addrs
+                more = reply.truncated
+            } else {
+                // All of memory, or each stretch the named files are mapped at.
+                val ranges: List<Pair<ULong, ULong>?> = if (module.isEmpty()) {
+                    listOf(null)
+                } else {
+                    val stretches = ArrayList<Pair<ULong, ULong>>()
+                    for (region in searchedRegions(searchWritableOnly)) {
+                        val last = stretches.lastOrNull()
+                        if (last != null && last.second == region.start) {
+                            stretches[stretches.lastIndex] = last.first to region.end
+                        } else {
+                            stretches += region.start to region.end
+                        }
+                    }
+                    if (stretches.isEmpty()) {
+                        val what = if (searchWritableOnly) "writable memory" else "memory"
+                        throw DaemonException("bad_request", "No loaded file with \"$module\" in its name has $what to search.")
+                    }
+                    stretches
+                }
+                for (range in ranges) {
+                    val room = MAX_MATCHES - found.size
+                    if (room <= 0) {
+                        more = true
+                        break
+                    }
+                    val reply = client.request<Reply.Matches>(
+                        Command.FindSignature(pid, range?.first, range?.second, searchWritableOnly, room),
+                        signature.payload,
+                    )
+                    found += reply.addrs
+                    more = more || reply.truncated
+                }
+            }
+            searchPattern = signature
+            searchHits = found.map { SearchHit(it, regionAt(it)) }
+            searchTruncated = more
         }
     }
 
@@ -1027,17 +1344,11 @@ class SessionViewModel(
 
     // ---- Strings ----
 
-    /** The regions a string search covers: those of the files named, or all. */
-    private fun stringRegions(): List<MapRegion> {
-        val needle = stringsModule.trim()
-        return regions.filter { it.readable && !it.path.startsWith("[v") && (needle.isEmpty() || it.path.contains(needle, ignoreCase = true)) }
-    }
-
     /** Lists the strings in the chosen memory that contain the text typed. */
     private fun findStrings() {
         val query = searchInput.trim()
         searchJob {
-            val covered = stringRegions()
+            val covered = searchedRegions(writableOnly = false)
             if (covered.isEmpty()) throw DaemonException("bad_request", "No loaded file has \"${stringsModule.trim()}\" in its name.")
             val found = ArrayList<FoundString>()
             var more = false
@@ -1066,10 +1377,11 @@ class SessionViewModel(
     /** The regions a search covers with the current settings, and their size. */
     val searchScope: Pair<Int, ULong>
         get() {
-            val covered = if (searchMode == SearchMode.Strings) {
-                stringRegions()
-            } else {
-                regions.filter { it.readable && (!searchWritableOnly || it.writable) }
+            val covered = when (searchMode) {
+                SearchMode.Strings -> searchedRegions(writableOnly = false)
+                SearchMode.Hex, SearchMode.Text -> searchedRegions(searchWritableOnly)
+                // A number is looked for wherever it may be kept.
+                SearchMode.Number -> regions.filter { it.readable && (!searchWritableOnly || it.writable) }
             }
             return covered.size to covered.fold(0uL) { sum, r -> sum + r.size }
         }
@@ -1219,20 +1531,19 @@ class SessionViewModel(
     /** The user's own name for [addr], if they gave it one. */
     fun labelAt(addr: ULong): String? = noteAt(addr)?.label?.ifEmpty { null }
 
-    /** Opens the editor for one half of the note at [addr], or closes it. */
-    fun editNote(addr: ULong?, field: NoteField = NoteField.Label) {
-        noteTarget = addr?.let { it to field }
+    /** Opens the editor for the note at [addr], or closes it. */
+    fun editNote(addr: ULong?) {
+        noteTarget = addr
         val note = addr?.let(::noteAt)
-        noteInput = (if (field == NoteField.Label) note?.label else note?.comment) ?: ""
+        noteLabel = note?.label ?: ""
+        noteComment = note?.comment ?: ""
     }
 
-    /** Files what was typed; an empty text removes that half of the note. */
+    /** Files what was typed; a half left empty is removed from the note. */
     fun submitNote() {
-        val (addr, field) = noteTarget ?: return
-        val text = noteInput.trim()
+        val addr = noteTarget ?: return
         val key = noteKey(addr)
-        val old = notes[key] ?: Note()
-        val fresh = if (field == NoteField.Label) old.copy(label = text.replace(' ', '_')) else old.copy(comment = text)
+        val fresh = Note(label = noteLabel.trim().replace(' ', '_'), comment = noteComment.trim())
         if (fresh.isEmpty) notes.remove(key) else notes[key] = fresh
         noteTarget = null
         saveNotes()
@@ -1294,6 +1605,8 @@ class SessionViewModel(
         private const val MAX_REFS = 500
         /** How many system calls the log keeps. */
         const val MAX_CALLS = 2000
+        /** How many arrivals at breakpoints are kept. */
+        const val MAX_ARRIVALS = 2000
         /** Instructions loaded before and from an address the listing opens at. */
         private const val CODE_BEFORE = 48
         private const val CODE_CHUNK = 160

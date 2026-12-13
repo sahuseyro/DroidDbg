@@ -284,6 +284,88 @@ fn strings_references_patches_values_and_system_calls() {
     mcp.ok("detach", json!({"pid": pid}));
 }
 
+/// A function is found again by the look of its first instructions, with
+/// some of their bytes left open.
+#[test]
+fn a_signature_finds_code_by_its_look() {
+    let mut mcp = Mcp::start("signature");
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    // The first sixteen bytes of a function of the C library.
+    let dump = mcp.ok(
+        "read_memory",
+        json!({"pid": pid, "address": "_exit", "length": 16}),
+    );
+    let bytes: Vec<String> = dump
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .skip(1)
+        .take(16)
+        .map(str::to_string)
+        .collect();
+    assert_eq!(bytes.len(), 16, "{dump}");
+
+    // As they are, looked for in the library alone.
+    let exact = mcp.ok(
+        "search_memory",
+        json!({"pid": pid, "hex": bytes.join(" "), "module": "libc"}),
+    );
+    assert!(exact.contains("!_exit\n"), "{exact}");
+    // With every third byte open and half of another, run together.
+    let mut open = bytes.clone();
+    for nth in (2..16).step_by(3) {
+        open[nth] = "??".into();
+    }
+    open[1].replace_range(1.., "?");
+    let loose = mcp.ok(
+        "search_memory",
+        json!({"pid": pid, "hex": open.concat(), "module": "libc"}),
+    );
+    assert!(loose.contains("!_exit\n"), "{loose}");
+    // Anywhere in memory, which is asked of the daemon in another way.
+    let anywhere = mcp.ok(
+        "search_memory",
+        json!({"pid": pid, "hex": open.join(" "), "max": 1000}),
+    );
+    assert!(anywhere.contains("!_exit\n"), "{anywhere}");
+    // Kept to the function's own first bytes there is the one.
+    let here = mcp.ok(
+        "search_memory",
+        json!({"pid": pid, "hex": open.join(" "), "address": "_exit", "length": 16}),
+    );
+    assert!(
+        here.starts_with("1 match\n") && here.contains("!_exit\n"),
+        "{here}"
+    );
+    let short = mcp.ok(
+        "search_memory",
+        json!({"pid": pid, "hex": open.join(" "), "address": "_exit", "length": 15}),
+    );
+    assert!(short.starts_with("0 matches"), "{short}");
+    assert!(short.contains("leave open"), "{short}");
+
+    for (arguments, why) in [
+        (json!({"pid": pid, "hex": "?? 4?"}), "given whole"),
+        (json!({"pid": pid, "hex": "12 3"}), "two hex digits"),
+        (json!({"pid": pid, "hex": "12 zz"}), "neither a hex digit"),
+        (
+            json!({"pid": pid, "hex": "12", "module": "no-such-file"}),
+            "memory_map",
+        ),
+        (
+            json!({"pid": pid, "hex": "12", "address": "_exit"}),
+            "length",
+        ),
+        (json!({"pid": pid, "hex": "12", "text": "a"}), "exactly one"),
+    ] {
+        let (text, failed) = mcp.tool("search_memory", arguments.clone());
+        assert!(failed && text.contains(why), "{arguments}: {text}");
+    }
+}
+
 #[test]
 fn a_debugging_session_through_tools() {
     let mut mcp = Mcp::start("session");

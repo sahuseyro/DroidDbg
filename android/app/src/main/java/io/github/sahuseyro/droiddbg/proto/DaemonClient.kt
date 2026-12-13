@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -82,7 +83,13 @@ class DaemonClient(
     private suspend fun route(frame: Frame) {
         val message = json.parseToJsonElement(frame.json.decodeToString()).jsonObject
         if ("event" in message) {
-            _events.emit(json.decodeFromJsonElement<Event>(message))
+            // An event of a kind this build does not know is passed over.
+            val event = try {
+                json.decodeFromJsonElement<Event>(message)
+            } catch (e: SerializationException) {
+                return
+            }
+            _events.emit(event)
             return
         }
         val id = message["id"]?.jsonPrimitive?.long ?: return
@@ -95,7 +102,13 @@ class DaemonClient(
                 waiter.completeExceptionally(DaemonException(info.code, info.message))
             }
             result != null -> {
-                waiter.complete(Answer(json.decodeFromJsonElement<Reply>(result), frame.payload))
+                val reply = try {
+                    json.decodeFromJsonElement<Reply>(result)
+                } catch (e: SerializationException) {
+                    waiter.completeExceptionally(IOException("the daemon answered in a way this app does not know"))
+                    return
+                }
+                waiter.complete(Answer(reply, frame.payload))
             }
             else -> waiter.completeExceptionally(IOException("response without result or error"))
         }

@@ -27,6 +27,8 @@ decompiler is built in and runs on the device.
 | ![Narrowing a number down](docs/screenshots/session-search-number.png) | ![Strings](docs/screenshots/session-strings.png) | ![References](docs/screenshots/session-references.png) | ![Labels and comments](docs/screenshots/session-notes.png) |
 | **Patches** | **System calls** | **Code that names what it uses** | **A function read back as C** |
 | ![Patches](docs/screenshots/session-patches.png) | ![System calls](docs/screenshots/session-syscalls.png) | ![Code that names what it uses](docs/screenshots/session-code-strings.png) | ![A function read back as C](docs/screenshots/session-code-pseudocode.png) |
+| **A breakpoint's rule** | **A trace of calls** | **Signals to stop for** | **A signature search** |
+| ![A breakpoint's rule](docs/screenshots/session-breakpoint-rule.png) | ![A trace of calls](docs/screenshots/session-trace.png) | ![Signals to stop for](docs/screenshots/session-signals.png) | ![A signature search](docs/screenshots/session-search-signature.png) |
 
 The screenshots are rendered by the test suite from a real daemon
 inspecting a real process on the build machine, which is why they show
@@ -81,6 +83,9 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Process list and memory maps
 - Memory read and write through `/proc/pid/mem`, including read-only code pages
 - Byte-pattern search across readable or writable memory
+- Signatures: bytes with some left open (`fd 7b ?? a9 ?? ?? 00 9?`), which
+  find the same function again in another build of a program, in all of
+  memory or in one library
 - Attach to all threads, all-stop interrupt and continue
 - Start an app suspended: it is restarted and held as soon as its process
   exists, before any of its own code or libraries have run
@@ -144,7 +149,8 @@ In the app:
 - Hex editor with paged loading, a value inspector (u8 to f64, and where a
   pointer leads) and a built-in hex keypad that writes as you type
 - Search by hex bytes, text, 32/64-bit integers, floats and doubles; every
-  hit is shown as module + offset
+  hit is shown as module + offset. Hex bytes take `??` for a byte that may
+  be anything, and a search can be kept to one file
 - Code view: a listing that follows the program counter, with function
   names, coloured calls, jumps and returns, and named call targets. Tap the
   gutter to set a breakpoint, tap a line to run to it, follow its branch or
@@ -171,6 +177,13 @@ In the app:
 - References to any instruction: the calls, jumps and pointers that lead
   to it
 - Your own labels and comments in the listing, kept per app between runs
+- **Trace** on a function's first line: every call is listed with the
+  arguments, texts and memory you ask to be shown and with what it
+  returned, while the app runs on
+- A breakpoint can be told to stop only when a condition holds, to let the
+  first arrivals by, or to remove itself after so many
+- A stop for a signal says what went wrong and where, and the signal can be
+  dropped; which signals stop the app is yours to pick
 - Patch list in the hex editor: what each change was and is, with revert
   for one or all
 - System call log in the thread tab, live while the program runs
@@ -229,6 +242,7 @@ cd /data/local/tmp
 ./droiddbg maps 12345
 ./droiddbg read 12345 0x7b2c4d1000 64
 ./droiddbg scan 12345 --text "hello" --writable
+./droiddbg scan 12345 --hex "fd 7b ?? a9 ?? ?? 00 9?"
 ./droiddbg write 12345 0x7b2c4d1000 "1f 20 03 d5"
 ./droiddbg regs 12345
 ./droiddbg symbols 12345 malloc
@@ -301,9 +315,6 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
   real devices.
 - Java code is shown as the machine code it was compiled to, with method,
   class and string names; there is no Java-level stepping yet.
-- Breakpoints with a rule, and the choice of signals, are reached through
-  the assistant's tools and the protocol; the app's own screens set plain
-  breakpoints only.
 - A breakpoint that checks a condition or notes a call stops every thread
   for a moment each time it is reached. Where code runs thousands of times
   a second that slows the app a great deal.

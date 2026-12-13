@@ -140,7 +140,7 @@ stays right when the program is started again.
 | `memory_map` | The regions of a process, optionally filtered |
 | `read_memory` | A hex dump of any readable address |
 | `write_memory` | Writes bytes, read-only code included (with `--allow-write`) |
-| `search_memory` | Finds bytes, text or a number |
+| `search_memory` | Finds bytes or a text, in all of memory or in one file; with `??` for the bytes that may differ it is a signature that finds the same code in another build |
 | `disassemble` | Instructions at an address or function; in a 32-bit process as ARM or Thumb, by the address, the symbol or `mode` |
 | `decompile` | A whole function read back as C, with its calls named and strings shown |
 | `find_symbols` | Functions and variables whose name contains some text, each marked `func` or `data`; `kind` lists only one of the two |

@@ -66,7 +66,6 @@ import io.github.sahuseyro.droiddbg.ui.TextInput
 import io.github.sahuseyro.droiddbg.ui.formatSize
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.permsColor
-import io.github.sahuseyro.droiddbg.ui.previewHex
 import io.github.sahuseyro.droiddbg.ui.rememberEntrance
 import io.github.sahuseyro.droiddbg.ui.rise
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
@@ -134,17 +133,34 @@ fun SearchTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                 }
             }
             hits == null -> item(key = "intro") {
-                Message(
-                    if (mode == SearchMode.Hex) "Find bytes in memory" else "Find a text in memory",
-                    "Every place the exact pattern occurs is listed. Writable regions hold what changes; " +
-                        "code and read-only data rarely do.",
-                )
+                if (mode == SearchMode.Hex) {
+                    Message(
+                        "Find bytes in memory",
+                        "Every place the bytes occur is listed. Write ?? for a byte that may be anything: with the " +
+                            "addresses inside its instructions left open, a function is found again in another " +
+                            "build of the program. Code is not writable, so switch that off to look for it.",
+                    )
+                } else {
+                    Message(
+                        "Find a text in memory",
+                        "Every place the exact text occurs is listed. Writable regions hold what changes; " +
+                            "code and read-only data rarely do.",
+                    )
+                }
             }
             hits.isEmpty() -> item(key = "none") {
-                Message("No match", "The pattern does not occur in the searched memory.")
+                Message(
+                    "No match",
+                    if (vm.searchPattern?.exact == false) {
+                        "Nothing in the searched memory fits. A signature that is too exact misses other builds: " +
+                            "leave open every byte that holds an address or an offset."
+                    } else {
+                        "The pattern does not occur in the searched memory."
+                    },
+                )
             }
             else -> {
-                val preview = vm.searchPattern?.let { previewHex(it, 4) } ?: ""
+                val preview = vm.searchPattern?.preview(4) ?: ""
                 itemsIndexed(hits, key = { _, hit -> hit.addr.toLong() }) { index, hit ->
                     val location = vm.locate(hit.addr)
                     HitRow(
@@ -267,12 +283,12 @@ private fun SearchForm(vm: SessionViewModel) {
         }
         // What only one kind of search asks: the number's type, or the files to read.
         AnimatedContent(
-            mode,
+            mode == SearchMode.Number,
             transitionSpec = { (fadeIn(tween(180)) + expandVertically(tween(220))) togetherWith (fadeOut(tween(100)) + shrinkVertically(tween(180))) },
             label = "searchExtra",
-        ) { shown ->
-            when (shown) {
-                SearchMode.Number -> Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        ) { number ->
+            when (number) {
+                true -> Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(PatternKind.Int32, PatternKind.Int64, PatternKind.Float, PatternKind.Double).forEach { kind ->
                         Chip(
                             label = kind.label,
@@ -285,7 +301,8 @@ private fun SearchForm(vm: SessionViewModel) {
                         )
                     }
                 }
-                SearchMode.Strings -> TextInput(
+                // Bytes, a text and strings can be looked for in one file alone.
+                false -> TextInput(
                     value = vm.stringsModule,
                     onValueChange = { vm.stringsModule = it },
                     placeholder = "all memory, or part of a file name",
@@ -294,7 +311,6 @@ private fun SearchForm(vm: SessionViewModel) {
                     height = 44.dp,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 )
-                else -> Spacer(Modifier.fillMaxWidth())
             }
         }
         val kind = when (mode) {
@@ -352,10 +368,17 @@ private fun SearchForm(vm: SessionViewModel) {
                     .semantics { stateDescription = if (vm.searchWritableOnly) "on" else "off" },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val named = mode != SearchMode.Number && vm.stringsModule.isNotBlank()
                 Text(
-                    (if (vm.searchWritableOnly) "Writable regions only" else "All readable regions") +
-                        " · $count regions · ${formatSize(bytes)}",
+                    when {
+                        named && vm.searchWritableOnly -> "Writable regions of matching files"
+                        named -> "Matching files"
+                        vm.searchWritableOnly -> "Writable regions only"
+                        else -> "All readable regions"
+                    } + " · $count regions · ${formatSize(bytes)}",
                     style = Dbg.Caption,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Toggle(vm.searchWritableOnly)

@@ -17,7 +17,6 @@ import io.github.sahuseyro.droiddbg.proto.Refers
 import io.github.sahuseyro.droiddbg.proto.Reply
 import io.github.sahuseyro.droiddbg.proto.ScanFilter
 import io.github.sahuseyro.droiddbg.proto.StopReason
-import io.github.sahuseyro.droiddbg.ui.session.NoteField
 import io.github.sahuseyro.droiddbg.ui.session.SearchMode
 import io.github.sahuseyro.droiddbg.daemon.RemoteAssistant
 import io.github.sahuseyro.droiddbg.daemon.RemoteState
@@ -274,6 +273,49 @@ class ScreenshotTest {
         shoot("session-search") { SessionScreen(vm, onBack = {}) }
     }
 
+    /**
+     * A function of the C library is found again by its first bytes, with
+     * every third of them left open, in that library alone.
+     */
+    @Test
+    fun signatureSearch() {
+        val vm = session()
+        val exit = runBlocking { client.request<Reply.Symbols>(Command.FindSymbols(targetPid, "_exit", 50)) }
+            .symbols.first { it.name == "_exit" }.addr
+        val bytes = runBlocking { client.call(Command.ReadMem(targetPid, exit, 12)) }.payload
+        assertEquals(12, bytes.size)
+        vm.tab = SessionTab.Search
+        vm.searchMode = SearchMode.Hex
+        vm.searchInput = bytes.mapIndexed { nth, byte -> if (nth % 3 == 2) "??" else "%02x".format(byte.toInt() and 0xFF) }
+            .joinToString(" ")
+        vm.stringsModule = "libc"
+        vm.searchWritableOnly = false
+        vm.search()
+        waitUntil(10_000) { !vm.searching && (vm.searchHits != null || vm.searchError != null) }
+        assertEquals(null, vm.searchError)
+        assertTrue("hits: ${vm.searchHits}", vm.searchHits!!.any { it.addr == exit })
+        // Nothing outside the library is listed.
+        assertTrue(vm.searchHits!!.all { it.region?.path?.contains("libc") == true })
+        shoot("session-search-signature") { SessionScreen(vm, onBack = {}) }
+
+        // The same bytes with all of them open are nothing to look for, and say so.
+        vm.searchInput = "?? ?? 4?"
+        vm.search()
+        assertTrue(vm.searchError, vm.searchError!!.contains("given whole"))
+        // A file that is not loaded has no memory to search.
+        vm.searchInput = "7f 45 4c 46"
+        vm.stringsModule = "no-such-file"
+        vm.search()
+        waitUntil(10_000) { !vm.searching }
+        assertTrue(vm.searchError, vm.searchError!!.contains("no-such-file"))
+        // Plain bytes in all of memory are still found the old way: every loaded file begins with these.
+        vm.stringsModule = ""
+        vm.search()
+        waitUntil(10_000) { !vm.searching }
+        assertEquals(null, vm.searchError)
+        assertTrue(vm.searchHits!!.size > 2)
+    }
+
     /** Swaps the target for a program that holds a number and raises it when told to. */
     private fun counter(flag: File): SessionViewModel {
         target.destroyForcibly()
@@ -493,7 +535,7 @@ class ScreenshotTest {
     @Test
     fun noteEditor() {
         val (vm, line) = annotated()
-        vm.editNote(line, NoteField.Label)
+        vm.editNote(line)
         shoot("check-note-editor") { SessionScreen(vm, onBack = {}) }
     }
 
@@ -508,13 +550,18 @@ class ScreenshotTest {
         waitUntil(5_000) { vm.code.isNotEmpty() && !vm.codeLoading }
         vm.codeInput = ""
         val branch = vm.code.first { it.addr > malloc && it.insn.kind == InstructionKind.Branch && it.insn.target != null }
-        vm.editNote(branch.insn.target, NoteField.Label)
-        vm.noteInput = "slow path"
+        vm.editNote(branch.insn.target)
+        vm.noteLabel = "slow path"
         vm.submitNote()
-        vm.editNote(branch.addr, NoteField.Comment)
-        vm.noteInput = "taken when the size is too large for a bin"
+        vm.editNote(branch.addr)
+        vm.noteComment = "taken when the size is too large for a bin"
         vm.submitNote()
         check(vm.labelAt(branch.insn.target!!) == "slow_path")
+        // What is saved again without a change stays as it was.
+        vm.editNote(branch.addr)
+        check(vm.noteLabel.isEmpty() && vm.noteComment.startsWith("taken when"))
+        vm.submitNote()
+        check(vm.noteAt(branch.addr)?.comment == "taken when the size is too large for a bin")
         vm.codeSelected = branch.addr
         return vm to branch.addr
     }
@@ -662,6 +709,210 @@ class ScreenshotTest {
         val after = vm.code.dropWhile { it.addr != here }.take(9)
         vm.codeSelected = (after.drop(1).firstOrNull { it.insn.kind != InstructionKind.Other } ?: after[3]).addr
         return vm
+    }
+
+    /**
+     * A shell that keeps opening a file, stopped, with the editor open for a
+     * breakpoint on the function that opens it.
+     */
+    private fun aboutToTrace(): Pair<SessionViewModel, ULong> {
+        target.destroyForcibly()
+        target = ProcessBuilder("sh", "-c", "while :; do read line < /proc/sys/kernel/ostype; done").start()
+        targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
+        Thread.sleep(150)
+        val vm = SessionViewModel(client, scope, targetPid, "sh", "sh -c while :; do read line < /proc/sys/kernel/ostype; done")
+        waitUntil(5_000) { vm.regions.isNotEmpty() }
+        vm.tab = SessionTab.Code
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
+        vm.codeInput = "open"
+        vm.submitCodeInput()
+        waitUntil(20_000) { vm.symbolHits != null }
+        val open = vm.symbolHits!!.first { it.name == "open" }.addr
+        vm.codeInput = ""
+        vm.openCode(open)
+        waitUntil(5_000) { !vm.codeLoading && vm.code.any { it.addr == open } }
+        vm.editRule(open, trace = true)
+        check(vm.ruleTarget == open && vm.ruleTraces)
+        vm.ruleCapture = "str(arg0), arg1"
+        vm.ruleReturns = true
+        return vm to open
+    }
+
+    /** The same shell after it has run for a moment with that breakpoint set, paused. */
+    private fun traced(): Pair<SessionViewModel, ULong> {
+        val (vm, open) = aboutToTrace()
+        vm.submitRule()
+        waitUntil(5_000) { vm.ruleTarget == null && !vm.ruleSaving }
+        check(vm.ruleError == null) { "rule refused: ${vm.ruleError}" }
+        check(vm.ruleAt(open)?.log == true && vm.ruleAt(open)?.returns == true) { "rule: ${vm.ruleAt(open)}" }
+        vm.resume()
+        waitUntil(10_000) { vm.arrivals.size > 30 && !vm.busy }
+        vm.pause()
+        waitUntil(10_000) { vm.target == TargetState.Stopped && vm.registers != null && !vm.busy && !vm.codeLoading }
+        val noted = vm.arrivals.toList()
+        check(noted.all { it.addr == open && it.values.size == 2 && it.awaitsReturn }) { "arrivals: ${noted.take(4)}" }
+        check(noted.any { it.values[0].text == "/proc/sys/kernel/ostype" && it.returned && it.ret.toLong() >= 3 }) {
+            "arrivals: ${noted.take(4)}"
+        }
+        // Each is numbered after the one before it, and none came back as another's.
+        check(noted.zipWithNext().all { (a, b) -> b.count == a.count + 1 }) { noted.map { it.count }.toString() }
+        check(vm.reached[open] == noted.last().count) { "reached ${vm.reached[open]}, last ${noted.last().count}" }
+        return vm to open
+    }
+
+    @Test
+    fun breakpointRule() {
+        val (vm, _) = aboutToTrace()
+        shoot("session-breakpoint-rule") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    fun aRuleThatCannotBeReadIsToldWhereItWasTyped() {
+        val (vm, open) = aboutToTrace()
+        vm.ruleCondition = "arg0 = 3"
+        vm.submitRule()
+        waitUntil(5_000) { vm.ruleError != null && !vm.ruleSaving }
+        check("==" in vm.ruleError!!) { vm.ruleError!! }
+        check(vm.ruleTarget == open && vm.ruleAt(open) == null)
+        shoot("check-rule-error") { SessionScreen(vm, onBack = {}) }
+        vm.ruleCondition = ""
+        vm.ruleSkip = "two"
+        vm.submitRule()
+        check(vm.ruleError!!.startsWith("Skip is a number")) { vm.ruleError!! }
+    }
+
+    @Test
+    fun traceOfCalls() {
+        val (vm, _) = traced()
+        vm.openTrace()
+        shoot("session-trace") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-320dpi")
+    fun traceOnANarrowScreen() {
+        val (vm, _) = traced()
+        vm.openTrace()
+        shoot("check-narrow-trace") {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1.15f)) {
+                SessionScreen(vm, onBack = {})
+            }
+        }
+    }
+
+    /** The listing with a breakpoint that traces, and what the panel says of it. */
+    @Test
+    fun codeWithATracingBreakpoint() {
+        val (vm, open) = traced()
+        vm.openCode(open)
+        waitUntil(5_000) { !vm.codeLoading && vm.code.any { it.addr == open } }
+        shoot("session-code-trace") { SessionScreen(vm, onBack = {}) }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-320dpi")
+    fun ruleEditorOnANarrowScreen() {
+        val (vm, _) = aboutToTrace()
+        shoot("check-narrow-rule") {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1.15f)) {
+                SessionScreen(vm, onBack = {})
+            }
+        }
+    }
+
+    /** A breakpoint that stops only when something holds, and removes itself after. */
+    @Test
+    fun aBreakpointThatWaitsForSomethingToHold() {
+        val (vm, open) = aboutToTrace()
+        vm.ruleTraces = false
+        vm.ruleCondition = "str(arg0) contains \"ostype\""
+        vm.ruleCapture = "str(arg0)"
+        vm.ruleSkip = "2"
+        vm.ruleLimit = "1"
+        vm.submitRule()
+        waitUntil(5_000) { vm.ruleTarget == null && !vm.ruleSaving }
+        check(vm.ruleError == null) { "rule refused: ${vm.ruleError}" }
+        vm.resume()
+        waitUntil(10_000) { vm.lastStop?.reason == StopReason.Breakpoint && !vm.busy && vm.registers?.pc == open }
+        // The third arrival is the first it acts on, and with that its last.
+        val noted = vm.arrivals.toList()
+        check(noted.size == 1 && noted[0].count == 3L && noted[0].values[0].text == "/proc/sys/kernel/ostype") { "$noted" }
+        check(open !in vm.breakpoints && vm.ruleAt(open) == null) { "breakpoints: ${vm.breakpoints}" }
+    }
+
+    @Test
+    fun signalChoice() {
+        val vm = session()
+        vm.tab = SessionTab.Registers
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
+        check(vm.stopsOn == listOf(4, 6, 7, 8)) { "stops on ${vm.stopsOn}" }
+        vm.toggleSignal(11)
+        waitUntil(5_000) { 11 in vm.stopsOn }
+        vm.toggleSignal(6)
+        waitUntil(5_000) { 6 !in vm.stopsOn }
+        check(vm.stopsOn == listOf(4, 7, 8, 11)) { "stops on ${vm.stopsOn}" }
+        vm.threadView = ThreadView.Signals
+        shoot("session-signals") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** A program that reads memory it may not, stopped for the signal that brings. */
+    @Test
+    fun stoppedForASignal() {
+        target.destroyForcibly()
+        val flag = File.createTempFile("droiddbg", ".flag").apply { delete() }
+        val program = "import ctypes, os, time\n" +
+            "while not os.path.exists('${flag.path}'):\n" +
+            "    time.sleep(0.01)\n" +
+            "ctypes.string_at(16)\n"
+        target = ProcessBuilder("python3", "-c", program).start()
+        targetPid = (Process::class.java.getMethod("pid").invoke(target) as Long).toInt()
+        Thread.sleep(400)
+        val vm = SessionViewModel(client, scope, targetPid, "reader", "python3 reader.py")
+        waitUntil(5_000) { vm.regions.isNotEmpty() }
+        vm.tab = SessionTab.Registers
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
+        vm.toggleSignal(11)
+        waitUntil(5_000) { 11 in vm.stopsOn }
+        vm.resume()
+        waitUntil(5_000) { vm.target == TargetState.Running && !vm.busy }
+        flag.writeText("")
+        waitUntil(10_000) { vm.lastStop?.reason == StopReason.Signal && !vm.busy && vm.registers != null }
+        flag.delete()
+        val stop = vm.lastStop!!
+        check(stop.signal == 11 && stop.addr == 16uL && stop.sender == null) { "stop: $stop" }
+        shoot("session-signal") { SessionScreen(vm, onBack = {}) }
+    }
+
+    /** A signal that would end the program is dropped, and the program runs on. */
+    @Test
+    fun aDroppedSignalNeverReachesTheProgram() {
+        val vm = session()
+        vm.tab = SessionTab.Registers
+        vm.attach()
+        waitUntil(5_000) { vm.registers != null && !vm.busy }
+        vm.toggleSignal(10)
+        waitUntil(5_000) { 10 in vm.stopsOn }
+        vm.resume()
+        waitUntil(5_000) { vm.target == TargetState.Running && !vm.busy }
+        val kill = ProcessBuilder("kill", "-USR1", targetPid.toString()).start()
+        val sender = (Process::class.java.getMethod("pid").invoke(kill) as Long).toInt()
+        waitUntil(10_000) { vm.lastStop?.reason == StopReason.Signal && !vm.busy && vm.registers != null }
+        check(vm.lastStop!!.signal == 10 && vm.lastStop!!.sender == sender) { "stop: ${vm.lastStop}, sender $sender" }
+        check(!vm.signalDropped)
+        vm.dropSignal()
+        waitUntil(5_000) { vm.signalDropped && !vm.busy }
+        shoot("check-signal-dropped") { SessionScreen(vm, onBack = {}) }
+        vm.resume()
+        waitUntil(5_000) { vm.target == TargetState.Running && !vm.busy }
+        Thread.sleep(300)
+        shadowOf(Looper.getMainLooper()).idle()
+        // SIGUSR1 ends a shell that gets it; this one never did.
+        check(target.isAlive && vm.target == TargetState.Running) { "target ${vm.target}, exit ${vm.exitStatus}" }
     }
 
     @Test

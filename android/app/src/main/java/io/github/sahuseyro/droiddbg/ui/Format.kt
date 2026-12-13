@@ -29,21 +29,84 @@ private fun trimmed(value: Double): String =
 fun parseAddress(text: String): ULong? =
     text.trim().removePrefix("0x").removePrefix("0X").replace("_", "").toULongOrNull(16)
 
-fun signalName(signal: Int): String = when (signal) {
-    4 -> "SIGILL"
-    5 -> "SIGTRAP"
-    6 -> "SIGABRT"
-    7 -> "SIGBUS"
-    8 -> "SIGFPE"
-    9 -> "SIGKILL"
-    11 -> "SIGSEGV"
-    15 -> "SIGTERM"
-    else -> "signal $signal"
+// The same on every processor Android runs on; mirrors crates/proto/src/signal.rs.
+private val SignalNames = listOf(
+    "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1",
+    "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP",
+    "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR",
+    "SIGSYS",
+)
+
+fun signalName(signal: Int): String = SignalNames.getOrNull(signal - 1) ?: "signal $signal"
+
+/**
+ * The signals a stop can be chosen for: every one with a name but the two
+ * the kernel acts on itself and the trap that breakpoints are made of.
+ */
+val ChoosableSignals: List<Int> = (1..SignalNames.size).filter { it != 5 && it != 9 && it != 19 }
+
+/** What a signal a program is commonly stopped by says went wrong, in a few words. */
+fun signalMeaning(signal: Int): String? = when (signal) {
+    4 -> "An instruction the processor cannot carry out."
+    6 -> "The program gave up on itself: abort() was called."
+    7 -> "Memory was used in a way it cannot be."
+    8 -> "An arithmetic error, such as dividing by zero."
+    11 -> "Memory was used that the program may not use."
+    13 -> "A write to a pipe or socket nobody reads."
+    31 -> "A system call the program is not allowed."
+    else -> null
 }
+
+/** A number a breakpoint noted: small ones as they are, small negative ones as such, the rest in hex. */
+fun notedNumber(value: ULong): String {
+    val signed = value.toLong()
+    return when {
+        signed in -0xffffL..-1L -> signed.toString()
+        value > 0xffffuL -> value.hex()
+        else -> value.toString()
+    }
+}
+
+/**
+ * The expressions in a list typed with commas or semicolons between them;
+ * those inside a text or brackets part nothing.
+ */
+fun splitExpressions(list: String): List<String> {
+    val parts = ArrayList<StringBuilder>().apply { add(StringBuilder()) }
+    var depth = 0
+    var quoted = false
+    var escaped = false
+    for (c in list) {
+        val part = parts.last()
+        if (quoted) {
+            part.append(c)
+            when {
+                escaped -> escaped = false
+                c == '\\' -> escaped = true
+                c == '"' -> quoted = false
+            }
+            continue
+        }
+        when (c) {
+            ',', ';' -> if (depth == 0) {
+                parts.add(StringBuilder())
+                continue
+            }
+            '"' -> quoted = true
+            '(', '[' -> depth++
+            ')', ']' -> if (depth > 0) depth--
+        }
+        part.append(c)
+    }
+    return parts.map { it.toString().trim() }.filter { it.isNotEmpty() }
+}
+
+/** A count for a person to read: `1,204`. */
+fun grouped(count: Long): String = "%,d".format(Locale.ROOT, count)
 
 /** How the text in the search box is turned into bytes. */
 enum class PatternKind(val label: String, val field: String, val hint: String) {
-    Hex("Hex", "Bytes", "de ad be ef"),
+    Hex("Hex", "Bytes", "de ad ?? ef"),
     Text("Text", "UTF-8", "exact text"),
     Int32("Int32", "Value", "1337"),
     Int64("Int64", "Value", "1337"),
@@ -122,6 +185,77 @@ fun syscallResult(ret: Long): String = when {
 /** A system call's arguments: small numbers as they are, addresses in hex. */
 fun syscallArgs(args: List<ULong>): String =
     args.joinToString(", ") { if (it > 0xffffuL) it.hex() else it.toString() }
+
+/**
+ * Bytes to look for of which some may be left open: only the bits set in
+ * [mask] count. With all of them set it is a plain run of bytes.
+ */
+class Signature(val pattern: ByteArray, val mask: ByteArray) {
+    constructor(bytes: ByteArray) : this(bytes, ByteArray(bytes.size) { WHOLE })
+
+    /** Whether every bit counts. */
+    val exact: Boolean get() = mask.all { it == WHOLE }
+
+    /** Whether there is a byte given whole, without which there is nothing to look for. */
+    val anchored: Boolean get() = mask.any { it == WHOLE }
+
+    /** What the daemon is sent: the pattern, and after it the mask. */
+    val payload: ByteArray get() = pattern + mask
+
+    /** The first bytes as they are written, `fd 7b ?? a9`, for a one-line preview. */
+    fun preview(max: Int = 8): String {
+        val shown = (0 until minOf(max, pattern.size)).joinToString(" ") { i ->
+            val byte = pattern[i].toInt() and 0xFF
+            val bits = mask[i].toInt() and 0xFF
+            val high = if (bits shr 4 == 0) "?" else (byte shr 4).toString(16)
+            val low = if (bits and 0xF == 0) "?" else (byte and 0xF).toString(16)
+            high + low
+        }
+        return if (pattern.size > max) "$shown …" else shown
+    }
+
+    private companion object {
+        const val WHOLE: Byte = -1
+    }
+}
+
+/**
+ * Reads hex bytes in which a `?` leaves half a byte open: `fd 7b ?? a9 4? ?f`.
+ * Bytes may run together or stand apart, with blanks or commas between, and
+ * a `?` standing alone is a whole byte. Null when the text is not that.
+ */
+fun parseSignature(text: String): Signature? {
+    val pattern = ArrayList<Byte>()
+    val mask = ArrayList<Byte>()
+    for (word in text.split(' ', '\t', '\n', '\r', ',').filter { it.isNotEmpty() }) {
+        if (word == "?") {
+            pattern += 0
+            mask += 0
+            continue
+        }
+        val digits = word.removePrefix("0x").removePrefix("0X")
+        if (digits.isEmpty() || digits.length % 2 != 0) return null
+        for (at in digits.indices step 2) {
+            var byte = 0
+            var bits = 0
+            for (digit in digits.substring(at, at + 2)) {
+                val value = when (digit) {
+                    '?' -> 0
+                    in '0'..'9' -> digit - '0'
+                    in 'a'..'f' -> digit - 'a' + 10
+                    in 'A'..'F' -> digit - 'A' + 10
+                    else -> return null
+                }
+                byte = byte shl 4 or value
+                bits = bits shl 4 or if (digit == '?') 0 else 0xF
+            }
+            pattern += byte.toByte()
+            mask += bits.toByte()
+        }
+    }
+    if (pattern.isEmpty()) return null
+    return Signature(pattern.toByteArray(), mask.toByteArray())
+}
 
 fun parseHexBytes(text: String): ByteArray? {
     val digits = text.filterNot { it.isWhitespace() }

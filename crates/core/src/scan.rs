@@ -42,11 +42,31 @@ fn wanted(region: &MapRegion, opts: &ScanOptions) -> bool {
 
 /// Searches every matching region of `pid` for `pattern`.
 pub fn scan(pid: i32, pattern: &[u8], opts: ScanOptions) -> Result<ScanResult> {
-    if pattern.is_empty() {
-        return Err(Error::BadRequest("empty search pattern".into()));
-    }
+    collect(pid, &Needle::exact(pattern)?, None, opts)
+}
+
+/// Searches for a signature: `pattern`, of which only the bits set in
+/// `mask` count, so that the bytes that differ from one build of a program
+/// to the next can be left open. `within` keeps the search to a range of
+/// addresses, such as one library.
+pub fn scan_signature(
+    pid: i32,
+    pattern: &[u8],
+    mask: &[u8],
+    within: Option<(u64, u64)>,
+    opts: ScanOptions,
+) -> Result<ScanResult> {
+    collect(pid, &Needle::masked(pattern, mask)?, within, opts)
+}
+
+fn collect(
+    pid: i32,
+    needle: &Needle,
+    within: Option<(u64, u64)>,
+    opts: ScanOptions,
+) -> Result<ScanResult> {
     let mut addrs = Vec::new();
-    let truncated = each_match(pid, pattern, opts.writable_only, |addr| {
+    let truncated = each_match(pid, needle, within, opts.writable_only, 1, |addr| {
         // Stop at the first match beyond the limit, not at the limit, so
         // that `truncated` is only set when something was left out.
         if addrs.len() >= opts.max_matches {
@@ -58,12 +78,94 @@ pub fn scan(pid: i32, pattern: &[u8], opts: ScanOptions) -> Result<ScanResult> {
     Ok(ScanResult { addrs, truncated })
 }
 
-/// Calls `found` with each address where `pattern` occurs, in address
-/// order, until it returns false. Returns whether it did.
+/// What a search looks for: a run of bytes, of which some bits may be
+/// left open.
+struct Needle<'a> {
+    pattern: &'a [u8],
+    /// The bits of each byte that count; `None` when they all do.
+    mask: Option<&'a [u8]>,
+    /// Where the longest run of whole bytes begins in the pattern, and how
+    /// long it is. Memory is searched for that run, and the rest is
+    /// compared only where it is found.
+    anchor: (usize, usize),
+}
+
+impl<'a> Needle<'a> {
+    fn exact(pattern: &'a [u8]) -> Result<Self> {
+        if pattern.is_empty() {
+            return Err(Error::BadRequest("empty search pattern".into()));
+        }
+        Ok(Needle {
+            pattern,
+            mask: None,
+            anchor: (0, pattern.len()),
+        })
+    }
+
+    fn masked(pattern: &'a [u8], mask: &'a [u8]) -> Result<Self> {
+        if pattern.is_empty() {
+            return Err(Error::BadRequest("empty search pattern".into()));
+        }
+        if mask.len() != pattern.len() {
+            return Err(Error::BadRequest(format!(
+                "a signature's mask is as long as its pattern: {} bytes, not {}",
+                pattern.len(),
+                mask.len()
+            )));
+        }
+        // The longest run of bytes that are given whole; of two as long,
+        // the one with more kinds of byte in it, which is found in fewer
+        // places.
+        let mut best = (0usize, 0usize, 0usize);
+        let mut at = 0;
+        while at < mask.len() {
+            if mask[at] != 0xff {
+                at += 1;
+                continue;
+            }
+            let run = mask[at..].iter().take_while(|&&bits| bits == 0xff).count();
+            let mut kinds = pattern[at..at + run].to_vec();
+            kinds.sort_unstable();
+            kinds.dedup();
+            if (run, kinds.len()) > (best.1, best.2) {
+                best = (at, run, kinds.len());
+            }
+            at += run;
+        }
+        if best.1 == 0 {
+            return Err(Error::BadRequest(
+                "a signature needs at least one byte that is given whole".into(),
+            ));
+        }
+        Ok(Needle {
+            pattern,
+            mask: Some(mask),
+            anchor: (best.0, best.1),
+        })
+    }
+
+    /// Whether `bytes`, as long as the pattern, are what is looked for.
+    fn holds(&self, bytes: &[u8]) -> bool {
+        match self.mask {
+            None => true,
+            Some(mask) => bytes
+                .iter()
+                .zip(self.pattern)
+                .zip(mask)
+                .all(|((have, want), bits)| (have ^ want) & bits == 0),
+        }
+    }
+}
+
+/// Calls `found` with each address where what `needle` describes occurs,
+/// in address order, until it returns false. Returns whether it did. Only
+/// addresses that are multiples of `align` are looked at.
 fn each_match(
     pid: i32,
-    pattern: &[u8],
+    needle: &Needle,
+    within: Option<(u64, u64)>,
     writable_only: bool,
+    align: u64,
     mut found: impl FnMut(u64) -> bool,
 ) -> Result<bool> {
     let opts = ScanOptions {
@@ -72,17 +174,22 @@ fn each_match(
     };
     let regions = procfs::maps(pid)?;
     let mem = ProcMem::open(pid, false)?;
-    let finder = Finder::new(pattern);
-    let overlap = pattern.len() - 1;
+    let len = needle.pattern.len();
+    let (anchor_at, anchor_len) = needle.anchor;
+    let finder = Finder::new(&needle.pattern[anchor_at..anchor_at + anchor_len]);
+    let overlap = len - 1;
     let mut buf = vec![0u8; overlap + CHUNK];
 
     for region in regions.iter().filter(|r| wanted(r, &opts)) {
-        let mut pos = region.start;
+        let (mut pos, end) = match within {
+            Some((from, to)) => (region.start.max(from), region.end.min(to)),
+            None => (region.start, region.end),
+        };
         // Bytes kept from the previous chunk so matches that straddle a
         // chunk boundary are found.
         let mut carry = 0usize;
-        while pos < region.end {
-            let want = ((region.end - pos) as usize).min(CHUNK);
+        while pos < end {
+            let want = ((end - pos) as usize).min(CHUNK);
             let got = match mem.read(pos, &mut buf[carry..carry + want]) {
                 Ok(n) => n,
                 Err(_) => {
@@ -94,8 +201,26 @@ fn each_match(
             };
             let filled = carry + got;
             let base = pos - carry as u64;
-            for idx in finder.find_iter(&buf[..filled]) {
-                if !found(base + idx as u64) {
+            // Every place is looked at, also one that overlaps a match
+            // before it: a run of zeros holds a zero at each of its bytes.
+            let mut from = anchor_at;
+            while from + anchor_len <= filled {
+                let Some(hit) = finder.find(&buf[from..filled]) else {
+                    break;
+                };
+                let start = from + hit - anchor_at;
+                let addr = base + start as u64;
+                let misplaced = addr % align;
+                if misplaced != 0 {
+                    from = start + (align - misplaced) as usize + anchor_at;
+                    continue;
+                }
+                from = start + align as usize + anchor_at;
+                // One that runs past what is read is met again in the next chunk.
+                if start + len > filled || !needle.holds(&buf[start..start + len]) {
+                    continue;
+                }
+                if !found(addr) {
                     return Ok(true);
                 }
             }
@@ -155,10 +280,8 @@ impl ValueSearch {
             ));
         }
         let mut addrs = Vec::new();
-        let truncated = each_match(pid, value, writable_only, |addr| {
-            if addr % width as u64 != 0 {
-                return true;
-            }
+        let needle = Needle::exact(value)?;
+        let truncated = each_match(pid, &needle, None, writable_only, width as u64, |addr| {
             if addrs.len() >= MAX_VALUE_MATCHES {
                 return false;
             }
@@ -365,5 +488,158 @@ mod tests {
             scan(me(), &[], ScanOptions::default()),
             Err(Error::BadRequest(_))
         ));
+    }
+
+    /// Bytes no other part of this process holds in this order.
+    fn unlikely(len: usize, seed: u8) -> Vec<u8> {
+        (0..len as u8)
+            .map(|i| i.wrapping_mul(29).wrapping_add(seed) ^ 0x6b)
+            .collect()
+    }
+
+    #[test]
+    fn a_signature_leaves_open_what_its_mask_does() {
+        // Three places that differ only in the bytes the signature leaves
+        // open, and one that differs in a byte it does not.
+        let stem = unlikely(20, 0x31);
+        let mut haystack = vec![0u8; 3 * CHUNK];
+        let places = [77usize, CHUNK - 9, 2 * CHUNK + 4000];
+        for (nth, &at) in places.iter().enumerate() {
+            haystack[at..at + 20].copy_from_slice(&stem);
+            haystack[at + 6] = 0x10 + nth as u8;
+            haystack[at + 7] = 0xf0 - nth as u8;
+            // Its high half is given, its low half is open.
+            haystack[at + 12] = (stem[12] & 0xf0) | nth as u8;
+        }
+        let odd = CHUNK + 500;
+        haystack[odd..odd + 20].copy_from_slice(&stem);
+        haystack[odd + 12] = stem[12] ^ 0x80;
+        let base = haystack.as_ptr() as u64;
+
+        let mut mask = vec![0xffu8; 20];
+        mask[6] = 0;
+        mask[7] = 0;
+        mask[12] = 0xf0;
+        let opts = ScanOptions {
+            writable_only: true,
+            max_matches: 100,
+        };
+        let found = scan_signature(me(), &stem, &mask, None, opts).unwrap();
+        let here: Vec<u64> = found
+            .addrs
+            .iter()
+            .copied()
+            .filter(|a| (base..base + haystack.len() as u64).contains(a))
+            .collect();
+        assert_eq!(
+            here,
+            places.map(|at| base + at as u64).to_vec(),
+            "found {here:x?} from {base:#x}"
+        );
+
+        // Kept to a range, only what lies in it is found.
+        let within = Some((base + CHUNK as u64 - 100, base + CHUNK as u64 + 100));
+        let found = scan_signature(me(), &stem, &mask, within, opts).unwrap();
+        assert_eq!(found.addrs, vec![base + (CHUNK - 9) as u64]);
+        // One that begins in the range and ends beyond it is not in it.
+        let cut = Some((base, base + 77 + 19));
+        assert!(scan_signature(me(), &stem, &mask, cut, opts)
+            .unwrap()
+            .addrs
+            .is_empty());
+    }
+
+    #[test]
+    fn a_signature_is_found_where_its_fixed_bytes_overlap_themselves() {
+        // The longest run given whole is two zeros, and what is looked for
+        // begins inside a run of them.
+        let tail = unlikely(6, 0x57);
+        let mut haystack = vec![0x11u8; 4096];
+        let at = 1000;
+        haystack[at - 3..at + 2].fill(0);
+        haystack[at + 2] = 0xc3;
+        haystack[at + 3..at + 9].copy_from_slice(&tail);
+        let base = haystack.as_ptr() as u64;
+
+        // 00 00 ?? then the tail, one byte at a time with gaps between.
+        let mut pattern = vec![0u8, 0, 0];
+        let mut mask = vec![0xffu8, 0xff, 0];
+        for (nth, &byte) in tail.iter().enumerate() {
+            pattern.push(byte);
+            mask.push(if nth % 2 == 0 { 0xff } else { 0 });
+        }
+        let opts = ScanOptions {
+            writable_only: true,
+            max_matches: 100,
+        };
+        let found = scan_signature(me(), &pattern, &mask, None, opts).unwrap();
+        assert!(
+            found.addrs.contains(&(base + at as u64)),
+            "found {:x?}, wanted {:#x}",
+            found.addrs,
+            base + at as u64
+        );
+
+        assert!(matches!(
+            scan_signature(me(), &[1, 2], &[0xf0, 0x0f], None, opts),
+            Err(Error::BadRequest(_))
+        ));
+        assert!(matches!(
+            scan_signature(me(), &[1, 2], &[0xff], None, opts),
+            Err(Error::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn every_place_a_pattern_occurs_is_found_also_where_they_overlap() {
+        let mark = unlikely(16, 0x09);
+        let mut haystack = vec![0x22u8; 4096];
+        haystack[100..116].copy_from_slice(&mark);
+        // Five of one byte hold four pairs of it.
+        haystack[116..121].fill(0xee);
+        haystack[121..137].copy_from_slice(&mark);
+        let base = haystack.as_ptr() as u64;
+        let opts = ScanOptions {
+            writable_only: true,
+            max_matches: 100,
+        };
+        // What is looked for is itself somewhere in this process's memory.
+        let inside = |pattern: &[u8]| -> Vec<u64> {
+            let found = scan(me(), pattern, opts).unwrap();
+            let all = found.addrs.into_iter();
+            all.filter(|a| (base..base + 4096).contains(a)).collect()
+        };
+        let mut pattern = mark.clone();
+        pattern.extend([0xee, 0xee]);
+        assert_eq!(inside(&pattern), vec![base + 100]);
+        let mut pairs = vec![0xee, 0xee];
+        pairs.extend(&mark);
+        assert_eq!(inside(&pairs), vec![base + 119]);
+
+        // Three of a run in a row hold two of it twice over, the second
+        // beginning inside the first.
+        let unit = unlikely(8, 0xd3);
+        for nth in 0..3 {
+            haystack[2000 + 8 * nth..2008 + 8 * nth].copy_from_slice(&unit);
+        }
+        let twice = unit.repeat(2);
+        assert_eq!(inside(&twice), vec![base + 2000, base + 2008]);
+    }
+
+    #[test]
+    fn a_value_is_found_where_bytes_before_it_look_like_its_start() {
+        // A zero that follows a number ending in zeros: the zero bytes
+        // begin one byte before a place a number can be at.
+        let mut cells = vec![0x0101_0101u32; 1024];
+        cells[300] = 0x0000_0001;
+        cells[301] = 0;
+        cells[302] = 0x0700_0000;
+        let base = cells.as_ptr() as u64;
+        let search = ValueSearch::start(me(), &0u32.to_le_bytes(), ValueKind::Int, true).unwrap();
+        assert!(
+            search.addrs.contains(&(base + 4 * 301)),
+            "the zero at cell 301 was passed over"
+        );
+        assert!(search.addrs.iter().all(|addr| addr % 4 == 0));
     }
 }

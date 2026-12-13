@@ -4,6 +4,7 @@ use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{
     BreakRule, BreakpointInfo, Client, Command, ErrorCode, Event, ProtoError, Reply, StopReason,
 };
@@ -123,6 +124,56 @@ fn inspection_requests() {
         Reply::Matches { addrs, .. } => assert!(addrs.contains(&addr)),
         other => panic!("{other:?}"),
     }
+
+    // As a signature that leaves two bytes and half of a third open, the
+    // same search also finds a copy that differs in just those.
+    let mut variant = buffer.clone();
+    variant[3] ^= 0xff;
+    variant[4] ^= 0x5a;
+    variant[9] ^= 0x0f;
+    let variant_addr = variant.as_ptr() as u64;
+    let mut signature = Signature::exact(&buffer);
+    signature.mask[3] = 0;
+    signature.mask[4] = 0;
+    signature.mask[9] = 0xf0;
+    let mut search = |start: Option<u64>, end: Option<u64>, payload: &[u8]| {
+        let cmd = Command::FindSignature {
+            pid: me,
+            start,
+            end,
+            writable_only: true,
+            max_matches: 50,
+        };
+        client.call(cmd, payload).map(|found| match found.msg {
+            Reply::Matches { addrs, .. } => addrs,
+            other => panic!("{other:?}"),
+        })
+    };
+    let anywhere = search(None, None, &signature.payload()).unwrap();
+    assert!(anywhere.contains(&addr) && anywhere.contains(&variant_addr));
+    // Kept to the copy's own addresses, nothing else is found.
+    let there = search(
+        Some(variant_addr),
+        Some(variant_addr + 32),
+        &signature.payload(),
+    );
+    assert_eq!(there.unwrap(), vec![variant_addr]);
+    let short = search(
+        Some(variant_addr),
+        Some(variant_addr + 31),
+        &signature.payload(),
+    );
+    assert!(short.unwrap().is_empty());
+    // A payload that is no pattern and mask, and a mask that leaves all open.
+    assert_eq!(
+        remote_code(search(None, None, &[1, 2, 3])),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        remote_code(search(None, None, &[1, 2, 0xf0, 0x0f])),
+        ErrorCode::BadRequest
+    );
+    std::hint::black_box(&variant);
 
     let written = client
         .call(Command::WriteMem { pid: me, addr }, b"patched")

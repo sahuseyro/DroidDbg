@@ -133,6 +133,7 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `read_mem` | `pid`, `addr`, `len` (1 to 16 MiB) | | `data`, bytes in payload |
 | `write_mem` | `pid`, `addr` | bytes to write | `written` |
 | `scan` | `pid`, `writable_only` (false), `max_matches` (1000) | pattern | `matches` |
+| `find_signature` | `pid`, `start`, `end` (all memory when left out), `writable_only` (false), `max_matches` (1000, at most 10000) | pattern, then its mask | `matches` |
 | `attach` | `pid` | | `threads` |
 | `launch` | `package` | | `launched`: `pid`, `threads` |
 | `detach` | `pid` | | `done` |
@@ -172,6 +173,23 @@ memory, and fails with `memory_fault` only if the first byte is unreadable.
 Only the debug session commands, from `attach` to `watchpoints`, and
 `trace_syscalls` need an attached session; everything else reads and writes
 memory without stopping the process.
+
+## Signatures
+
+`find_signature` is `scan` for bytes of which some are left open, so that
+code is found again in another build of a program, where the addresses and
+offsets inside its instructions have changed and the instructions have
+not. The payload is the pattern followed by a mask of the same length; a
+byte of memory fits where it agrees with the pattern in every bit the mask
+has set. `ff` asks for the whole byte, `00` for none of it, `f0` for its
+high half. At least one byte of the mask must be `ff`: the daemon searches
+for the longest run of such bytes and compares the rest only where that
+run is found.
+
+`start` and `end` keep the search to a range of addresses, one library for
+instance; only matches that lie wholly inside it are reported. Written the
+way people write signatures, `fd 7b ?? a9 4? ?f` is the pattern
+`fd 7b 00 a9 40 0f` with the mask `ff ff 00 ff f0 0f`.
 
 ## Strings and references
 

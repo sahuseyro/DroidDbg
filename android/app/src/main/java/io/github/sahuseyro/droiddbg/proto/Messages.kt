@@ -38,6 +38,20 @@ sealed interface Command {
         @SerialName("max_matches") val maxMatches: Int = 1000,
     ) : Command
 
+    /**
+     * Like [Scan], for bytes of which some are left open, and for a search
+     * kept to a range of addresses. The request payload holds the pattern
+     * and after it a mask as long, of which only the set bits count.
+     */
+    @Serializable @SerialName("find_signature")
+    data class FindSignature(
+        val pid: Int,
+        val start: ULong? = null,
+        val end: ULong? = null,
+        @SerialName("writable_only") val writableOnly: Boolean = false,
+        @SerialName("max_matches") val maxMatches: Int = 1000,
+    ) : Command
+
     @Serializable @SerialName("attach")
     data class Attach(val pid: Int) : Command
 
@@ -101,14 +115,26 @@ sealed interface Command {
     @Serializable @SerialName("run_to")
     data class RunTo(val pid: Int, val addr: ULong) : Command
 
+    /** One that is at [addr] already takes [rule] and counts from nothing again. */
     @Serializable @SerialName("set_breakpoint")
-    data class SetBreakpoint(val pid: Int, val addr: ULong) : Command
+    data class SetBreakpoint(val pid: Int, val addr: ULong, val rule: BreakRule = BreakRule()) : Command
 
     @Serializable @SerialName("remove_breakpoint")
     data class RemoveBreakpoint(val pid: Int, val addr: ULong) : Command
 
     @Serializable @SerialName("breakpoints")
     data class Breakpoints(val pid: Int) : Command
+
+    /**
+     * The signals the target is stopped for, after setting them to [stop]
+     * if that is given. Any other goes straight to the program.
+     */
+    @Serializable @SerialName("signals")
+    data class Signals(val pid: Int, val stop: List<Int>? = null) : Command
+
+    /** Forgets the signal the target stopped for, so the program never gets it. */
+    @Serializable @SerialName("drop_signal")
+    data class DropSignal(val pid: Int) : Command
 
     /**
      * [count] instructions from [addr], preceded by up to [before] that end
@@ -215,8 +241,12 @@ sealed interface Reply {
     @Serializable @SerialName("stopped")
     data class Stopped(val stop: StopInfo) : Reply
 
+    /** [details] has one entry for each of [addrs], in their order. */
     @Serializable @SerialName("breakpoints")
-    data class Breakpoints(val addrs: List<ULong>) : Reply
+    data class Breakpoints(val addrs: List<ULong>, val details: List<BreakpointInfo> = emptyList()) : Reply
+
+    @Serializable @SerialName("signals")
+    data class Signals(val stop: List<Int>) : Reply
 
     @Serializable @SerialName("instructions")
     data class Instructions(val instructions: List<Instruction>) : Reply
@@ -275,7 +305,70 @@ sealed interface Event {
     /** System calls finished since the last such event, oldest first. */
     @Serializable @SerialName("syscalls")
     data class Syscalls(override val pid: Int, val calls: List<SyscallRecord>) : Event
+
+    /** What breakpoints with a rule noted since the last such event, oldest first. */
+    @Serializable @SerialName("hits")
+    data class Hits(override val pid: Int, val hits: List<HitRecord>) : Event
 }
+
+/**
+ * What a breakpoint does when a thread reaches it. The expressions are in
+ * the small language docs/PROTOCOL.md describes.
+ */
+@Serializable
+data class BreakRule(
+    /** Only arrivals this holds for count; empty, they all do. */
+    val condition: String = "",
+    /** So many arrivals that count are let by first. */
+    val skip: Int = 0,
+    /** After so many it has acted on, the breakpoint removes itself; 0, it stays. */
+    val limit: Int = 0,
+    /** Note the arrival and let the target run on, instead of stopping it. */
+    val log: Boolean = false,
+    /** What to work out and note at each arrival. */
+    val capture: List<String> = emptyList(),
+    /** Note as well what the function returns. */
+    val returns: Boolean = false,
+) {
+    /** Stop every time and note nothing: what a breakpoint does when given no rule. */
+    val isPlain: Boolean get() = this == Plain
+
+    companion object {
+        val Plain = BreakRule()
+    }
+}
+
+/** A breakpoint, with what it does and how often it has been reached. */
+@Serializable
+data class BreakpointInfo(
+    val addr: ULong,
+    val rule: BreakRule = BreakRule(),
+    /** Arrivals that counted: all of them, or those the condition held for. */
+    val hits: Long = 0,
+    /** Arrivals the condition could not be worked out for. */
+    val failed: Long = 0,
+    /** Why the latest of those could not. */
+    val failure: String? = null,
+)
+
+/**
+ * One arrival at a breakpoint with a rule. A function's return comes as a
+ * record of its own, with the arrival's [count] and [ret] set.
+ */
+@Serializable
+data class HitRecord(
+    val addr: ULong,
+    val tid: Int,
+    val count: Long,
+    val values: List<Captured> = emptyList(),
+    val ret: ULong? = null,
+    /** The breakpoint reached its limit with this arrival and is gone. */
+    val last: Boolean = false,
+)
+
+/** What one noted expression came to: a number, a text read at it, or why neither. */
+@Serializable
+data class Captured(val value: ULong = 0u, val text: String? = null, val error: String? = null)
 
 /** One system call; [ret] is absent for calls that do not return. */
 @Serializable
@@ -373,8 +466,13 @@ data class StopInfo(
     val reason: StopReason,
     val signal: Int,
     val pc: ULong,
-    /** For watchpoint stops, the address of the watchpoint. */
+    /**
+     * For watchpoint stops, the address of the watchpoint. For a signal the
+     * kernel raised over what the thread did, the address it was raised for.
+     */
     val addr: ULong? = null,
+    /** For signal stops, the process that sent it; absent for one the kernel raised. */
+    val sender: Int? = null,
 )
 
 /** One call in a backtrace: [pc] is the return address, except in the innermost. */

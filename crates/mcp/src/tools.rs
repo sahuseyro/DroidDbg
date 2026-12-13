@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
     guard::{kept, KEPT_PACKAGES},
-    signal, BreakRule, BreakpointInfo, Captured, CodeMode, Command, ExitStatus, HitRecord,
-    Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo, StopReason,
-    SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
+    signal,
+    signature::Signature,
+    BreakRule, BreakpointInfo, Captured, CodeMode, Command, ExitStatus, HitRecord, Instruction,
+    MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo, StopReason, SymbolRef,
+    SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
 };
 use serde_json::{json, Value};
 
@@ -101,11 +103,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "search_memory",
-        about: "Find a byte pattern or a text in process memory. Give exactly one of hex and text. Needs no attach.",
+        about: "Find bytes or a text in process memory. Give exactly one of hex and text. In hex, ?? leaves a byte open, which makes it a signature: it finds the same code again in another build of the program, where the addresses inside the instructions have changed and the instructions have not. To make one, take the bytes of a function's first instructions from disassemble and leave open the bytes that hold addresses and offsets. With module only that file's memory is searched, which is also far quicker. Needs no attach.",
         params: &[
             PID,
-            ("hex", "string", "Pattern as hex bytes", false),
+            ("hex", "string", "Bytes as hex, for example \"fd 7b bf a9\". ?? stands for any byte, and ? in place of one digit for any half of one: \"fd 7b ?? a9 ?? ?? 00 9?\". At least one byte must be given whole", false),
             ("text", "string", "Pattern as UTF-8 text", false),
+            ("module", "string", "Search only the memory of the file whose path contains this, for example \"libgame.so\"", false),
+            ("address", "string", "Start of a range to search, instead of module", false),
+            ("length", "integer", "Bytes to search from address", false),
             ("writable_only", "boolean", "Search only writable memory (data, heap, stack)", false),
             ("max", "integer", "Most matches to return, default 50", false),
         ],
@@ -1413,25 +1418,101 @@ impl Server {
         }
     }
 
+    /// The stretches of memory the file `module` names is mapped at, each
+    /// run of regions that follow one another as one stretch.
+    fn module_ranges(&mut self, pid: i32, module: &str) -> Result<Vec<(u64, u64)>, String> {
+        let Reply::Maps { regions } = self.ask(Command::Maps { pid })? else {
+            return Err("unexpected reply".into());
+        };
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for region in regions
+            .iter()
+            .filter(|r| r.readable() && r.path.contains(module))
+        {
+            match ranges.last_mut() {
+                Some(last) if last.1 == region.start => last.1 = region.end,
+                _ => ranges.push((region.start, region.end)),
+            }
+        }
+        if ranges.is_empty() {
+            return Err(format!(
+                "no readable region has {module} in its path; see memory_map"
+            ));
+        }
+        Ok(ranges)
+    }
+
     fn search_memory(&mut self, args: &Value) -> Outcome {
         let pid = pid(args)?;
-        let pattern = match (text(args, "hex"), text(args, "text")) {
-            (Some(hex), None) => parse_hex_bytes(hex)?,
-            (None, Some(text)) => text.as_bytes().to_vec(),
+        let signature = match (text(args, "hex"), text(args, "text")) {
+            (Some(hex), None) => Signature::parse(hex)?,
+            (None, Some(text)) => Signature::exact(text.as_bytes()),
             _ => return Err("give exactly one of hex and text".into()),
         };
         let max = number(args, "max")?.unwrap_or(50).clamp(1, 1000) as u32;
-        let cmd = Command::Scan {
-            pid,
-            writable_only: args
-                .get("writable_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            max_matches: max,
+        let writable_only = args
+            .get("writable_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Where to look: everywhere, unless a file or a range was named.
+        let ranges = match (text(args, "module"), args.get("address")) {
+            (Some(module), _) => Some(self.module_ranges(pid, module)?),
+            (None, Some(value)) if !value.is_null() => {
+                let start = self.address(pid, Some(value))?;
+                let len = number(args, "length")?
+                    .filter(|&len| len > 0)
+                    .ok_or("with address, length says how many bytes to search")?;
+                Some(vec![(start, start.saturating_add(len))])
+            }
+            _ => None,
         };
-        let Reply::Matches { addrs, truncated } = self.link()?.call(cmd, &pattern)?.0 else {
-            return Err("unexpected reply".into());
-        };
+        let mut addrs = Vec::new();
+        let mut truncated = false;
+        match ranges {
+            // Plain bytes everywhere: asked the way a daemon of any age knows.
+            None if signature.is_exact() => {
+                let cmd = Command::Scan {
+                    pid,
+                    writable_only,
+                    max_matches: max,
+                };
+                let Reply::Matches {
+                    addrs: found,
+                    truncated: more,
+                } = self.link()?.call(cmd, &signature.pattern)?.0
+                else {
+                    return Err("unexpected reply".into());
+                };
+                (addrs, truncated) = (found, more);
+            }
+            ranges => {
+                let payload = signature.payload();
+                for range in ranges.map_or(vec![None], |list| list.into_iter().map(Some).collect())
+                {
+                    if addrs.len() >= max as usize {
+                        truncated = true;
+                        break;
+                    }
+                    let cmd = Command::FindSignature {
+                        pid,
+                        start: range.map(|(start, _)| start),
+                        end: range.map(|(_, end)| end),
+                        writable_only,
+                        max_matches: max - addrs.len() as u32,
+                    };
+                    let reply = self.link()?.call(cmd, &payload).map_err(outdated)?.0;
+                    let Reply::Matches {
+                        addrs: found,
+                        truncated: more,
+                    } = reply
+                    else {
+                        return Err("unexpected reply".into());
+                    };
+                    addrs.extend(found);
+                    truncated |= more;
+                }
+            }
+        }
         let places = self.locate(pid, &addrs)?;
         let mut out = format!(
             "{} match{}{}\n",
@@ -1441,6 +1522,12 @@ impl Server {
         );
         for (addr, place) in addrs.iter().zip(places) {
             let _ = writeln!(out, "{}  {}", hex(*addr), place.unwrap_or_default());
+        }
+        if addrs.is_empty() && !signature.is_exact() {
+            out.push_str(
+                "(no code or data fits; a signature that is too exact misses other builds: \
+                 leave open every byte that holds an address or an offset)\n",
+            );
         }
         Ok(out)
     }
