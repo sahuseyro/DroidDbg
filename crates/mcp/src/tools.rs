@@ -802,10 +802,16 @@ impl Server {
             return Err("unexpected reply".into());
         };
         let file = name.split('@').next().unwrap_or(name);
-        let parts: Vec<&MapRegion> = regions
-            .iter()
-            .filter(|r| r.path.starts_with('/') && r.path.rsplit('/').next() == Some(file))
-            .collect();
+        // The file's own mappings, and memory right after one that is no
+        // file: the room it leaves for variables that start out as nothing.
+        let mut parts: Vec<&MapRegion> = Vec::new();
+        for region in &regions {
+            let own = region.path.starts_with('/') && region.path.rsplit('/').next() == Some(file);
+            let follows = parts.last().is_some_and(|last| last.end == region.start);
+            if own || (follows && !region.path.starts_with('/')) {
+                parts.push(region);
+            }
+        }
         if parts.is_empty() {
             return Ok(None);
         }

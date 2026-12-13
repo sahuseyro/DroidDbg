@@ -35,7 +35,20 @@ struct Segment {
     offset: u64,
     vaddr: u64,
     file_size: u64,
+    /// How much memory the part takes. More than is in the file where it
+    /// ends in variables that start out as nothing, for which the file
+    /// only says how much room to leave.
+    mem_size: u64,
 }
+
+/// The largest page an Android device has; a part of a file takes up
+/// memory to the end of its last one.
+const PAGE: u64 = 0x4000;
+
+/// How many mappings back from one that is no file its file is looked
+/// for: the room left after a file's last part comes right after it, in
+/// one mapping or two.
+const ROOM_AFTER: usize = 3;
 
 struct Symbol {
     addr: u64,
@@ -335,6 +348,7 @@ impl Module {
                     offset,
                     vaddr: s.address(),
                     file_size,
+                    mem_size: s.size(),
                 }
             })
             .collect();
@@ -411,6 +425,7 @@ impl Module {
                 .iter()
                 .filter(|s| s.offset <= offset)
                 .max_by_key(|s| s.offset)
+                .filter(|s| offset - s.offset < s.mem_size.next_multiple_of(PAGE))
                 .map(|s| offset - s.offset + s.vaddr)
         })
     }
@@ -586,6 +601,43 @@ impl Process<'_> {
         module.map(|m| (base, m))
     }
 
+    /// The file `addr` belongs to, where in that file its image starts,
+    /// the image, and the address the image gives the place. Memory that
+    /// is no file belongs to the file mapped right before it when that
+    /// file leaves room there: its variables that start out as nothing.
+    fn located(&mut self, addr: u64) -> Option<(String, u64, Arc<Module>, u64)> {
+        let index = self.regions.partition_point(|r| r.end <= addr);
+        let region = self.regions.get(index).filter(|r| r.start <= addr)?.clone();
+        if let Some((base, module)) = self.module(&region) {
+            let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
+            let vaddr = module.vaddr_near(offset)?;
+            return Some((region.path, base, module, vaddr));
+        }
+        if region.path.starts_with('/') {
+            return None;
+        }
+        let mut next = region.start;
+        for back in (index.saturating_sub(ROOM_AFTER)..index).rev() {
+            let before = self.regions[back].clone();
+            if before.end != next {
+                return None;
+            }
+            next = before.start;
+            if !before.path.starts_with('/') {
+                continue;
+            }
+            let (base, module) = self.module(&before)?;
+            let last = (before.offset + (before.end - before.start - 1)).checked_sub(base)?;
+            let vaddr = module.vaddr_near(last)? + (addr - before.end) + 1;
+            let room = module
+                .segments
+                .iter()
+                .any(|s| vaddr >= s.vaddr && vaddr - s.vaddr < s.mem_size);
+            return room.then_some((before.path, base, module, vaddr));
+        }
+        None
+    }
+
     /// The symbol `addr` lies in.
     pub fn name(&mut self, addr: u64) -> Option<SymbolRef> {
         let mut symbol = self.name_as_stored(addr)?;
@@ -598,12 +650,10 @@ impl Process<'_> {
     /// of the same name, where the readable form may leave it a C
     /// function's.
     pub fn name_as_stored(&mut self, addr: u64) -> Option<SymbolRef> {
-        let region = self.region_at(addr)?.clone();
-        let (base, module) = self.module(&region)?;
-        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
-        let (symbol, offset) = module.lookup(module.vaddr_at(offset)?)?;
+        let (path, _, module, vaddr) = self.located(addr)?;
+        let (symbol, offset) = module.lookup(vaddr)?;
         Some(SymbolRef {
-            module: short_name(&region.path).to_string(),
+            module: short_name(&path).to_string(),
             name: symbol.name.to_string(),
             offset,
         })
@@ -612,16 +662,14 @@ impl Process<'_> {
     /// The library or program `addr` lies in, and the address the file
     /// itself gives the place.
     pub fn image(&mut self, addr: u64) -> Option<ImageRef> {
-        let region = self.region_at(addr)?.clone();
-        let (base, module) = self.module(&region)?;
-        let offset = (region.offset + (addr - region.start)).checked_sub(base)?;
-        let name = short_name(&region.path);
+        let (path, base, _, vaddr) = self.located(addr)?;
+        let name = short_name(&path);
         Some(ImageRef {
             module: match base {
                 0 => name.to_string(),
                 base => format!("{name}@{base:#x}"),
             },
-            addr: module.vaddr_near(offset)?,
+            addr: vaddr,
         })
     }
 
@@ -900,6 +948,34 @@ impl Process<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Room a file only says to leave, and more of it than a page.
+    #[no_mangle]
+    static mut DROIDDBG_ROOM_LEFT: [u8; 0x1_0000] = [0; 0x1_0000];
+
+    #[test]
+    fn a_variable_the_file_only_leaves_room_for_is_named() {
+        let me = std::process::id() as i32;
+        let mut symbols = Symbols::default();
+        let mut process = symbols.process(me).unwrap();
+
+        let start = std::ptr::addr_of!(DROIDDBG_ROOM_LEFT) as u64;
+        for into in [0, 0x8000, 0xffff] {
+            let name = process
+                .name(start + into)
+                .expect("the variable has a symbol");
+            assert_eq!(name.name, "DROIDDBG_ROOM_LEFT", "at {into:#x}");
+            assert_eq!(name.offset, into);
+        }
+        // Some of it is in memory that is no file, and still the file's.
+        let outside = (0..0x1_0000).step_by(0x1000).any(|into| {
+            let region = process.region_at(start + into).unwrap();
+            !region.path.starts_with('/')
+        });
+        assert!(outside, "all of the variable is in the file's own mappings");
+        let image = process.image(start + 0xffff).unwrap();
+        assert_eq!(image.addr, process.image(start).unwrap().addr + 0xffff);
+    }
 
     #[test]
     fn names_a_libc_function_in_this_process() {
