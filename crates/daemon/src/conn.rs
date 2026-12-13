@@ -13,9 +13,9 @@ use droiddbg_core::{arm32, changed, ehabi, jni, mem, procfs, refs, regs, strings
 use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{
     guard, read_frame, write_frame, BreakpointInfo, CodeChange, CodeMode, Command, ComparedCode,
-    ErrorCode, ErrorInfo, Event, Frame, ImportSlot, Instruction, InstructionKind, NativeMethodInfo,
-    ProtoError, Reference, Refers, Registers, Reply, Request, Response, ServerMessage, StackFrame,
-    SymbolRef, Watchpoint, PROTOCOL_VERSION,
+    ErrorCode, ErrorInfo, Event, Frame, FunctionInfo, ImportSlot, Instruction, InstructionKind,
+    NativeMethodInfo, ProtoError, Reference, Refers, Registers, Reply, Request, Response,
+    ServerMessage, StackFrame, SymbolRef, Watchpoint, PROTOCOL_VERSION,
 };
 
 use crate::{android, anr, launch, pseudo};
@@ -516,45 +516,7 @@ impl Conn {
         let narrow = procfs::is_32bit(pid);
         let memory = mem::ProcMem::open(pid, false)?;
         let mut process = self.symbols.process(pid)?;
-        let mut paths: Vec<&str> = process
-            .regions()
-            .iter()
-            .filter(|r| r.path.starts_with('/') && r.path.contains(module))
-            .map(|r| r.path.as_str())
-            .collect();
-        paths.sort_unstable();
-        paths.dedup();
-        let path = match paths.as_slice() {
-            [one] => one.to_string(),
-            [] => {
-                return Err(Fail(
-                    ErrorCode::BadRequest,
-                    format!("no mapped file has {module} in its path"),
-                ))
-            }
-            many => {
-                return Err(Fail(
-                    ErrorCode::BadRequest,
-                    format!(
-                        "{} files have {module} in their path: {}",
-                        many.len(),
-                        many.join(", ")
-                    ),
-                ))
-            }
-        };
-        // The copy that runs: the one with code in it.
-        let Some(code) = process
-            .regions()
-            .iter()
-            .find(|r| r.path == path && r.executable())
-            .map(|r| r.start)
-        else {
-            return Err(Fail(
-                ErrorCode::BadRequest,
-                format!("{path} is mapped, but none of it as code"),
-            ));
-        };
+        let (path, code) = code_file(&process, module)?;
         let width = if narrow { 4 } else { 8 };
         let imports = process
             .imports(code)
@@ -581,6 +543,32 @@ impl Conn {
             })
             .collect();
         Ok((Reply::Imports { path, imports }, Vec::new()))
+    }
+
+    /// Every function of the file of `pid` whose path has `module` in it,
+    /// named or not, lowest first.
+    fn functions(&mut self, pid: i32, module: &str, max: u32) -> Result<(Reply, Vec<u8>), Fail> {
+        let mut process = self.symbols.process(pid)?;
+        let (path, code) = code_file(&process, module)?;
+        let all = process.functions(code);
+        let total = all.len() as u32;
+        let functions = all
+            .into_iter()
+            .take(max as usize)
+            .map(|f| FunctionInfo {
+                addr: f.addr,
+                len: f.len,
+                name: f.name,
+            })
+            .collect();
+        Ok((
+            Reply::Functions {
+                path,
+                functions,
+                total,
+            },
+            Vec::new(),
+        ))
     }
 
     /// The native-method tables in the libraries of `pid`.
@@ -1123,6 +1111,9 @@ impl Conn {
                 self.changed_code(pid, module.as_deref(), max)
             }
             Command::Imports { pid, module } => self.imports(pid, &module),
+            Command::Functions { pid, module, max } => {
+                self.functions(pid, &module, max.min(MAX_LISTED))
+            }
             Command::NativeMethods { pid, module, max } => {
                 self.native_methods(pid, module.as_deref(), max)
             }
@@ -1459,6 +1450,50 @@ fn breakpoints(details: Vec<BreakpointInfo>) -> Reply {
     Reply::Breakpoints {
         addrs: details.iter().map(|b| b.addr).collect(),
         details,
+    }
+}
+
+/// The one mapped file whose path has `module` in it, and where in memory
+/// the copy of it that runs, the one with code in it, has its code.
+fn code_file(process: &Process, module: &str) -> Result<(String, u64), Fail> {
+    let mut paths: Vec<&str> = process
+        .regions()
+        .iter()
+        .filter(|r| r.path.starts_with('/') && r.path.contains(module))
+        .map(|r| r.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let path = match paths.as_slice() {
+        [one] => one.to_string(),
+        [] => {
+            return Err(Fail(
+                ErrorCode::BadRequest,
+                format!("no mapped file has {module} in its path"),
+            ))
+        }
+        many => {
+            return Err(Fail(
+                ErrorCode::BadRequest,
+                format!(
+                    "{} files have {module} in their path: {}",
+                    many.len(),
+                    many.join(", ")
+                ),
+            ))
+        }
+    };
+    let code = process
+        .regions()
+        .iter()
+        .find(|r| r.path == path && r.executable())
+        .map(|r| r.start);
+    match code {
+        Some(code) => Ok((path, code)),
+        None => Err(Fail(
+            ErrorCode::BadRequest,
+            format!("{path} is mapped, but none of it as code"),
+        )),
     }
 }
 

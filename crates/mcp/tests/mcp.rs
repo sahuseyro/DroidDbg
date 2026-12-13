@@ -652,6 +652,126 @@ fn code_changed_in_memory_is_told_from_its_file() {
     assert!(back.contains(": 1 change."), "{back}");
 }
 
+/// The line of `listing` for the function at `addr`, if it has one.
+fn line_at(listing: &str, addr: u64) -> Option<&str> {
+    let start = format!("{addr:#x}  ");
+    listing.lines().find(|line| line.starts_with(&start))
+}
+
+#[test]
+fn functions_are_listed_also_where_no_symbol_names_them() {
+    let mut mcp = Mcp::start("functions");
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    // libc names its functions: malloc is listed where find_symbols has it.
+    let malloc = function_addr(&mut mcp, pid, "malloc");
+    let named = mcp.ok(
+        "functions",
+        json!({"pid": pid, "module": "libc", "filter": "malloc"}),
+    );
+    let line = line_at(&named, malloc).unwrap_or_else(|| panic!("{named}"));
+    assert!(line.ends_with(" malloc"), "{line}");
+
+    // The shell is stripped of its names; its unwind table still has its
+    // functions, the largest first when asked for.
+    let program = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    let program = program.to_str().unwrap();
+    let all = mcp.ok(
+        "functions",
+        json!({"pid": pid, "module": program, "unnamed": true, "sort": "size", "max": 30}),
+    );
+    let head = all.lines().next().unwrap();
+    let total: usize = head
+        .split(" has ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{all}"));
+    assert!(total > 50, "{all}");
+    let sizes: Vec<u64> = all
+        .lines()
+        .filter(|line| line.starts_with("0x"))
+        .map(|line| line.split_whitespace().nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 30, "{all}");
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{all}");
+    assert!(all
+        .lines()
+        .filter(|l| l.starts_with("0x"))
+        .all(|l| l.ends_with("(no name)")));
+    // Each starts a function: the largest reads back as code from there.
+    let largest = all.lines().find(|l| l.starts_with("0x")).unwrap();
+    let addr = largest.split_whitespace().next().unwrap();
+    let code = mcp.ok(
+        "disassemble",
+        json!({"pid": pid, "address": addr, "count": 4}),
+    );
+    assert!(code.contains(addr.trim_start_matches("0x")), "{code}");
+
+    let (text, failed) = mcp.tool(
+        "functions",
+        json!({"pid": pid, "module": "libc", "sort": "name"}),
+    );
+    assert!(failed && text.contains("sort is address or size"), "{text}");
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn droiddbg_callee_one() -> u32 {
+    std::hint::black_box(1)
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn droiddbg_callee_two() -> u32 {
+    std::hint::black_box(2)
+}
+
+/// Calls one twice and two once, directly, and `through` by its address.
+#[no_mangle]
+#[inline(never)]
+extern "C" fn droiddbg_caller(through: extern "C" fn() -> u32) -> u32 {
+    droiddbg_callee_one()
+        .wrapping_add(droiddbg_callee_two())
+        .wrapping_add(droiddbg_callee_one())
+        .wrapping_add(through())
+}
+
+#[test]
+fn what_a_function_calls_is_listed() {
+    let mut mcp = Mcp::start("calls");
+    let me = std::process::id();
+    let through: extern "C" fn() -> u32 = std::hint::black_box(droiddbg_callee_two);
+    assert_eq!(droiddbg_caller(through), 6);
+    let caller = droiddbg_caller as *const () as usize as u64;
+    // Any address inside the function will do.
+    let calls = mcp.ok(
+        "calls",
+        json!({"pid": me, "address": format!("{:#x}", caller + 4)}),
+    );
+    assert!(
+        calls.starts_with(&format!("droiddbg_caller at {caller:#x}, ")),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("and makes 1 call through a register"),
+        "{calls}"
+    );
+    let one = line_at(&calls, droiddbg_callee_one as *const () as usize as u64)
+        .unwrap_or_else(|| panic!("{calls}"));
+    assert!(
+        one.contains("!droiddbg_callee_one  x2  first from 0x"),
+        "{one}"
+    );
+    let two = line_at(&calls, droiddbg_callee_two as *const () as usize as u64)
+        .unwrap_or_else(|| panic!("{calls}"));
+    assert!(two.contains("!droiddbg_callee_two  first from"), "{two}");
+
+    let (text, failed) = mcp.tool("calls", json!({"pid": me, "address": "0x10"}));
+    assert!(failed && text.contains("is not mapped"), "{text}");
+}
+
 #[test]
 fn a_debugging_session_through_tools() {
     let mut mcp = Mcp::start("session");

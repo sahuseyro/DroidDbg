@@ -123,6 +123,10 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
   hands to `RegisterNatives`, found by their look even when the library
   names nothing, and the `Java_` functions, each with its Java name and
   signature
+- A library's functions listed (MCP), named or not: one stripped of its
+  names still has them in its unwind table; sorted by size, the largest
+  first, they show where most of its work is; and what one of them calls,
+  directly or through a register
 - Dumps to files (command line and MCP): any stretch of memory; a loaded
   library laid out again as an ELF file, as it is after it unpacked or
   decrypted itself, ready for Ghidra or IDA; and the dex files of Java code

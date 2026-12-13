@@ -243,6 +243,15 @@ pub enum Command {
         pid: i32,
         module: String,
     },
+    /// Every function of the file whose path contains `module`, lowest
+    /// first: those its symbols name and those only its unwind table
+    /// knows, as in a library stripped of its symbols. Replies `functions`.
+    Functions {
+        pid: i32,
+        module: String,
+        #[serde(default = "default_max_matches")]
+        max: u32,
+    },
     /// Finds the tables of `JNINativeMethod` a library hands to
     /// `RegisterNatives`, which say which function carries out which Java
     /// `native` method, by their look in the libraries' data. Replies
@@ -464,6 +473,13 @@ pub enum Reply {
         /// The file the imports are of.
         path: String,
         imports: Vec<ImportSlot>,
+    },
+    Functions {
+        /// The file the functions are of.
+        path: String,
+        functions: Vec<FunctionInfo>,
+        /// How many the file has, of which `functions` holds the first.
+        total: u32,
     },
     NativeMethods {
         methods: Vec<NativeMethodInfo>,
@@ -720,6 +736,17 @@ pub struct NativeMethodInfo {
     pub symbol: Option<SymbolRef>,
     /// The file the table is in.
     pub path: String,
+}
+
+/// One function of a file, where it is in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionInfo {
+    pub addr: u64,
+    /// How many bytes long it is; 0 where nothing says.
+    pub len: u64,
+    /// Its name, demangled, where a symbol gives it one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One slot of a file's imports.

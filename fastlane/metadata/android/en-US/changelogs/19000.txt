@@ -1,0 +1,2 @@
+• From a computer (MCP): list every function of a library, also one stripped of its names, the largest first if asked
+• From a computer (MCP): list what a function calls, directly or through a register

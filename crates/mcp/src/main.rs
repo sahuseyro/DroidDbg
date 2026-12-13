@@ -84,7 +84,8 @@ lead from a text to the code that uses it; value_search and value_refine find wh
 is kept; trace_syscalls and syscall_log show the files and sockets a process touches; signals \
 chooses which signals stop the process, to catch a crash where it happens; changed_code \
 finds hooks and patches in loaded code and imports redirected ones in import tables; \
-jni_methods leads from a Java native method to its code; dump_module, find_dex and dump_memory save libraries, \
+jni_methods leads from a Java native method to its code; functions lists a library's \
+functions, also those of one stripped of its names, and calls what one of them calls; dump_module, find_dex and dump_memory save libraries, \
 Java code and memory to files for other tools, as they are after unpacking; patches \
 and revert_patch undo memory writes. Attaching stops the process, \
 so do not leave it attached longer than needed. Addresses are hexadecimal, and function names \

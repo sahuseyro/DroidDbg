@@ -1,0 +1,2 @@
+• Bilgisayardan (MCP): bir kütüphanenin tüm fonksiyonlarını listeleme, isimleri silinmiş olsa bile; istenirse en büyükten başlayarak
+• Bilgisayardan (MCP): bir fonksiyonun neleri çağırdığını listeleme, doğrudan ya da bir register üzerinden

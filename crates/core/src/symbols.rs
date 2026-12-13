@@ -6,7 +6,7 @@
 //! is found too: the ELF image then starts somewhere inside the file, at
 //! the offset of one of the file's mappings.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -59,6 +59,17 @@ struct Symbol {
     data: bool,
     /// Code in the Thumb encoding of 32-bit ARM.
     thumb: bool,
+}
+
+/// One function of a file, as [`Process::functions`] lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    /// Where it starts in memory.
+    pub addr: u64,
+    /// How many bytes long it is; 0 where nothing says.
+    pub len: u64,
+    /// Its name, demangled, where a symbol gives it one.
+    pub name: Option<String>,
 }
 
 /// The parts of one ELF image the debugger uses.
@@ -798,6 +809,53 @@ impl Process<'_> {
             })
         })();
         found.unwrap_or_default()
+    }
+
+    /// Every function of the file mapped at `addr`, lowest first, where it
+    /// is in memory: those a symbol names and those only the unwind table
+    /// knows of, which a file stripped of its symbols still has.
+    pub fn functions(&mut self, addr: u64) -> Vec<Function> {
+        let Some(region) = self.region_at(addr).cloned() else {
+            return Vec::new();
+        };
+        let Some((base, module)) = self.module(&region) else {
+            return Vec::new();
+        };
+        let mut by_start: BTreeMap<u64, (u64, Option<&str>)> = BTreeMap::new();
+        for &(start, end) in &module.functions {
+            by_start.entry(start).or_insert((end - start, None));
+        }
+        for symbol in module.symbols.iter().filter(|s| !s.data) {
+            let entry = by_start.entry(symbol.addr).or_insert((0, None));
+            if symbol.size > 0 {
+                entry.0 = symbol.size;
+            }
+            entry.1 = Some(&symbol.name);
+        }
+        // Each part of the file is placed whole: where one went is worked
+        // out once.
+        let mut placed: HashMap<u64, Option<u64>> = HashMap::new();
+        let mut out = Vec::with_capacity(by_start.len());
+        for (vaddr, (len, name)) in by_start {
+            let Some(segment) = module
+                .segments
+                .iter()
+                .find(|s| vaddr >= s.vaddr && vaddr - s.vaddr < s.file_size)
+            else {
+                continue;
+            };
+            let at = *placed
+                .entry(segment.vaddr)
+                .or_insert_with(|| self.placed(&region.path, base, &module, segment.vaddr));
+            if let Some(at) = at {
+                out.push(Function {
+                    addr: at + (vaddr - segment.vaddr),
+                    len,
+                    name: name.map(demangle),
+                });
+            }
+        }
+        out
     }
 
     /// How many bytes the function that starts at exactly `addr` is long,

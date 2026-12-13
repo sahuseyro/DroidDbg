@@ -16,8 +16,9 @@ use droiddbg_proto::{
     signal,
     signature::Signature,
     BreakRule, BreakpointInfo, Captured, CodeMode, Command, ComparedCode, ExitStatus, HitRecord,
-    ImportSlot, Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo,
-    StopReason, SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
+    ImportSlot, Instruction, InstructionKind, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter,
+    StopInfo, StopReason, SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess,
+    MAX_CAPTURES,
 };
 use serde_json::{json, Value};
 
@@ -172,6 +173,26 @@ const TOOLS: &[Tool] = &[
             ("module", "string", "The file, by part of its path, such as \"libgame.so\"", true),
             ("all", "boolean", "List every slot, not only those that lead elsewhere", false),
             ("filter", "string", "Only names that contain this", false),
+        ],
+    },
+    Tool {
+        name: "functions",
+        about: "List the functions of a library or program: those its symbols name and those only its unwind table knows of, so also every function of a library stripped of its names, where find_symbols finds nothing. Each line gives the address, ready for disassemble, decompile or set_breakpoint, the size and the name if there is one. Sorted by size, the largest first, it shows where most of a stripped library's work is. Needs no attach.",
+        params: &[
+            PID,
+            ("module", "string", "The file, by part of its path, such as \"libgame.so\"", true),
+            ("filter", "string", "Only names that contain this", false),
+            ("unnamed", "boolean", "Only the functions no symbol names", false),
+            ("sort", "string", "address (default) or size, the largest first", false),
+            ("max", "integer", "Most functions to list, default 200", false),
+        ],
+    },
+    Tool {
+        name: "calls",
+        about: "List what a function calls: every function it calls directly, with its name, how often and from where first, the jumps that leave it for another function, and the calls it makes through a register, whose target is known only while it runs (set a breakpoint there to see it). The whole function is read, from where its file says it starts to where it ends; find_references gives the other direction, who calls it. Needs no attach.",
+        params: &[
+            PID,
+            ("address", "string", "Any address in the function, or its name", true),
         ],
     },
     Tool {
@@ -1121,6 +1142,8 @@ impl Server {
             "find_dex" => self.find_dex(args),
             "changed_code" => self.changed_code(args),
             "imports" => self.imports(args),
+            "functions" => self.functions(args),
+            "calls" => self.calls(args),
             "jni_methods" => self.jni_methods(args),
             "disassemble" => self.disassemble(args),
             "find_symbols" => self.find_symbols(args),
@@ -2272,6 +2295,229 @@ impl Server {
             if elsewhere == 1 { "s" } else { "" }
         );
         Ok(head + &out)
+    }
+
+    fn functions(&mut self, args: &Value) -> Outcome {
+        const SHOWN: usize = 200;
+        let pid = pid(args)?;
+        let module = text(args, "module").ok_or("module is required")?;
+        let filter = text(args, "filter").map(str::to_lowercase);
+        let unnamed = args
+            .get("unnamed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let by_size = match text(args, "sort") {
+            None | Some("address") => false,
+            Some("size") => true,
+            Some(other) => return Err(format!("sort is address or size, not {other}")),
+        };
+        let max = args
+            .get("max")
+            .and_then(Value::as_u64)
+            .unwrap_or(SHOWN as u64)
+            .clamp(1, 10_000) as usize;
+        // Every function is asked for: the sorting and the filter are done here.
+        let cmd = Command::Functions {
+            pid,
+            module: module.to_string(),
+            max: 10_000,
+        };
+        let Reply::Functions {
+            path,
+            mut functions,
+            total,
+        } = self.link()?.call(cmd, &[]).map_err(outdated)?.0
+        else {
+            return Err("unexpected reply".into());
+        };
+        let named = functions.iter().filter(|f| f.name.is_some()).count();
+        let read = functions.len();
+        functions.retain(|f| match (&f.name, &filter) {
+            (Some(_), _) if unnamed => false,
+            (None, Some(_)) => false,
+            (Some(name), Some(filter)) => name.to_lowercase().contains(filter),
+            _ => true,
+        });
+        if by_size {
+            functions.sort_by(|a, b| b.len.cmp(&a.len).then(a.addr.cmp(&b.addr)));
+        }
+        let short = path.rsplit('/').next().unwrap_or(&path);
+        let mut out = format!(
+            "{short} has {total} function{}; of the {read} read, {named} are named.\n",
+            plural(total as usize),
+        );
+        if filter.is_some() || unnamed {
+            let _ = writeln!(out, "{} match.", functions.len());
+        }
+        for f in functions.iter().take(max) {
+            let size = if f.len == 0 {
+                "?".to_string()
+            } else {
+                f.len.to_string()
+            };
+            let _ = writeln!(
+                out,
+                "{}  {size:>7}  {}",
+                hex(f.addr),
+                f.name.as_deref().unwrap_or("(no name)")
+            );
+        }
+        if functions.len() > max {
+            let _ = writeln!(
+                out,
+                "({} more not shown; raise max or use filter)",
+                functions.len() - max
+            );
+        }
+        Ok(out)
+    }
+
+    /// The function `addr` lies in, as its file lists it: its start, its
+    /// length and its name.
+    fn function_around(
+        &mut self,
+        pid: i32,
+        addr: u64,
+    ) -> Result<(u64, u64, Option<String>), String> {
+        let regions = self.regions(pid)?;
+        let region = regions
+            .iter()
+            .find(|r| r.start <= addr && addr < r.end)
+            .ok_or_else(|| format!("{} is not mapped", hex(addr)))?;
+        if !region.path.starts_with('/') {
+            return Err(format!(
+                "{} is in memory that is no file ({}): no table says where its functions are",
+                hex(addr),
+                if region.path.is_empty() {
+                    "anonymous"
+                } else {
+                    &region.path
+                }
+            ));
+        }
+        let cmd = Command::Functions {
+            pid,
+            module: region.path.clone(),
+            max: 10_000,
+        };
+        let Reply::Functions { functions, .. } = self.link()?.call(cmd, &[]).map_err(outdated)?.0
+        else {
+            return Err("unexpected reply".into());
+        };
+        let index = functions.partition_point(|f| f.addr <= addr);
+        let found = index
+            .checked_sub(1)
+            .map(|i| &functions[i])
+            .filter(|f| f.len > 0 && addr - f.addr < f.len)
+            .ok_or_else(|| {
+                format!(
+                    "no function of {} is known to hold {}",
+                    region.path,
+                    hex(addr)
+                )
+            })?;
+        Ok((found.addr, found.len, found.name.clone()))
+    }
+
+    fn calls(&mut self, args: &Value) -> Outcome {
+        /// Most instructions read of one function.
+        const MOST: u64 = 20_000;
+        let pid = pid(args)?;
+        let addr = self.address(pid, args.get("address"))?;
+        let (start, len, name) = self.function_around(pid, addr)?;
+        let end = start + len;
+        // What each target is called, how often, and where first.
+        let mut direct: Vec<(u64, Option<SymbolRef>, usize, u64, bool)> = Vec::new();
+        let mut indirect: Vec<(u64, String)> = Vec::new();
+        let mut at = start;
+        let mut read = 0;
+        while at < end && read < MOST {
+            let cmd = Command::Disasm {
+                pid,
+                addr: at,
+                before: 0,
+                count: 1024,
+                mode: None,
+            };
+            let Reply::Instructions { instructions, .. } = self.link()?.call(cmd, &[])?.0 else {
+                return Err("unexpected reply".into());
+            };
+            let Some(last) = instructions.last() else {
+                break;
+            };
+            let next = last.addr + last.len as u64;
+            for insn in instructions.into_iter().take_while(|i| i.addr < end) {
+                read += 1;
+                // A jump out of the function is a call that does not return here.
+                let leaves = insn.kind == InstructionKind::Jump
+                    && insn.target.is_some_and(|t| t < start || t >= end);
+                if insn.kind != InstructionKind::Call && !leaves {
+                    continue;
+                }
+                match insn.target {
+                    Some(target) => match direct.iter_mut().find(|d| d.0 == target) {
+                        Some(seen) => seen.2 += 1,
+                        None => direct.push((target, insn.target_symbol, 1, insn.addr, leaves)),
+                    },
+                    None if insn.kind == InstructionKind::Call => {
+                        indirect.push((insn.addr, insn.text))
+                    }
+                    None => {}
+                }
+            }
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        let title = match &name {
+            Some(name) => format!("{name} at {}", hex(start)),
+            None => format!("the function at {}", hex(start)),
+        };
+        let mut out = format!(
+            "{title}, {len} bytes, calls {} function{}",
+            direct.len(),
+            plural(direct.len())
+        );
+        if !indirect.is_empty() {
+            let _ = write!(
+                out,
+                " and makes {} call{} through a register",
+                indirect.len(),
+                plural(indirect.len())
+            );
+        }
+        out.push_str(":\n");
+        for (target, symbol, times, first, leaves) in &direct {
+            let named = match symbol {
+                Some(s) if s.offset == 0 => format!("{}!{}", s.module, s.name),
+                Some(s) => format!("{}!{}+{:#x}", s.module, s.name, s.offset),
+                None => "(no name)".into(),
+            };
+            let _ = writeln!(
+                out,
+                "{}  {named}{}{}  first from {}",
+                hex(*target),
+                if *times > 1 {
+                    format!("  x{times}")
+                } else {
+                    String::new()
+                },
+                if *leaves {
+                    "  (jumped to, not returned from)"
+                } else {
+                    ""
+                },
+                hex(*first)
+            );
+        }
+        for (at, text) in &indirect {
+            let _ = writeln!(out, "{}  {text}", hex(*at));
+        }
+        if read >= MOST {
+            let _ = writeln!(out, "(only the first {MOST} instructions were read)");
+        }
+        Ok(out)
     }
 
     fn find_dex(&mut self, args: &Value) -> Outcome {

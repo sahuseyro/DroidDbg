@@ -150,6 +150,8 @@ stays right when the program is started again.
 | `dump_module` | Saves a loaded library as an ELF file again, built from memory: as it is after it unpacked, decrypted or patched itself, for Ghidra, IDA or radare2 |
 | `changed_code` | Compares every loaded library's code with its file on the device: lists inline hooks and patches with the bytes before and after, what the new code does and where it leads; names libraries whose code was unpacked in memory; lists executable memory that is no file |
 | `jni_methods` | Which native function carries out which Java `native` method: from the tables handed to `RegisterNatives`, found by their look even in a library that names nothing, and from `Java_` functions |
+| `functions` | Every function of a library, named or not: a stripped library's still come from its unwind table; by address or by size, the largest first |
+| `calls` | What a function calls: each function called directly, how often and from where, jumps that leave it, and calls through a register |
 | `imports` | What a library takes from other files (its GOT) and where each slot leads now; flags slots sent somewhere other than their name says, as hooks on imports do |
 | `find_dex` | Lists the dex files of Java code in memory, also ones an app unpacked at run time and never wrote to disk, and saves them for jadx; a dex whose checksum no longer holds was changed after it was made |
 | `disassemble` | Instructions at an address or function; in a 32-bit process as ARM or Thumb, by the address, the symbol or `mode` |
