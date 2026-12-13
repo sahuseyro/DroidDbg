@@ -64,8 +64,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.BreakRule
 import io.github.sahuseyro.droiddbg.proto.Instruction
 import io.github.sahuseyro.droiddbg.proto.InstructionKind
@@ -248,7 +251,7 @@ private fun NoteEditor(vm: SessionViewModel, addr: ULong) {
             .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Note", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
+            Text(stringResource(R.string.note_title), style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
             Spacer(Modifier.width(8.dp))
             Text(
                 vm.locate(addr)?.label ?: addr.hex(),
@@ -258,14 +261,14 @@ private fun NoteEditor(vm: SessionViewModel, addr: ULong) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(Icons.Filled.Close, "Cancel", onClick = { vm.editNote(null) }, size = 36.dp, background = Color.Transparent)
+            IconButton(Icons.Filled.Close, stringResource(R.string.cancel), onClick = { vm.editNote(null) }, size = 36.dp, background = Color.Transparent)
         }
         Column(Modifier.padding(end = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             TextInput(
                 value = vm.noteLabel,
                 onValueChange = { vm.noteLabel = it },
-                placeholder = "a short name",
-                label = "Label",
+                placeholder = stringResource(R.string.note_label_hint),
+                label = stringResource(R.string.note_label),
                 mono = true,
                 imeAction = ImeAction.Next,
                 height = 44.dp,
@@ -275,8 +278,8 @@ private fun NoteEditor(vm: SessionViewModel, addr: ULong) {
                 TextInput(
                     value = vm.noteComment,
                     onValueChange = { vm.noteComment = it },
-                    placeholder = "what happens here",
-                    label = "Remark",
+                    placeholder = stringResource(R.string.note_remark_hint),
+                    label = stringResource(R.string.note_remark),
                     mono = true,
                     imeAction = ImeAction.Done,
                     onSubmit = vm::submitNote,
@@ -284,14 +287,10 @@ private fun NoteEditor(vm: SessionViewModel, addr: ULong) {
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                Button("Save", onClick = vm::submitNote, height = 44.dp)
+                Button(stringResource(R.string.save), onClick = vm::submitNote, height = 44.dp)
             }
             Text(
-                if (vm.noteAt(addr) == null) {
-                    "Kept with this program and shown again the next time it is opened."
-                } else {
-                    "Save one empty to remove it."
-                },
+                stringResource(if (vm.noteAt(addr) == null) R.string.note_new_help else R.string.note_edit_help),
                 style = Dbg.Caption,
             )
         }
@@ -308,32 +307,40 @@ private fun ReferenceResults(vm: SessionViewModel, found: References, modifier: 
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    when (found.refs.size) {
-                        0 -> "Nothing refers to it"
-                        1 -> "1 reference"
-                        else -> "${found.refs.size}${if (found.truncated) "+" else ""} references"
+                    when (val count = found.refs.size) {
+                        0 -> stringResource(R.string.refs_none_to_it)
+                        else -> pluralStringResource(
+                            R.plurals.refs_count,
+                            count,
+                            "$count${if (found.truncated && count > 1) "+" else ""}",
+                        )
                     },
                     style = Dbg.Small,
                     fontWeight = FontWeight.SemiBold,
                     color = Dbg.Text,
                 )
                 Text(
-                    "to " + (vm.labelAt(found.target) ?: vm.names[found.target]?.label ?: vm.locate(found.target)?.label ?: found.target.hex()),
+                    stringResource(
+                        R.string.refs_to,
+                        vm.labelAt(found.target) ?: vm.names[found.target]?.label ?: vm.locate(found.target)?.label ?: found.target.hex(),
+                    ),
                     style = Dbg.DataTiny,
                     color = Dbg.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(Icons.Filled.Close, "Back to the listing", onClick = vm::closeReferences, size = 36.dp, background = Color.Transparent)
+            IconButton(
+                Icons.Filled.Close,
+                stringResource(R.string.back_to_listing),
+                onClick = vm::closeReferences,
+                size = 36.dp,
+                background = Color.Transparent,
+            )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
         if (found.refs.isEmpty()) {
-            EmptyState(
-                "No reference found",
-                "No loaded code calls or computes this address, and no pointer to it is stored in memory. " +
-                    "Code can still reach it through a register.",
-            )
+            EmptyState(stringResource(R.string.refs_none), stringResource(R.string.refs_none_body))
             return
         }
         LazyColumn(Modifier.fillMaxSize()) {
@@ -346,7 +353,7 @@ private fun ReferenceResults(vm: SessionViewModel, found: References, modifier: 
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        reference.kind.label,
+                        stringResource(reference.kind.labelRes),
                         style = Dbg.DataSmall,
                         fontWeight = FontWeight.Medium,
                         color = when (reference.kind) {
@@ -359,7 +366,8 @@ private fun ReferenceResults(vm: SessionViewModel, found: References, modifier: 
                     )
                     Column(Modifier.weight(1f)) {
                         Text(
-                            vm.labelAt(reference.addr) ?: reference.symbol?.label ?: vm.locate(reference.addr)?.label ?: "unmapped",
+                            vm.labelAt(reference.addr) ?: reference.symbol?.label ?: vm.locate(reference.addr)?.label
+                                ?: stringResource(R.string.unmapped),
                             style = CodeStyle,
                             color = Dbg.Text,
                             maxLines = 1,
@@ -406,8 +414,8 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
             TextInput(
                 value = vm.codeInput,
                 onValueChange = { vm.codeInput = it },
-                placeholder = "0x address or function",
-                label = "Go to",
+                placeholder = stringResource(R.string.code_goto_hint),
+                label = stringResource(R.string.go_to),
                 mono = true,
                 imeAction = ImeAction.Go,
                 onSubmit = vm::submitCodeInput,
@@ -417,7 +425,7 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
             Spacer(Modifier.width(8.dp))
             IconButton(
                 Icons.Filled.MyLocation,
-                "Show the program counter",
+                stringResource(R.string.show_pc),
                 onClick = { pc?.let(vm::openCode) },
                 enabled = pc != null,
                 size = 44.dp,
@@ -441,22 +449,13 @@ fun CodeTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
         when {
             vm.traceOpen -> TraceLog(vm, Modifier.weight(1f))
             pseudocode != null -> PseudocodeView(vm, pseudocode, Modifier.weight(1f))
-            vm.decompiling -> EmptyState(
-                "Reading the function as C",
-                "Working out from its instructions what the function does. A long one takes a few seconds.",
-            )
+            vm.decompiling -> EmptyState(stringResource(R.string.code_decompiling), stringResource(R.string.code_decompiling_body))
             references != null -> ReferenceResults(vm, references, Modifier.weight(1f))
-            vm.referencesLoading -> EmptyState(
-                "Looking for references",
-                "Reading the code of every loaded file for what calls, jumps to or points at the address.",
-            )
+            vm.referencesLoading -> EmptyState(stringResource(R.string.refs_loading), stringResource(R.string.refs_loading_body))
             hits != null -> SymbolResults(vm, hits, Modifier.weight(1f))
-            vm.symbolSearching -> EmptyState("Searching symbols", "Reading the symbol tables of every loaded library. The first search takes longest.")
-            vm.code.isEmpty() && vm.codeLoading -> EmptyState("Reading code", "")
-            vm.code.isEmpty() -> EmptyState(
-                "No code open",
-                "Type an address or part of a function's name, or attach to follow the program counter.",
-            )
+            vm.symbolSearching -> EmptyState(stringResource(R.string.symbols_searching), stringResource(R.string.symbols_searching_body))
+            vm.code.isEmpty() && vm.codeLoading -> EmptyState(stringResource(R.string.code_reading), "")
+            vm.code.isEmpty() -> EmptyState(stringResource(R.string.code_none), stringResource(R.string.code_none_body))
             else -> Listing(vm, pc, Modifier.weight(1f))
         }
     }
@@ -483,7 +482,7 @@ private fun BreakpointStrip(vm: SessionViewModel) {
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Trace", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.CopperLight, maxLines = 1)
+                    Text(stringResource(R.string.trace), style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.CopperLight, maxLines = 1)
                     if (vm.arrivalCount > 0) {
                         Spacer(Modifier.width(7.dp))
                         Text(grouped(vm.arrivalCount), style = Dbg.DataSmall, maxLines = 1)
@@ -639,6 +638,8 @@ private fun WhereBar(vm: SessionViewModel, lines: List<CodeLine>, state: LazyLis
     }
     val symbol = top?.symbol
     val module = symbol?.module ?: top?.let { vm.locate(it.addr)?.name }
+    val unmapped = stringResource(R.string.unmapped)
+    val noSymbols = stringResource(R.string.no_symbols_here)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(34.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -646,11 +647,11 @@ private fun WhereBar(vm: SessionViewModel, lines: List<CodeLine>, state: LazyLis
         Text(
             buildAnnotatedString {
                 withStyle(SpanStyle(color = Dbg.Text, fontWeight = FontWeight.SemiBold)) {
-                    append(symbol?.name ?: module ?: "unmapped")
+                    append(symbol?.name ?: module ?: unmapped)
                 }
                 if (module != null) {
                     withStyle(SpanStyle(color = Dbg.TextFaint, fontSize = Dbg.Caption.fontSize)) {
-                        append(if (symbol != null) "  $module" else "  no symbols here")
+                        append(if (symbol != null) "  $module" else "  $noSymbols")
                     }
                 }
             },
@@ -662,7 +663,7 @@ private fun WhereBar(vm: SessionViewModel, lines: List<CodeLine>, state: LazyLis
         // The function in view, read back as C.
         val shape = RoundedCornerShape(11.dp)
         Text(
-            "As C",
+            stringResource(R.string.as_c),
             style = Dbg.Caption,
             fontWeight = FontWeight.Medium,
             color = if (top != null && !vm.decompiling) Dbg.Text else Dbg.TextGhost,
@@ -815,7 +816,7 @@ private fun Gutter(atPc: Boolean, rule: BreakRule?, onToggle: () -> Unit) {
         Modifier
             .width(GutterWidth)
             .fillMaxHeight()
-            .clickable(role = Role.Switch, onClickLabel = "Toggle breakpoint", onClick = onToggle)
+            .clickable(role = Role.Switch, onClickLabel = stringResource(R.string.toggle_breakpoint), onClick = onToggle)
             .drawBehind {
                 val centre = Offset(size.width / 2 + 1.dp.toPx(), size.height / 2)
                 if (dot > 0f) {
@@ -928,8 +929,8 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
             val info = vm.breakInfo[line.addr]
             if (info != null && info.failed > 0) {
                 Text(
-                    "Its condition could not be worked out ${grouped(info.failed)}× and those arrivals were let by" +
-                        (info.failure?.let { ": $it" } ?: "."),
+                    info.failure?.let { stringResource(R.string.condition_failed_why, grouped(info.failed), it) }
+                        ?: stringResource(R.string.condition_failed, grouped(info.failed)),
                     style = Dbg.Caption,
                     color = Dbg.Danger,
                     maxLines = 3,
@@ -940,7 +941,7 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
         }
         Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                if (rule != null) "Clear" else "Break",
+                stringResource(if (rule != null) R.string.code_clear_breakpoint else R.string.code_break),
                 onClick = { vm.toggleBreakpoint(line.addr) },
                 style = if (rule != null) ButtonStyle.Soft else ButtonStyle.Light,
                 height = 36.dp,
@@ -949,14 +950,14 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
             // A breakpoint that notes each arrival and lets the program run
             // on; for one that is set, whatever it is to do instead.
             Button(
-                if (rule != null) "Edit" else "Trace",
+                stringResource(if (rule != null) R.string.code_edit_rule else R.string.code_trace),
                 onClick = { vm.editRule(line.addr, trace = true) },
                 style = ButtonStyle.Soft,
                 height = 36.dp,
                 modifier = Modifier.weight(1f),
             )
             Button(
-                "Run to",
+                stringResource(R.string.code_run_to),
                 onClick = { vm.runTo(line.addr) },
                 style = ButtonStyle.Soft,
                 enabled = stopped && !vm.busy,
@@ -964,7 +965,7 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 modifier = Modifier.weight(1.1f),
             )
             Button(
-                "Follow",
+                stringResource(R.string.code_follow),
                 onClick = { follow?.let(vm::openCode) },
                 style = ButtonStyle.Soft,
                 enabled = follow != null,
@@ -974,14 +975,14 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
         }
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                "Hex",
+                stringResource(R.string.hex),
                 onClick = { vm.goTo(if (insn.branches) line.addr else insn.target ?: line.addr) },
                 style = ButtonStyle.Soft,
                 height = 36.dp,
                 modifier = Modifier.weight(1f),
             )
             Button(
-                "Refs",
+                stringResource(R.string.refs),
                 onClick = { vm.findReferences(line.addr) },
                 style = ButtonStyle.Soft,
                 enabled = !vm.referencesLoading,
@@ -989,14 +990,14 @@ private fun ActionPanel(vm: SessionViewModel, line: CodeLine) {
                 modifier = Modifier.weight(1f),
             )
             Button(
-                "Note",
+                stringResource(R.string.code_note),
                 onClick = { vm.editNote(line.addr) },
                 style = ButtonStyle.Soft,
                 height = 36.dp,
                 modifier = Modifier.weight(1f),
             )
             Button(
-                "As C",
+                stringResource(R.string.code_as_c),
                 onClick = { vm.decompile(line.addr) },
                 style = ButtonStyle.Soft,
                 enabled = !vm.decompiling,
@@ -1015,17 +1016,23 @@ private fun SymbolResults(vm: SessionViewModel, hits: List<SymbolInfo>, modifier
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                when (hits.size) {
-                    0 -> "No symbol matches"
-                    1 -> "1 symbol"
-                    else -> "${hits.size} symbols"
+                if (hits.isEmpty()) {
+                    stringResource(R.string.symbols_none)
+                } else {
+                    pluralStringResource(R.plurals.symbols_count, hits.size, hits.size)
                 },
                 style = Dbg.Small,
                 fontWeight = FontWeight.SemiBold,
                 color = Dbg.Text,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(Icons.Filled.Close, "Back to the listing", onClick = vm::closeSymbolHits, size = 36.dp, background = Color.Transparent)
+            IconButton(
+                Icons.Filled.Close,
+                stringResource(R.string.back_to_listing),
+                onClick = vm::closeSymbolHits,
+                size = 36.dp,
+                background = Color.Transparent,
+            )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
         LazyColumn(Modifier.fillMaxSize()) {

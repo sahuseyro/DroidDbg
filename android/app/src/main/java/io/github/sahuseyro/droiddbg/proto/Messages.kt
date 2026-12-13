@@ -2,6 +2,8 @@
 
 package io.github.sahuseyro.droiddbg.proto
 
+import androidx.annotation.StringRes
+import io.github.sahuseyro.droiddbg.R
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -388,14 +390,14 @@ data class FoundString(val addr: ULong, val text: String, val wide: Boolean = fa
 data class Reference(val addr: ULong, val kind: RefKind, val symbol: SymbolRef? = null)
 
 @Serializable
-enum class RefKind(val label: String) {
-    @SerialName("call") Call("call"),
-    @SerialName("jump") Jump("jump"),
-    @SerialName("branch") Branch("branch"),
+enum class RefKind(@StringRes val labelRes: Int) {
+    @SerialName("call") Call(R.string.ref_call),
+    @SerialName("jump") Jump(R.string.ref_jump),
+    @SerialName("branch") Branch(R.string.ref_branch),
     /** Code that computes the address or reads what is stored there. */
-    @SerialName("address") Address("uses"),
+    @SerialName("address") Address(R.string.ref_uses),
     /** Memory holding the address as a pointer. */
-    @SerialName("pointer") Pointer("pointer"),
+    @SerialName("pointer") Pointer(R.string.ref_pointer),
 }
 
 @Serializable
@@ -408,13 +410,13 @@ enum class ValueKind {
 }
 
 @Serializable
-enum class ScanFilter(val label: String) {
-    @SerialName("equal") Equal("Equal"),
-    @SerialName("changed") Changed("Changed"),
-    @SerialName("unchanged") Unchanged("Same"),
-    @SerialName("increased") Increased("Higher"),
-    @SerialName("decreased") Decreased("Lower"),
-    @SerialName("any") Any("Any"),
+enum class ScanFilter(@StringRes val labelRes: Int) {
+    @SerialName("equal") Equal(R.string.filter_equal),
+    @SerialName("changed") Changed(R.string.filter_changed),
+    @SerialName("unchanged") Unchanged(R.string.filter_same),
+    @SerialName("increased") Increased(R.string.filter_higher),
+    @SerialName("decreased") Decreased(R.string.filter_lower),
+    @SerialName("any") Any(R.string.filter_any),
 }
 
 @Serializable

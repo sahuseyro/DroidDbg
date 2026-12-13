@@ -210,6 +210,7 @@ In the app:
   for one or all
 - System call log in the thread tab, live while the program runs
 - Attach, pause, step into, over and out, run and detach from any tab
+- In English, and in Turkish on a phone set to Turkish
 
 ## Installing
 

@@ -57,8 +57,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.ui.Button
 import io.github.sahuseyro.droiddbg.ui.Chip
 import io.github.sahuseyro.droiddbg.ui.PatternKind
@@ -67,6 +70,7 @@ import io.github.sahuseyro.droiddbg.ui.formatSize
 import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.permsColor
 import io.github.sahuseyro.droiddbg.ui.rememberEntrance
+import io.github.sahuseyro.droiddbg.ui.resolve
 import io.github.sahuseyro.droiddbg.ui.rise
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import java.util.Locale
@@ -85,15 +89,11 @@ fun SearchTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
         item(key = "progress") { ScanStrip(vm) }
         val error = vm.searchError
         when {
-            error != null -> item(key = "error") { Message("Search failed", error) }
+            error != null -> item(key = "error") { Message(stringResource(R.string.search_failed), error.resolve()) }
             vm.searching -> {}
             mode == SearchMode.Number -> when {
                 values == null -> item(key = "intro") {
-                    Message(
-                        "Find where a number is kept",
-                        "Search for the value it has now. Let it change in the program, then keep only the places " +
-                            "that changed the same way. A few rounds leave the one that matters.",
-                    )
+                    Message(stringResource(R.string.number_intro), stringResource(R.string.number_intro_body))
                 }
                 else -> {
                     item(key = "refine") { RefineBar(vm, values) }
@@ -101,7 +101,7 @@ fun SearchTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                         val location = vm.locate(hit.addr)
                         HitRow(
                             addr = hit.addr.hex(),
-                            where = location?.let { "${it.name} +0x${it.offset.toString(16)}" } ?: "not mapped",
+                            where = location?.let { "${it.name} +0x${it.offset.toString(16)}" } ?: stringResource(R.string.not_mapped),
                             perms = location?.region?.perms ?: "",
                             bytes = hit.value,
                             bytesColor = Dbg.CopperLight,
@@ -110,53 +110,37 @@ fun SearchTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                         )
                     }
                     if (values.count > values.hits.size) {
-                        item(key = "more") { Footnote("${values.count - values.hits.size} more places are not listed. Narrow the search down to see them.") }
+                        item(key = "more") { Footnote(stringResource(R.string.number_more, values.count - values.hits.size)) }
                     }
                 }
             }
             mode == SearchMode.Strings -> when {
                 strings == null -> item(key = "intro") {
-                    Message(
-                        "List the text in memory",
-                        "Finds UTF-8 and UTF-16 strings that contain what you type, in the files you name or in all " +
-                            "of memory. From a string, References leads to the code that uses it.",
-                    )
+                    Message(stringResource(R.string.strings_intro), stringResource(R.string.strings_intro_body))
                 }
-                strings.isEmpty() -> item(key = "none") { Message("No string found", "Nothing in the searched memory contains that text.") }
+                strings.isEmpty() -> item(key = "none") {
+                    Message(stringResource(R.string.strings_none), stringResource(R.string.strings_none_body))
+                }
                 else -> {
                     itemsIndexed(strings, key = { _, s -> s.addr.toLong() }) { index, found ->
                         StringRow(vm, found, Modifier.rise(entrance, found.addr.toLong(), index))
                     }
                     if (vm.stringsTruncated) {
-                        item(key = "more") { Footnote("Showing the first ${strings.size} strings. Type more of the text to narrow them.") }
+                        item(key = "more") { Footnote(stringResource(R.string.strings_more, strings.size)) }
                     }
                 }
             }
             hits == null -> item(key = "intro") {
                 if (mode == SearchMode.Hex) {
-                    Message(
-                        "Find bytes in memory",
-                        "Every place the bytes occur is listed. Write ?? for a byte that may be anything: with the " +
-                            "addresses inside its instructions left open, a function is found again in another " +
-                            "build of the program. Code is not writable, so switch that off to look for it.",
-                    )
+                    Message(stringResource(R.string.hex_intro), stringResource(R.string.hex_intro_body))
                 } else {
-                    Message(
-                        "Find a text in memory",
-                        "Every place the exact text occurs is listed. Writable regions hold what changes; " +
-                            "code and read-only data rarely do.",
-                    )
+                    Message(stringResource(R.string.text_intro), stringResource(R.string.text_intro_body))
                 }
             }
             hits.isEmpty() -> item(key = "none") {
                 Message(
-                    "No match",
-                    if (vm.searchPattern?.exact == false) {
-                        "Nothing in the searched memory fits. A signature that is too exact misses other builds: " +
-                            "leave open every byte that holds an address or an offset."
-                    } else {
-                        "The pattern does not occur in the searched memory."
-                    },
+                    stringResource(R.string.no_match),
+                    stringResource(if (vm.searchPattern?.exact == false) R.string.no_match_signature_body else R.string.no_match_body),
                 )
             }
             else -> {
@@ -165,7 +149,7 @@ fun SearchTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                     val location = vm.locate(hit.addr)
                     HitRow(
                         addr = hit.addr.hex(),
-                        where = location?.let { "${it.name} +0x${it.offset.toString(16)}" } ?: "not mapped",
+                        where = location?.let { "${it.name} +0x${it.offset.toString(16)}" } ?: stringResource(R.string.not_mapped),
                         perms = hit.region?.perms ?: "",
                         bytes = preview,
                         onClick = { vm.goTo(hit.addr) },
@@ -173,7 +157,7 @@ fun SearchTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                     )
                 }
                 if (vm.searchTruncated) {
-                    item(key = "more") { Footnote("Showing the first ${hits.size} matches. Search for a longer pattern to narrow them.") }
+                    item(key = "more") { Footnote(stringResource(R.string.matches_more, hits.size)) }
                 }
             }
         }
@@ -191,16 +175,18 @@ private fun RefineBar(vm: SessionViewModel, search: ValueSearch) {
     Column(Modifier.padding(top = 2.dp, bottom = 6.dp)) {
         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                when (search.count) {
-                    0L -> "Nothing left"
-                    1L -> "One place left"
-                    else -> "Keep the places whose value is now"
-                },
+                stringResource(
+                    when (search.count) {
+                        0L -> R.string.refine_nothing_left
+                        1L -> R.string.refine_one_left
+                        else -> R.string.refine_keep
+                    },
+                ),
                 style = Dbg.Small,
                 color = if (search.count == 1L) Dbg.CopperLight else Dbg.TextDim,
                 modifier = Modifier.weight(1f),
             )
-            Text("round ${search.rounds}", style = Dbg.DataTiny)
+            Text(stringResource(R.string.refine_round, search.rounds), style = Dbg.DataTiny)
         }
         if (search.count > 1L) {
             Row(
@@ -209,7 +195,7 @@ private fun RefineBar(vm: SessionViewModel, search: ValueSearch) {
             ) {
                 listOf(ScanFilter.Changed, ScanFilter.Unchanged, ScanFilter.Increased, ScanFilter.Decreased, ScanFilter.Equal).forEach { filter ->
                     Button(
-                        filter.label,
+                        stringResource(filter.labelRes),
                         onClick = { vm.refineValues(filter) },
                         style = ButtonStyle.Soft,
                         height = 36.dp,
@@ -218,13 +204,13 @@ private fun RefineBar(vm: SessionViewModel, search: ValueSearch) {
             }
         } else if (search.count == 0L) {
             Text(
-                "No place passed. Search again for the value it has now.",
+                stringResource(R.string.refine_none_passed),
                 style = Dbg.Caption,
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp),
             )
         } else {
             Text(
-                "Open it to edit the value, or watch it there to find the code that changes it.",
+                stringResource(R.string.refine_one_body),
                 style = Dbg.Caption,
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp),
             )
@@ -248,7 +234,7 @@ private fun StringRow(vm: SessionViewModel, found: FoundString, modifier: Modifi
                 Text(found.addr.hex(), style = Dbg.DataTiny, color = Dbg.Address)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    location?.let { "${it.name} +0x${it.offset.toString(16)}" } ?: "not mapped",
+                    location?.let { "${it.name} +0x${it.offset.toString(16)}" } ?: stringResource(R.string.not_mapped),
                     style = Dbg.DataTiny,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -261,7 +247,7 @@ private fun StringRow(vm: SessionViewModel, found: FoundString, modifier: Modifi
             }
         }
         Spacer(Modifier.width(8.dp))
-        Button("Refs", onClick = { vm.findReferences(found.addr) }, style = ButtonStyle.Soft, height = 34.dp)
+        Button(stringResource(R.string.refs), onClick = { vm.findReferences(found.addr) }, style = ButtonStyle.Soft, height = 34.dp)
     }
 }
 
@@ -272,7 +258,7 @@ private fun SearchForm(vm: SessionViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             SearchMode.entries.forEach { option ->
                 Chip(
-                    label = option.label,
+                    label = stringResource(option.labelRes),
                     selected = option == mode,
                     onClick = { vm.searchMode = option },
                     shape = RoundedCornerShape(10.dp),
@@ -291,7 +277,7 @@ private fun SearchForm(vm: SessionViewModel) {
                 true -> Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(PatternKind.Int32, PatternKind.Int64, PatternKind.Float, PatternKind.Double).forEach { kind ->
                         Chip(
-                            label = kind.label,
+                            label = stringResource(kind.labelRes),
                             selected = kind == vm.numberKind,
                             onClick = { vm.numberKind = kind },
                             mono = true,
@@ -305,8 +291,8 @@ private fun SearchForm(vm: SessionViewModel) {
                 false -> TextInput(
                     value = vm.stringsModule,
                     onValueChange = { vm.stringsModule = it },
-                    placeholder = "all memory, or part of a file name",
-                    label = "In",
+                    placeholder = stringResource(R.string.search_in_hint),
+                    label = stringResource(R.string.search_in),
                     mono = true,
                     height = 44.dp,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -322,8 +308,8 @@ private fun SearchForm(vm: SessionViewModel) {
             TextInput(
                 value = vm.searchInput,
                 onValueChange = { vm.searchInput = it },
-                placeholder = if (mode == SearchMode.Strings) "any text, or part of it" else kind.hint,
-                label = if (mode == SearchMode.Strings) "Contains" else kind.field,
+                placeholder = stringResource(if (mode == SearchMode.Strings) R.string.search_contains_hint else kind.hintRes),
+                label = stringResource(if (mode == SearchMode.Strings) R.string.search_contains else kind.fieldRes),
                 mono = true,
                 keyboardType = when (kind) {
                     PatternKind.Int32, PatternKind.Int64 -> KeyboardType.Number
@@ -337,12 +323,14 @@ private fun SearchForm(vm: SessionViewModel) {
             )
             Spacer(Modifier.width(8.dp))
             Button(
-                label = when {
-                    vm.searching -> "Scanning"
-                    mode == SearchMode.Number && vm.valueSearch != null -> "New"
-                    mode == SearchMode.Strings -> "List"
-                    else -> "Search"
-                },
+                label = stringResource(
+                    when {
+                        vm.searching -> R.string.search_scanning_button
+                        mode == SearchMode.Number && vm.valueSearch != null -> R.string.search_new
+                        mode == SearchMode.Strings -> R.string.search_list
+                        else -> R.string.search
+                    },
+                ),
                 onClick = vm::search,
                 // A string search may ask for every string there is.
                 enabled = !vm.searching && (mode == SearchMode.Strings || vm.searchInput.isNotBlank()),
@@ -352,12 +340,17 @@ private fun SearchForm(vm: SessionViewModel) {
         if (mode == SearchMode.Strings) {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    (if (vm.stringsModule.isBlank()) "All readable memory" else "Matching files") +
-                        " · $count regions · ${formatSize(bytes)}",
+                    stringResource(
+                        R.string.scope_summary,
+                        stringResource(if (vm.stringsModule.isBlank()) R.string.scope_all_readable_memory else R.string.scope_matching_files),
+                        count,
+                        formatSize(bytes),
+                    ),
                     style = Dbg.Caption,
                 )
             }
         } else {
+            val switched = stringResource(if (vm.searchWritableOnly) R.string.switch_on else R.string.switch_off)
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -365,17 +358,18 @@ private fun SearchForm(vm: SessionViewModel) {
                     .height(40.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable(role = Role.Switch) { vm.searchWritableOnly = !vm.searchWritableOnly }
-                    .semantics { stateDescription = if (vm.searchWritableOnly) "on" else "off" },
+                    .semantics { stateDescription = switched },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val named = mode != SearchMode.Number && vm.stringsModule.isNotBlank()
+                val scope = when {
+                    named && vm.searchWritableOnly -> R.string.scope_writable_matching
+                    named -> R.string.scope_matching_files
+                    vm.searchWritableOnly -> R.string.scope_writable_only
+                    else -> R.string.scope_all_readable_regions
+                }
                 Text(
-                    when {
-                        named && vm.searchWritableOnly -> "Writable regions of matching files"
-                        named -> "Matching files"
-                        vm.searchWritableOnly -> "Writable regions only"
-                        else -> "All readable regions"
-                    } + " · $count regions · ${formatSize(bytes)}",
+                    stringResource(R.string.scope_summary, stringResource(scope), count, formatSize(bytes)),
                     style = Dbg.Caption,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -421,12 +415,13 @@ private fun ScanStrip(vm: SessionViewModel) {
     }
     val found = vm.searchCount
     val done = found != null && !vm.searching
+    val described = stringResource(if (vm.searching) R.string.scan_running_description else R.string.scan_idle_description)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp)) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .height(14.dp)
-                .semantics { contentDescription = if (vm.searching) "Scanning memory" else "Scan idle" },
+                .semantics { contentDescription = described },
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             repeat(CELLS) { i ->
@@ -453,18 +448,18 @@ private fun ScanStrip(vm: SessionViewModel) {
         Row(Modifier.padding(top = 8.dp, bottom = 6.dp)) {
             Text(
                 when {
-                    vm.searching -> "Scanning…"
-                    done -> "Done in ${"%.2f".format(Locale.ROOT, vm.searchMillis / 1000.0)} s"
-                    else -> "Ready"
+                    vm.searching -> stringResource(R.string.scan_running)
+                    done -> stringResource(R.string.scan_done, "%.2f".format(Locale.ROOT, vm.searchMillis / 1000.0))
+                    else -> stringResource(R.string.scan_ready)
                 },
                 style = Dbg.DataSmall,
                 modifier = Modifier.weight(1f),
             )
             if (done && found != null) {
-                val (one, many) = when (vm.searchMode) {
-                    SearchMode.Number -> "place" to "places"
-                    SearchMode.Strings -> "string" to "strings"
-                    else -> "hit" to "hits"
+                val counted = when (vm.searchMode) {
+                    SearchMode.Number -> R.plurals.found_places
+                    SearchMode.Strings -> R.plurals.found_strings
+                    else -> R.plurals.found_hits
                 }
                 val more = when (vm.searchMode) {
                     SearchMode.Number -> vm.valueSearch?.truncated == true
@@ -472,7 +467,11 @@ private fun ScanStrip(vm: SessionViewModel) {
                     else -> vm.searchTruncated
                 }
                 Text(
-                    if (found == 1L) "1 $one" else "$found${if (more) "+" else ""} $many",
+                    pluralStringResource(
+                        counted,
+                        found.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        if (found == 1L) "1" else "$found${if (more) "+" else ""}",
+                    ),
                     style = Dbg.DataSmall,
                     color = Dbg.CopperLight,
                 )

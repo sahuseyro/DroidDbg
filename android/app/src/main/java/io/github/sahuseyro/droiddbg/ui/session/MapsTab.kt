@@ -46,7 +46,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.MapRegion
 import io.github.sahuseyro.droiddbg.ui.EmptyState
 import io.github.sahuseyro.droiddbg.ui.MemoryKind
@@ -59,6 +61,7 @@ import io.github.sahuseyro.droiddbg.ui.hex
 import io.github.sahuseyro.droiddbg.ui.permsColor
 import io.github.sahuseyro.droiddbg.ui.rememberEntrance
 import io.github.sahuseyro.droiddbg.ui.rememberGrowth
+import io.github.sahuseyro.droiddbg.ui.resolve
 import io.github.sahuseyro.droiddbg.ui.rise
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 
@@ -66,9 +69,9 @@ import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 fun MapsTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
     when {
         vm.regions.isEmpty() && vm.mapsLoading ->
-            EmptyState("Reading the memory map", "Asking the daemon for /proc/${vm.pid}/maps.", modifier)
+            EmptyState(stringResource(R.string.maps_reading), stringResource(R.string.maps_reading_body, vm.pid), modifier)
         vm.regions.isEmpty() ->
-            EmptyState("No memory map", "The process may have exited, or its map could not be read.", modifier)
+            EmptyState(stringResource(R.string.maps_none), stringResource(R.string.maps_none_body), modifier)
         else -> {
             val modules = vm.visibleModules
             val entrance = rememberEntrance(vm.mapsFilter.isEmpty())
@@ -78,7 +81,7 @@ fun MapsTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                     TextInput(
                         value = vm.mapsFilter,
                         onValueChange = { vm.mapsFilter = it },
-                        placeholder = "Module, path or address",
+                        placeholder = stringResource(R.string.maps_filter_hint),
                         searchIcon = true,
                         height = 42.dp,
                         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),
@@ -87,7 +90,7 @@ fun MapsTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                 if (modules.isEmpty()) {
                     item(key = "none") {
                         Text(
-                            "Nothing matches \"${vm.mapsFilter.trim()}\".",
+                            stringResource(R.string.maps_no_match, vm.mapsFilter.trim()),
                             style = Dbg.Small,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
                         )
@@ -116,15 +119,16 @@ private fun AddressSpace(regions: List<MapRegion>) {
     val total = remember(regions) { regions.fold(0uL) { s, r -> s + r.size } }
     Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp)) {
         Row(verticalAlignment = Alignment.Bottom) {
-            Text("Address space", style = Dbg.Heading, modifier = Modifier.weight(1f))
-            Text("${"%,d".format(regions.size)} regions · ${formatSize(total)}", style = Dbg.DataSmall)
+            Text(stringResource(R.string.address_space), style = Dbg.Heading, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.address_space_summary, "%,d".format(regions.size), formatSize(total)), style = Dbg.DataSmall)
         }
+        val overview = stringResource(R.string.address_space_description)
         Row(
             Modifier
                 .fillMaxWidth()
                 .height(72.dp)
                 .padding(top = 12.dp)
-                .semantics { contentDescription = "Memory map overview in address order" },
+                .semantics { contentDescription = overview },
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -150,7 +154,7 @@ private fun AddressSpace(regions: List<MapRegion>) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(kind.color))
                         Spacer(Modifier.width(6.dp))
-                        Text(kind.label, style = Dbg.Caption)
+                        Text(stringResource(kind.labelRes), style = Dbg.Caption)
                     }
                     Text(formatSize(totals.getValue(kind)), style = Dbg.Data, modifier = Modifier.padding(top = 2.dp))
                 }
@@ -167,19 +171,20 @@ private fun ModuleRow(
     onRegion: (MapRegion) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val state = stringResource(if (open) R.string.expanded else R.string.collapsed)
     Column(modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .clickable(role = Role.Button, onClick = onToggle)
-                .semantics { stateDescription = if (open) "expanded" else "collapsed" }
+                .semantics { stateDescription = state }
                 .heightIn(min = 56.dp)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
                 Text(module.name, style = Dbg.Data.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(module.detail, style = Dbg.DataSmall, color = Dbg.TextFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(module.detail.resolve(), style = Dbg.DataSmall, color = Dbg.TextFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(12.dp))
             Row(Modifier.width(72.dp).height(10.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -220,7 +225,7 @@ private fun ModuleRow(
                 Column(Modifier.padding(start = 12.dp)) {
                     if (module.regions.size > shown.size) {
                         Text(
-                            "First ${shown.size} of ${module.regions.size} regions. Filter by address to find others.",
+                            stringResource(R.string.maps_first_regions, shown.size, module.regions.size),
                             style = Dbg.Caption,
                             modifier = Modifier.padding(4.dp),
                         )

@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.ui.AppTile
 import io.github.sahuseyro.droiddbg.ui.Card
 import io.github.sahuseyro.droiddbg.ui.Chip
@@ -62,6 +64,7 @@ import io.github.sahuseyro.droiddbg.ui.IconButton
 import io.github.sahuseyro.droiddbg.ui.TextInput
 import io.github.sahuseyro.droiddbg.ui.formatBytes
 import io.github.sahuseyro.droiddbg.ui.formatKb
+import io.github.sahuseyro.droiddbg.ui.resolve
 import io.github.sahuseyro.droiddbg.ui.rememberEntrance
 import io.github.sahuseyro.droiddbg.ui.rememberGrowth
 import io.github.sahuseyro.droiddbg.ui.rise
@@ -110,14 +113,14 @@ fun ProcessListScreen(
             LogoMark()
             Spacer(Modifier.width(12.dp))
             Text(
-                if (state.picking) "Start suspended" else "Processes",
+                stringResource(if (state.picking) R.string.start_suspended else R.string.processes),
                 style = Dbg.Title,
                 modifier = Modifier.weight(1f).semantics { heading() },
             )
             if (!state.picking) {
                 IconButton(
                     Icons.Filled.SettingsRemote,
-                    description = if (remoteOn) "Remote assistant, on" else "Remote assistant",
+                    description = stringResource(if (remoteOn) R.string.remote_title_on else R.string.remote_title),
                     onClick = onRemote,
                     size = 44.dp,
                     background = Dbg.Surface,
@@ -128,7 +131,7 @@ fun ProcessListScreen(
             }
             IconButton(
                 if (state.picking) Icons.Filled.Close else Icons.Filled.PlayArrow,
-                description = if (state.picking) "Back to running processes" else "Start an app suspended",
+                description = stringResource(if (state.picking) R.string.back_to_running else R.string.start_app_suspended),
                 onClick = onTogglePicking,
                 enabled = state.starting == null,
                 size = 44.dp,
@@ -147,7 +150,7 @@ fun ProcessListScreen(
         TextInput(
             value = state.query,
             onValueChange = onQuery,
-            placeholder = if (state.picking) "Name or package" else "Name, package or PID",
+            placeholder = stringResource(if (state.picking) R.string.app_search_hint else R.string.process_search_hint),
             searchIcon = true,
             modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp),
         )
@@ -164,7 +167,7 @@ fun ProcessListScreen(
         ) {
             ProcessFilter.entries.forEach { filter ->
                 Chip(
-                    label = filter.name,
+                    label = stringResource(filter.labelRes),
                     detail = state.count(filter).toString(),
                     selected = filter == state.filter,
                     onClick = { onFilter(filter) },
@@ -179,18 +182,20 @@ fun ProcessListScreen(
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(state.sort.label, style = Dbg.Small, fontWeight = FontWeight.Medium)
+                Text(stringResource(state.sort.labelRes), style = Dbg.Small, fontWeight = FontWeight.Medium)
                 Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Dbg.TextDim, modifier = Modifier.size(16.dp))
             }
         }
 
         val visible = state.visible
         when {
-            state.error != null -> EmptyState("Could not list processes", state.error)
-            visible.isEmpty() && state.loading -> EmptyState("Reading /proc", "Asking the daemon for the process list.")
+            state.error != null -> EmptyState(stringResource(R.string.processes_failed), state.error.resolve())
+            visible.isEmpty() && state.loading ->
+                EmptyState(stringResource(R.string.processes_reading), stringResource(R.string.processes_reading_body))
             visible.isEmpty() && state.query.isNotBlank() ->
-                EmptyState("No match", "Nothing matches \"${state.query.trim()}\". Try All to include system processes.")
-            visible.isEmpty() -> EmptyState("Nothing here", "Switch to All to see every process.")
+                EmptyState(stringResource(R.string.no_match), stringResource(R.string.processes_no_match, state.query.trim()))
+            visible.isEmpty() ->
+                EmptyState(stringResource(R.string.processes_nothing), stringResource(R.string.processes_nothing_body))
             else -> {
                 val entrance = rememberEntrance(state.filter, state.sort)
                 val max = visible.maxOf { it.rssKb }.coerceAtLeast(1)
@@ -222,17 +227,15 @@ private fun StartList(
     onStart: (InstalledApp) -> Unit,
 ) {
     Text(
-        state.startError
-            ?: "The app is closed and started again, then held before any of its own code runs. " +
-            "Android ends an app that takes more than about ten seconds to come up, so resume it soon.",
+        state.startError?.resolve() ?: stringResource(R.string.start_help),
         style = Dbg.Caption,
         color = if (state.startError != null) Dbg.Danger else Dbg.TextDim,
         modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 6.dp),
     )
     val apps = state.startable
     when {
-        state.installed.isEmpty() -> EmptyState("Reading installed apps", "Asking Android which apps can be started.")
-        apps.isEmpty() -> EmptyState("No match", "No installed app matches \"${state.query.trim()}\".")
+        state.installed.isEmpty() -> EmptyState(stringResource(R.string.apps_reading), stringResource(R.string.apps_reading_body))
+        apps.isEmpty() -> EmptyState(stringResource(R.string.no_match), stringResource(R.string.apps_no_match, state.query.trim()))
         else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)) {
             items(apps, key = { it.packageName }) { app ->
                 val busy = state.starting != null
@@ -254,7 +257,7 @@ private fun StartList(
                     }
                     if (mine) {
                         Spacer(Modifier.width(8.dp))
-                        Text("starting", style = Dbg.DataSmall, color = Dbg.Copper)
+                        Text(stringResource(R.string.app_starting), style = Dbg.DataSmall, color = Dbg.Copper)
                     }
                 }
             }
@@ -290,7 +293,7 @@ private fun RefreshButton(loading: Boolean, onRefresh: () -> Unit) {
     Box(Modifier.rotate(angle)) {
         IconButton(
             Icons.Filled.Refresh,
-            description = "Refresh process list",
+            description = stringResource(R.string.refresh_processes),
             onClick = onRefresh,
             enabled = !loading,
             size = 44.dp,
@@ -324,12 +327,13 @@ private fun DeviceCard(device: DeviceInfo, state: ProcessListState, modifier: Mo
         val restUsed = (device.ramUsed - topBytes.sum()).coerceAtLeast(0)
         val growth by rememberGrowth(state.all.size > 0)
         Spacer(Modifier.height(14.dp))
+        val inUse = stringResource(R.string.memory_in_use_description, formatBytes(device.ramUsed), formatBytes(device.ramTotal))
         Row(
             Modifier
                 .fillMaxWidth()
                 .height(8.dp)
                 .clip(RoundedCornerShape(4.dp))
-                .semantics { contentDescription = "Memory in use: ${formatBytes(device.ramUsed)} of ${formatBytes(device.ramTotal)}" },
+                .semantics { contentDescription = inUse },
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (device.ramTotal > 0) {
@@ -346,15 +350,15 @@ private fun DeviceCard(device: DeviceInfo, state: ProcessListState, modifier: Mo
         Row {
             Text(
                 if (device.ramTotal > 0) {
-                    "${formatBytes(device.ramUsed)} of ${formatBytes(device.ramTotal)} in use" +
-                        if (top.isNotEmpty()) " · top ${top.size} apps lit" else ""
+                    val used = stringResource(R.string.memory_in_use, formatBytes(device.ramUsed), formatBytes(device.ramTotal))
+                    if (top.isNotEmpty()) stringResource(R.string.memory_top_apps, used, top.size) else used
                 } else {
-                    "Memory use unknown"
+                    stringResource(R.string.memory_unknown)
                 },
                 style = Dbg.Caption,
                 modifier = Modifier.weight(1f),
             )
-            Text("${state.all.size} procs", style = Dbg.DataSmall)
+            Text(stringResource(R.string.process_count, state.all.size), style = Dbg.DataSmall)
         }
     }
 }

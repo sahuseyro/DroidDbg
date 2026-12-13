@@ -1,5 +1,7 @@
 package io.github.sahuseyro.droiddbg.ui
 
+import androidx.annotation.StringRes
+import io.github.sahuseyro.droiddbg.R
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -46,14 +48,15 @@ fun signalName(signal: Int): String = SignalNames.getOrNull(signal - 1) ?: "sign
 val ChoosableSignals: List<Int> = (1..SignalNames.size).filter { it != 5 && it != 9 && it != 19 }
 
 /** What a signal a program is commonly stopped by says went wrong, in a few words. */
-fun signalMeaning(signal: Int): String? = when (signal) {
-    4 -> "An instruction the processor cannot carry out."
-    6 -> "The program gave up on itself: abort() was called."
-    7 -> "Memory was used in a way it cannot be."
-    8 -> "An arithmetic error, such as dividing by zero."
-    11 -> "Memory was used that the program may not use."
-    13 -> "A write to a pipe or socket nobody reads."
-    31 -> "A system call the program is not allowed."
+@StringRes
+fun signalMeaning(signal: Int): Int? = when (signal) {
+    4 -> R.string.signal_meaning_ill
+    6 -> R.string.signal_meaning_abrt
+    7 -> R.string.signal_meaning_bus
+    8 -> R.string.signal_meaning_fpe
+    11 -> R.string.signal_meaning_segv
+    13 -> R.string.signal_meaning_pipe
+    31 -> R.string.signal_meaning_sys
     else -> null
 }
 
@@ -105,13 +108,13 @@ fun splitExpressions(list: String): List<String> {
 fun grouped(count: Long): String = "%,d".format(Locale.ROOT, count)
 
 /** How the text in the search box is turned into bytes. */
-enum class PatternKind(val label: String, val field: String, val hint: String) {
-    Hex("Hex", "Bytes", "de ad ?? ef"),
-    Text("Text", "UTF-8", "exact text"),
-    Int32("Int32", "Value", "1337"),
-    Int64("Int64", "Value", "1337"),
-    Float("Float", "Value", "99.5"),
-    Double("Double", "Value", "99.5"),
+enum class PatternKind(@StringRes val labelRes: Int, @StringRes val fieldRes: Int, @StringRes val hintRes: Int) {
+    Hex(R.string.hex, R.string.field_bytes, R.string.hint_hex),
+    Text(R.string.pattern_text, R.string.field_utf8, R.string.hint_text),
+    Int32(R.string.pattern_int32, R.string.field_value, R.string.hint_int),
+    Int64(R.string.pattern_int64, R.string.field_value, R.string.hint_int),
+    Float(R.string.pattern_float, R.string.field_value, R.string.hint_float),
+    Double(R.string.pattern_double, R.string.field_value, R.string.hint_float),
 }
 
 /** Resident memory for the process list: `96 MB`, `1.2 GB`. */

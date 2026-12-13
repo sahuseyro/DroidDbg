@@ -40,10 +40,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.horizontalScroll
+import io.github.sahuseyro.droiddbg.R
 import androidx.compose.foundation.rememberScrollState
 import io.github.sahuseyro.droiddbg.proto.Register
 import io.github.sahuseyro.droiddbg.proto.StopInfo
@@ -83,13 +86,12 @@ private val Aliases = mapOf("x29" to "fp", "x30" to "lr")
 fun RegistersTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
     when (vm.target) {
         TargetState.Detached -> EmptyState(
-            "Not attached",
-            "Attaching stops the process so its threads and registers can be read. " +
-                "It runs again as soon as you resume or detach.",
+            stringResource(R.string.not_attached),
+            stringResource(R.string.registers_detached_body),
             modifier.padding(bottom = DockClearance),
-        ) { Button("Attach", onClick = vm::attach, style = ButtonStyle.Accent, enabled = !vm.busy) }
+        ) { Button(stringResource(R.string.attach), onClick = vm::attach, style = ButtonStyle.Accent, enabled = !vm.busy) }
 
-        TargetState.Exited -> EmptyState("Process exited", "There are no threads left to inspect.", modifier)
+        TargetState.Exited -> EmptyState(stringResource(R.string.process_exited), stringResource(R.string.process_exited_body), modifier)
 
         // A running program has no registers to show, but its system calls
         // can be followed as they happen.
@@ -100,23 +102,29 @@ fun RegistersTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Running", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
-                        Text("Pause it to read its registers.", style = Dbg.Caption)
+                        Text(stringResource(R.string.running), style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.Text)
+                        Text(stringResource(R.string.pause_to_read), style = Dbg.Caption)
                     }
-                    Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = !vm.busy, height = 40.dp)
+                    Button(
+                        stringResource(R.string.pause),
+                        onClick = vm::pause,
+                        style = ButtonStyle.Accent,
+                        icon = Icons.Filled.Pause,
+                        enabled = !vm.busy,
+                        height = 40.dp,
+                    )
                 }
                 SyscallLog(vm)
             }
         } else {
             EmptyState(
-                "Running",
-                "Registers change too fast to read while the process runs. Pause it to look, " +
-                    "or follow the system calls it makes as it runs.",
+                stringResource(R.string.running),
+                stringResource(R.string.registers_running_body),
                 modifier.padding(bottom = DockClearance),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button("Pause", onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = !vm.busy)
-                    Button("Log system calls", onClick = { vm.traceCalls(true) }, style = ButtonStyle.Soft, enabled = !vm.busy)
+                    Button(stringResource(R.string.pause), onClick = vm::pause, style = ButtonStyle.Accent, icon = Icons.Filled.Pause, enabled = !vm.busy)
+                    Button(stringResource(R.string.log_syscalls), onClick = { vm.traceCalls(true) }, style = ButtonStyle.Soft, enabled = !vm.busy)
                 }
             }
         }
@@ -145,7 +153,11 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
 
         val registers = vm.registers
         if (registers == null) {
-            EmptyState("Reading registers", "Thread ${vm.selectedTid ?: vm.pid}", Modifier.padding(bottom = DockClearance))
+            EmptyState(
+                stringResource(R.string.registers_reading),
+                stringResource(R.string.thread_number, vm.selectedTid ?: vm.pid),
+                Modifier.padding(bottom = DockClearance),
+            )
             return@Column
         }
 
@@ -178,7 +190,7 @@ private fun Stopped(vm: SessionViewModel, modifier: Modifier) {
         ) {
             ThreadView.entries.forEach { view ->
                 Chip(
-                    label = view.label,
+                    label = stringResource(view.labelRes),
                     detail = vm.frames.size.takeIf { view == ThreadView.Calls && it > 0 }?.toString(),
                     selected = view == vm.threadView,
                     onClick = { vm.threadView = view },
@@ -205,22 +217,35 @@ private fun SignalCard(vm: SessionViewModel, stop: StopInfo) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    signalName(stop.signal) + if (stop.tid != vm.selectedTid) " · thread ${stop.tid}" else "",
+                    if (stop.tid != vm.selectedTid) {
+                        stringResource(R.string.signal_in_thread, signalName(stop.signal), stop.tid)
+                    } else {
+                        signalName(stop.signal)
+                    },
                     style = Dbg.Data,
                     fontWeight = FontWeight.SemiBold,
                     color = Dbg.Danger,
                     maxLines = 1,
                 )
                 val told = listOfNotNull(
-                    signalMeaning(stop.signal),
-                    stop.addr?.let { "The address was ${it.hex()}" + (vm.locate(it)?.let { at -> ", ${at.label}." } ?: ".") },
-                    stop.sender?.let { if (it == vm.pid) "The program sent it to itself." else "Process $it sent it." },
+                    signalMeaning(stop.signal)?.let { stringResource(it) },
+                    stop.addr?.let { addr ->
+                        val at = vm.locate(addr)
+                        if (at != null) {
+                            stringResource(R.string.signal_address_at, addr.hex(), at.label)
+                        } else {
+                            stringResource(R.string.signal_address, addr.hex())
+                        }
+                    },
+                    stop.sender?.let {
+                        if (it == vm.pid) stringResource(R.string.signal_from_self) else stringResource(R.string.signal_from_process, it)
+                    },
                 )
                 if (told.isNotEmpty()) Text(told.joinToString(" "), style = Dbg.Caption, modifier = Modifier.padding(top = 2.dp))
             }
             Spacer(Modifier.width(10.dp))
             Button(
-                if (dropped) "Dropped" else "Drop",
+                stringResource(if (dropped) R.string.signal_dropped else R.string.signal_drop),
                 onClick = vm::dropSignal,
                 style = ButtonStyle.Soft,
                 enabled = !dropped && !vm.busy,
@@ -228,11 +253,7 @@ private fun SignalCard(vm: SessionViewModel, stop: StopInfo) {
             )
         }
         Text(
-            if (dropped) {
-                "The program runs on as if the signal had never been raised."
-            } else {
-                "The program is handed the signal when it runs again. Drop forgets it instead."
-            },
+            stringResource(if (dropped) R.string.signal_dropped_body else R.string.signal_pending_body),
             style = Dbg.Caption,
             color = Dbg.TextFaint,
             modifier = Modifier.padding(top = 6.dp),
@@ -253,13 +274,11 @@ private fun SignalChoice(vm: SessionViewModel) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column(Modifier.padding(bottom = 2.dp)) {
                 Text(
-                    "The process stops when it is sent one of the signals picked here, before the program gets it. " +
-                        "Any other goes straight to the program.",
+                    stringResource(R.string.signals_help),
                     style = Dbg.Small,
                 )
                 Text(
-                    "SEGV is not picked to begin with: Android's own runtime raises it on purpose, again and again, " +
-                        "and handles it itself.",
+                    stringResource(R.string.signals_segv_note),
                     style = Dbg.Caption,
                     color = Dbg.TextFaint,
                     modifier = Modifier.padding(top = 4.dp),
@@ -293,8 +312,8 @@ private fun SyscallLog(vm: SessionViewModel) {
             TextInput(
                 value = vm.syscallFilter,
                 onValueChange = { vm.syscallFilter = it },
-                placeholder = "every call, or openat read …",
-                label = "Only",
+                placeholder = stringResource(R.string.syscall_filter_hint),
+                label = stringResource(R.string.syscall_only),
                 mono = true,
                 imeAction = ImeAction.Done,
                 onSubmit = { vm.traceCalls(true) },
@@ -303,7 +322,7 @@ private fun SyscallLog(vm: SessionViewModel) {
             )
             Spacer(Modifier.width(8.dp))
             Button(
-                if (vm.tracing) "Stop" else "Log",
+                stringResource(if (vm.tracing) R.string.syscall_stop else R.string.syscall_log),
                 onClick = { vm.traceCalls(!vm.tracing) },
                 style = if (vm.tracing) ButtonStyle.Light else ButtonStyle.Accent,
                 enabled = !vm.busy,
@@ -313,13 +332,8 @@ private fun SyscallLog(vm: SessionViewModel) {
         val calls = vm.calls
         if (calls.isEmpty()) {
             EmptyState(
-                if (vm.tracing) "Waiting for a call" else "System calls",
-                if (vm.tracing) {
-                    "Nothing yet. The log fills as the program runs: resume it, or step over a call."
-                } else {
-                    "Every file the program opens, every byte it reads or sends goes through a system call. " +
-                        "Log them, then let the program run."
-                },
+                stringResource(if (vm.tracing) R.string.syscall_waiting else R.string.syscalls),
+                stringResource(if (vm.tracing) R.string.syscall_waiting_body else R.string.syscalls_body),
                 Modifier.padding(bottom = DockClearance),
             )
             return@Column
@@ -329,16 +343,16 @@ private fun SyscallLog(vm: SessionViewModel) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                if (vm.callCount == 1L) "1 call" else "${vm.callCount} calls",
+                pluralStringResource(R.plurals.syscall_count, vm.callCount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), vm.callCount),
                 style = Dbg.DataSmall,
                 color = if (vm.tracing) Dbg.CopperLight else Dbg.TextDim,
             )
             if (vm.callCount > calls.size) {
                 Spacer(Modifier.width(8.dp))
-                Text("newest ${calls.size} kept", style = Dbg.DataTiny)
+                Text(stringResource(R.string.newest_kept, calls.size.toString()), style = Dbg.DataTiny)
             }
             Spacer(Modifier.weight(1f))
-            Button("Clear", onClick = vm::clearCalls, style = ButtonStyle.Soft, height = 30.dp)
+            Button(stringResource(R.string.clear), onClick = vm::clearCalls, style = ButtonStyle.Soft, height = 30.dp)
             Spacer(Modifier.width(8.dp))
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = DockClearance)) {
@@ -365,7 +379,7 @@ private fun SyscallRow(call: SyscallRecord, several: Boolean) {
             }
             // The file it names says more than the pointer to that name.
             Text(
-                call.path ?: syscallArgs(call.args).ifEmpty { "no arguments" },
+                call.path ?: syscallArgs(call.args).ifEmpty { stringResource(R.string.no_arguments) },
                 style = Dbg.DataTiny,
                 color = if (call.path != null) Dbg.Heap else Dbg.TextDim,
                 maxLines = 1,
@@ -394,12 +408,11 @@ private fun PcCard(vm: SessionViewModel, registers: Registers) {
     val pcName = registers.values.firstOrNull { it.name in PcRegisters }?.name
     Card(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
         Row(verticalAlignment = Alignment.Bottom) {
-            Text("Program counter", style = Dbg.Small, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.program_counter), style = Dbg.Small, modifier = Modifier.weight(1f))
             Text(
                 when (val steps = vm.stepsSinceStop) {
-                    0 -> "stopped"
-                    1 -> "1 step since stop"
-                    else -> "$steps steps since stop"
+                    0 -> stringResource(R.string.pc_stopped)
+                    else -> pluralStringResource(R.plurals.steps_since_stop, steps, steps)
                 },
                 style = Dbg.Caption,
                 color = Dbg.TextFaint,
@@ -418,7 +431,7 @@ private fun PcCard(vm: SessionViewModel, registers: Registers) {
             if (pcName != null) {
                 IconButton(
                     Icons.Filled.Edit,
-                    "Change the program counter",
+                    stringResource(R.string.change_pc),
                     onClick = { vm.editRegister(pcName) },
                     size = 32.dp,
                     background = Color.Transparent,
@@ -430,7 +443,7 @@ private fun PcCard(vm: SessionViewModel, registers: Registers) {
                 // The function it is in, when the library names it.
                 vm.names[registers.pc]?.label
                     ?: pcLocation?.let { "${it.label} ${it.region.perms.take(3)}" }
-                    ?: "not mapped",
+                    ?: stringResource(R.string.not_mapped),
                 style = Dbg.Data,
                 color = pcLocation?.let { locationColor(it) } ?: Dbg.TextFaint,
                 maxLines = 1,
@@ -446,7 +459,7 @@ private fun RegisterEditor(vm: SessionViewModel, register: Register) {
     val location = vm.locate(register.value)
     Card(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Set", style = Dbg.Small)
+            Text(stringResource(R.string.register_set), style = Dbg.Small)
             Spacer(Modifier.width(6.dp))
             Text(
                 Aliases[register.name]?.let { "${register.name} ($it)" } ?: register.name,
@@ -456,7 +469,7 @@ private fun RegisterEditor(vm: SessionViewModel, register: Register) {
             )
             Spacer(Modifier.width(10.dp))
             Text(
-                "now ${register.value.hex()}" + (location?.let { "  → ${it.label}" } ?: ""),
+                stringResource(R.string.register_now, register.value.hex()) + (location?.let { "  → ${it.label}" } ?: ""),
                 style = Dbg.DataTiny,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -464,7 +477,7 @@ private fun RegisterEditor(vm: SessionViewModel, register: Register) {
             )
             IconButton(
                 Icons.Filled.Close,
-                "Stop editing",
+                stringResource(R.string.register_stop_editing),
                 onClick = { vm.editRegister(null) },
                 size = 32.dp,
                 background = Color.Transparent,
@@ -475,7 +488,7 @@ private fun RegisterEditor(vm: SessionViewModel, register: Register) {
             TextInput(
                 value = vm.registerInput,
                 onValueChange = { vm.registerInput = it },
-                placeholder = "hex value",
+                placeholder = stringResource(R.string.register_hint),
                 label = "0x",
                 mono = true,
                 imeAction = ImeAction.Done,
@@ -484,11 +497,11 @@ private fun RegisterEditor(vm: SessionViewModel, register: Register) {
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            Button("Set", onClick = vm::submitRegister, style = ButtonStyle.Accent, enabled = !vm.busy, height = 42.dp)
+            Button(stringResource(R.string.register_apply), onClick = vm::submitRegister, style = ButtonStyle.Accent, enabled = !vm.busy, height = 42.dp)
             if (location != null) {
                 Spacer(Modifier.width(8.dp))
                 Button(
-                    if (location.region.executable) "Code" else "Hex",
+                    stringResource(if (location.region.executable) R.string.code else R.string.hex),
                     onClick = { if (location.region.executable) vm.openCode(register.value) else vm.goTo(register.value) },
                     style = ButtonStyle.Soft,
                     height = 42.dp,
@@ -558,7 +571,7 @@ private fun CallStack(vm: SessionViewModel) {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        frame.symbol?.module ?: location?.name ?: "not mapped",
+                        frame.symbol?.module ?: location?.name ?: stringResource(R.string.not_mapped),
                         style = Dbg.Caption,
                         color = Dbg.TextFaint,
                         maxLines = 1,
@@ -571,8 +584,7 @@ private fun CallStack(vm: SessionViewModel) {
         if (frames.size <= 1) {
             item {
                 Text(
-                    "Only the current function could be found. This code keeps no frame pointers, " +
-                        "so its callers cannot be traced; the Stack view still shows the return addresses.",
+                    stringResource(R.string.frames_only_current),
                     style = Dbg.Small,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
@@ -586,7 +598,11 @@ private fun CallStack(vm: SessionViewModel) {
 private fun StackWords(vm: SessionViewModel, registers: Registers) {
     val words = vm.stackWords
     if (words.isEmpty()) {
-        EmptyState("Stack not readable", "Nothing could be read at ${registers.sp.hex()}.", Modifier.padding(bottom = DockClearance))
+        EmptyState(
+            stringResource(R.string.stack_unreadable),
+            stringResource(R.string.stack_unreadable_body, registers.sp.hex()),
+            Modifier.padding(bottom = DockClearance),
+        )
         return
     }
     val returns = vm.frames.drop(1).mapTo(HashSet()) { it.pc }
@@ -646,13 +662,14 @@ private fun locationColor(location: Location): Color = when (location.region.kin
     MemoryKind.Other -> Dbg.TextDim
 }
 
+/** The flags set in [value], or "" for none. */
 private fun flags(value: ULong, name: String): String {
     val set = if (name == "eflags") {
         listOf("CF" to 0, "ZF" to 6, "SF" to 7, "OF" to 11).filter { (value shr it.second) and 1uL == 1uL }.map { it.first }
     } else {
         listOf("N" to 31, "Z" to 30, "C" to 29, "V" to 28).filter { (value shr it.second) and 1uL == 1uL }.map { it.first }
     }
-    return set.joinToString(" ").ifEmpty { "no flags" }
+    return set.joinToString(" ")
 }
 
 @Composable
@@ -667,7 +684,7 @@ private fun RegisterCell(
 ) {
     val value = register.value
     val (note, noteColor) = when {
-        register.name in FlagRegisters -> flags(value, register.name) to Dbg.TextFaint
+        register.name in FlagRegisters -> flags(value, register.name).ifEmpty { stringResource(R.string.no_flags) } to Dbg.TextFaint
         location != null -> "→ ${location.label}" to locationColor(location)
         value in 0x20uL..0x7EuL -> "'${value.toInt().toChar()}'" to Dbg.TextFaint
         else -> "" to Dbg.TextFaint
@@ -677,7 +694,7 @@ private fun RegisterCell(
             .flash(flashKey)
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) Dbg.Raised else Color.Transparent)
-            .clickable(onClickLabel = "Edit ${register.name}", onClick = onOpen)
+            .clickable(onClickLabel = stringResource(R.string.register_edit, register.name), onClick = onOpen)
             .height(40.dp)
             .padding(horizontal = 8.dp),
         verticalArrangement = Arrangement.Center,

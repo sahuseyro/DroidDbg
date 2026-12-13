@@ -54,8 +54,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.ui.Button
 import io.github.sahuseyro.droiddbg.ui.ButtonStyle
 import io.github.sahuseyro.droiddbg.ui.CardShape
@@ -90,8 +93,8 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
             TextInput(
                 value = vm.addressInput,
                 onValueChange = { vm.addressInput = it },
-                placeholder = "address",
-                label = "Go to",
+                placeholder = stringResource(R.string.address_hint),
+                label = stringResource(R.string.go_to),
                 mono = true,
                 imeAction = ImeAction.Go,
                 onSubmit = vm::submitAddress,
@@ -99,12 +102,19 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            IconButton(Icons.Filled.Refresh, "Reload memory", onClick = vm::refreshMemory, size = 44.dp, background = Dbg.Surface, bordered = true)
+            IconButton(
+                Icons.Filled.Refresh,
+                stringResource(R.string.reload_memory),
+                onClick = vm::refreshMemory,
+                size = 44.dp,
+                background = Dbg.Surface,
+                bordered = true,
+            )
             // Offered once something has been written, to see it and take it back.
             if (vm.edited.isNotEmpty() || vm.patches != null) {
                 Spacer(Modifier.width(8.dp))
                 Button(
-                    "Patches",
+                    stringResource(R.string.patches),
                     onClick = { if (vm.patches == null) vm.openPatches() else vm.closePatches() },
                     style = if (vm.patches == null) ButtonStyle.Soft else ButtonStyle.Light,
                     height = 44.dp,
@@ -120,10 +130,7 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
 
         val range = vm.range
         if (range == null) {
-            EmptyState(
-                "No address open",
-                "Type an address, or open a region from Map, a hit from Search or a register.",
-            )
+            EmptyState(stringResource(R.string.memory_none), stringResource(R.string.memory_none_body))
             return@Column
         }
 
@@ -134,7 +141,7 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
             Text(range.perms, style = Dbg.DataSmall, color = permsColor(range.perms))
             Spacer(Modifier.width(8.dp))
             Text(
-                range.label.substringAfterLast('/'),
+                range.label.substringAfterLast('/').ifEmpty { stringResource(R.string.unmapped) },
                 style = Dbg.DataSmall,
                 color = Dbg.Text,
                 maxLines = 1,
@@ -167,7 +174,7 @@ fun MemoryTab(vm: SessionViewModel, modifier: Modifier = Modifier) {
 @Composable
 private fun PatchList(vm: SessionViewModel, patches: List<PatchEntry>, modifier: Modifier) {
     if (patches.isEmpty()) {
-        EmptyState("Nothing is patched", "Every byte is back to what the program had there.", modifier)
+        EmptyState(stringResource(R.string.patches_none), stringResource(R.string.patches_none_body), modifier)
         return
     }
     Column(modifier) {
@@ -178,14 +185,14 @@ private fun PatchList(vm: SessionViewModel, patches: List<PatchEntry>, modifier:
             val bytes = patches.sumOf { it.current.size }
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (patches.size == 1) "1 patch" else "${patches.size} patches",
+                    pluralStringResource(R.plurals.patches_count, patches.size, patches.size),
                     style = Dbg.Small,
                     fontWeight = FontWeight.SemiBold,
                     color = Dbg.Text,
                 )
-                Text(if (bytes == 1) "1 byte changed" else "$bytes bytes changed", style = Dbg.Caption)
+                Text(pluralStringResource(R.plurals.bytes_changed, bytes, bytes), style = Dbg.Caption)
             }
-            Button("Revert all", onClick = { vm.revertPatch(null) }, style = ButtonStyle.Soft, enabled = !vm.busy, height = 36.dp)
+            Button(stringResource(R.string.revert_all), onClick = { vm.revertPatch(null) }, style = ButtonStyle.Soft, enabled = !vm.busy, height = 36.dp)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Dbg.Line))
         LazyColumn(Modifier.fillMaxSize()) {
@@ -206,18 +213,18 @@ private fun PatchList(vm: SessionViewModel, patches: List<PatchEntry>, modifier:
                             Text(patch.addr.hex(), style = Dbg.DataSmall, color = Dbg.Address)
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                vm.locate(patch.addr)?.label ?: "not mapped",
+                                vm.locate(patch.addr)?.label ?: stringResource(R.string.not_mapped),
                                 style = Dbg.DataTiny,
                                 color = Dbg.TextDim,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        PatchBytes("was", patch.original, Dbg.TextDim)
-                        PatchBytes("now", patch.current, Dbg.CopperLight)
+                        PatchBytes(stringResource(R.string.patch_was), patch.original, Dbg.TextDim)
+                        PatchBytes(stringResource(R.string.patch_now), patch.current, Dbg.CopperLight)
                     }
                     Spacer(Modifier.width(8.dp))
-                    Button("Revert", onClick = { vm.revertPatch(patch.addr) }, style = ButtonStyle.Soft, enabled = !vm.busy, height = 34.dp)
+                    Button(stringResource(R.string.revert), onClick = { vm.revertPatch(patch.addr) }, style = ButtonStyle.Soft, enabled = !vm.busy, height = 34.dp)
                 }
             }
         }
@@ -432,13 +439,13 @@ private fun Inspector(vm: SessionViewModel, cursor: ULong) {
                 // find the code that changes a value.
                 val watched = vm.watchpointAt(cursor) != null
                 Button(
-                    if (watched) "Unwatch" else "Watch",
+                    stringResource(if (watched) R.string.unwatch else R.string.watch),
                     onClick = { vm.toggleWatchpoint(cursor) },
                     height = 34.dp,
                     style = ButtonStyle.Soft,
                 )
                 Spacer(Modifier.width(8.dp))
-                Button("Edit byte", onClick = { vm.editing = true }, height = 34.dp, style = ButtonStyle.Light)
+                Button(stringResource(R.string.edit_byte), onClick = { vm.editing = true }, height = 34.dp, style = ButtonStyle.Light)
             }
             Spacer(Modifier.height(6.dp))
             values.chunked(2).forEach { pair ->
@@ -461,11 +468,11 @@ private fun Inspector(vm: SessionViewModel, cursor: ULong) {
                     .clickable(enabled = pointee != null) { vm.goTo(u64) },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Points to", style = Dbg.Small, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.points_to), style = Dbg.Small, modifier = Modifier.weight(1f))
                 Text(
                     when {
                         bytes.size < 8 -> "—"
-                        pointee == null -> "not mapped"
+                        pointee == null -> stringResource(R.string.not_mapped)
                         else -> "${pointee.label} ${pointee.region.perms.take(3)}"
                     },
                     style = Dbg.Data,
@@ -492,19 +499,30 @@ private fun Keypad(vm: SessionViewModel, cursor: ULong) {
     Panel {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Editing", style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.CopperLight)
+                Text(stringResource(R.string.editing), style = Dbg.Small, fontWeight = FontWeight.SemiBold, color = Dbg.CopperLight)
                 Spacer(Modifier.width(8.dp))
                 Text(cursor.hex(), style = Dbg.Data, color = Dbg.TextDim, modifier = Modifier.weight(1f))
-                IconButton(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous byte", onClick = { vm.moveCursor(-1) }, size = 36.dp)
+                IconButton(
+                    Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                    stringResource(R.string.previous_byte),
+                    onClick = { vm.moveCursor(-1) },
+                    size = 36.dp,
+                )
                 Spacer(Modifier.width(6.dp))
-                IconButton(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next byte", onClick = { vm.moveCursor(1) }, size = 36.dp)
+                IconButton(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    stringResource(R.string.next_byte),
+                    onClick = { vm.moveCursor(1) },
+                    size = 36.dp,
+                )
                 Spacer(Modifier.width(6.dp))
-                Button("Done", onClick = { vm.editing = false }, style = ButtonStyle.Soft, height = 36.dp)
+                Button(stringResource(R.string.done), onClick = { vm.editing = false }, style = ButtonStyle.Soft, height = 36.dp)
             }
             Spacer(Modifier.height(10.dp))
             for (rowStart in listOf(0, 8)) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (nibble in rowStart until rowStart + 8) {
+                        val described = stringResource(R.string.hex_digit, HEX[nibble].toString())
                         Box(
                             Modifier
                                 .weight(1f)
@@ -512,7 +530,7 @@ private fun Keypad(vm: SessionViewModel, cursor: ULong) {
                                 .pressable(role = Role.Button) { vm.typeNibble(nibble) }
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Dbg.Raised)
-                                .semantics { contentDescription = "Hex ${HEX[nibble]}" },
+                                .semantics { contentDescription = described },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(HEX[nibble].uppercase(), style = Dbg.Data.copy(fontSize = 17.sp), fontWeight = FontWeight.Medium)

@@ -18,7 +18,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
+import io.github.sahuseyro.droiddbg.R
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.sahuseyro.droiddbg.daemon.RemoteState
@@ -51,22 +53,18 @@ fun RemoteScreen(
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(
                 Icons.AutoMirrored.Filled.ArrowBack,
-                description = "Back",
+                description = stringResource(R.string.back),
                 onClick = onBack,
                 size = 44.dp,
                 background = Dbg.Surface,
                 bordered = true,
             )
             Spacer(Modifier.width(12.dp))
-            Text("Remote assistant", style = Dbg.Title, modifier = Modifier.semantics { heading() })
+            Text(stringResource(R.string.remote_title), style = Dbg.Title, modifier = Modifier.semantics { heading() })
         }
 
         Spacer(Modifier.height(16.dp))
-        Text(
-            "An AI assistant running on another machine can use this debugger. It gives you one " +
-                "address line; paste it here and this phone connects to it. Nothing can connect to the phone.",
-            style = Dbg.Small,
-        )
+        Text(stringResource(R.string.remote_intro), style = Dbg.Small)
 
         Spacer(Modifier.height(16.dp))
         TextInput(
@@ -78,28 +76,25 @@ fun RemoteScreen(
         )
 
         Spacer(Modifier.height(16.dp))
-        Text("What it may do", style = Dbg.Heading)
+        Text(stringResource(R.string.remote_may_do), style = Dbg.Heading)
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Chip("Look only", selected = !allowWrites, onClick = { if (!on) onAllowWrites(false) })
-            Chip("Look and change", selected = allowWrites, onClick = { if (!on) onAllowWrites(true) })
+            Chip(stringResource(R.string.remote_look_only), selected = !allowWrites, onClick = { if (!on) onAllowWrites(false) })
+            Chip(stringResource(R.string.remote_look_and_change), selected = allowWrites, onClick = { if (!on) onAllowWrites(true) })
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            if (allowWrites) {
-                "It can also write to the memory and registers of apps. A wrong write can crash an app or spoil its data."
-            } else {
-                "It can read memory and code, set breakpoints and step through apps. It cannot write to them."
-            } + " Either way it cannot touch Android's own processes, and it cannot read or delete files.",
+            stringResource(if (allowWrites) R.string.remote_writes_body else R.string.remote_reads_body) +
+                " " + stringResource(R.string.remote_limits),
             style = Dbg.Caption,
         )
 
         Spacer(Modifier.height(20.dp))
         if (on) {
-            Button("Disconnect", onClick = onStop, style = ButtonStyle.Soft, modifier = Modifier.fillMaxWidth())
+            Button(stringResource(R.string.remote_disconnect), onClick = onStop, style = ButtonStyle.Soft, modifier = Modifier.fillMaxWidth())
         } else {
             Button(
-                "Connect",
+                stringResource(R.string.remote_connect),
                 onClick = onStart,
                 style = ButtonStyle.Accent,
                 enabled = line.isNotBlank(),
@@ -110,29 +105,21 @@ fun RemoteScreen(
         Spacer(Modifier.height(16.dp))
         Card(Modifier.fillMaxWidth()) {
             val (title, detail, color) = when (state) {
-                RemoteState.Off -> Triple("Off", "No one outside this phone can use the debugger.", Dbg.TextDim)
+                RemoteState.Off -> Triple(R.string.remote_off, UiText.of(R.string.remote_off_body), Dbg.TextDim)
                 is RemoteState.Reaching -> Triple(
-                    "Connecting",
-                    state.detail ?: "Reaching the other machine.",
+                    R.string.remote_connecting,
+                    state.detail ?: UiText.of(R.string.remote_reaching),
                     Dbg.Text,
                 )
-                RemoteState.Connected -> Triple(
-                    "Connected",
-                    "The assistant can use the debugger until you disconnect or close DroidDbg.",
-                    Dbg.Copper,
-                )
-                is RemoteState.Failed -> Triple("Not connected", state.detail, Dbg.Danger)
+                RemoteState.Connected -> Triple(R.string.remote_connected, UiText.of(R.string.remote_connected_body), Dbg.Copper)
+                is RemoteState.Failed -> Triple(R.string.remote_not_connected, state.detail, Dbg.Danger)
             }
-            Text(title, style = Dbg.Heading, color = color)
+            Text(stringResource(title), style = Dbg.Heading, color = color)
             Spacer(Modifier.height(4.dp))
-            Text(detail, style = Dbg.Small)
+            Text(detail.resolve(), style = Dbg.Small)
         }
 
         Spacer(Modifier.height(16.dp))
-        Text(
-            "The line ends in a key that encrypts the connection. Treat it like a password: whoever " +
-                "has it and runs the machine it names can use the debugger while this is on.",
-            style = Dbg.Caption,
-        )
+        Text(stringResource(R.string.remote_key_warning), style = Dbg.Caption)
     }
 }

@@ -1,3 +1,482 @@
 <resources>
-    <string name="app_name">DroidDbg</string>
+    <string name="app_name" translatable="false">DroidDbg</string>
+
+    <!-- Shared -->
+    <string name="clear">Clear</string>
+    <string name="back">Back</string>
+    <string name="back_to_listing">Back to the listing</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="done">Done</string>
+    <string name="go_to">Go to</string>
+    <string name="not_mapped">not mapped</string>
+    <string name="unmapped">unmapped</string>
+    <string name="no_match">No match</string>
+    <string name="lost_connection">Lost the connection to the daemon.</string>
+    <string name="attach">Attach</string>
+    <string name="detach">Detach</string>
+    <string name="pause">Pause</string>
+    <string name="run">Run</string>
+    <string name="running">Running</string>
+    <string name="not_attached">Not attached</string>
+    <string name="hex" translatable="false">Hex</string>
+    <string name="code">Code</string>
+    <string name="refs">Refs</string>
+    <string name="as_c">As C</string>
+    <string name="list_two">%1$s and %2$s</string>
+    <string name="list_three">%1$s, %2$s and %3$s</string>
+
+    <!-- Connecting to the daemon -->
+    <string name="connect_root_granted">Root granted</string>
+    <string name="connect_root_granted_body">The daemon runs as root and answers only this app.</string>
+    <string name="connect_getting_root">Getting root</string>
+    <string name="connect_getting_root_body">DroidDbg starts its daemon through su, from whichever root manager you use. If it asks, or lists DroidDbg, allow it.</string>
+    <string name="connect_no_root">No root found</string>
+    <string name="connect_no_root_body">DroidDbg needs root to read and control other processes. No su binary was found on this device.</string>
+    <string name="connect_root_denied">Root was not granted</string>
+    <string name="connect_root_denied_body">Open your root manager, allow DroidDbg, then come back. DroidDbg tries again on its own when you return.</string>
+    <string name="connect_lost">The daemon stopped</string>
+    <string name="connect_lost_body">The connection to the daemon was lost. Any attached process was released and keeps running.</string>
+    <string name="connect_other">Could not start</string>
+    <string name="connect_other_body">The daemon failed to start.</string>
+    <string name="connect_root_manager">Your root manager</string>
+    <string name="connect_no_su">no su binary found</string>
+    <string name="connect_not_granted">root not granted</string>
+    <string name="connect_answered">Daemon %1$s answered in %2$d ms as uid 0.</string>
+    <string name="connect_show_processes">Show processes</string>
+    <string name="connect_try_again">Try again</string>
+
+    <string name="daemon_missing">The daemon is missing from this build (%1$s).</string>
+    <string name="daemon_no_su">No su found on PATH or in %1$s.</string>
+    <string name="daemon_exited_early">The daemon exited before answering.</string>
+    <string name="daemon_no_answer">No answer from the daemon.</string>
+    <string name="daemon_handshake_failed">handshake failed</string>
+    <string name="daemon_not_root">The daemon runs as uid %1$d, not root.</string>
+    <string name="daemon_stopped">The daemon stopped.</string>
+    <string name="android_device">Android device</string>
+
+    <!-- Remote assistant -->
+    <string name="remote_title">Remote assistant</string>
+    <string name="remote_title_on">Remote assistant, on</string>
+    <string name="remote_intro">An AI assistant running on another machine can use this debugger. It gives you one address line; paste it here and this phone connects to it. Nothing can connect to the phone.</string>
+    <string name="remote_may_do">What it may do</string>
+    <string name="remote_look_only">Look only</string>
+    <string name="remote_look_and_change">Look and change</string>
+    <string name="remote_writes_body">It can also write to the memory and registers of apps. A wrong write can crash an app or spoil its data.</string>
+    <string name="remote_reads_body">It can read memory and code, set breakpoints and step through apps. It cannot write to them.</string>
+    <string name="remote_limits">Either way it cannot touch Android\'s own processes, and it cannot read or delete files.</string>
+    <string name="remote_disconnect">Disconnect</string>
+    <string name="remote_connect">Connect</string>
+    <string name="remote_off">Off</string>
+    <string name="remote_off_body">No one outside this phone can use the debugger.</string>
+    <string name="remote_connecting">Connecting</string>
+    <string name="remote_reaching">Reaching the other machine.</string>
+    <string name="remote_connected">Connected</string>
+    <string name="remote_connected_body">The assistant can use the debugger until you disconnect or close DroidDbg.</string>
+    <string name="remote_not_connected">Not connected</string>
+    <string name="remote_key_warning">The line ends in a key that encrypts the connection. Treat it like a password: whoever has it and runs the machine it names can use the debugger while this is on.</string>
+    <string name="remote_could_not_start">Could not start the daemon.</string>
+    <string name="remote_paste_line">Paste the address line the assistant gave you.</string>
+    <string name="remote_no_key">The line has no key. It ends in # followed by %1$d letters and digits; copy all of it.</string>
+    <string name="remote_key_short">The key after # is cut short: %1$d of %2$d characters arrived. Copy the whole line again.</string>
+    <string name="remote_key_long">The key after # is too long: %1$d characters instead of %2$d.</string>
+    <string name="remote_key_bad_char">The key after # holds a character that does not belong in it. Copy the line again.</string>
+    <string name="remote_not_address">The part before # is not an address. It looks like 203.0.113.7:7333.</string>
+    <string name="remote_connection_lost">The connection was lost.</string>
+    <string name="remote_wrong_key">The other machine has a different key. Copy its address line again.</string>
+
+    <!-- Process list -->
+    <string name="processes">Processes</string>
+    <string name="start_suspended">Start suspended</string>
+    <string name="back_to_running">Back to running processes</string>
+    <string name="start_app_suspended">Start an app suspended</string>
+    <string name="refresh_processes">Refresh process list</string>
+    <string name="process_search_hint">Name, package or PID</string>
+    <string name="app_search_hint">Name or package</string>
+    <string name="filter_apps">Apps</string>
+    <string name="filter_system">System</string>
+    <string name="filter_all">All</string>
+    <string name="sort_memory">By memory</string>
+    <string name="sort_name">By name</string>
+    <string name="processes_failed">Could not list processes</string>
+    <string name="processes_reading">Reading /proc</string>
+    <string name="processes_reading_body">Asking the daemon for the process list.</string>
+    <string name="processes_no_match">Nothing matches \"%1$s\". Try All to include system processes.</string>
+    <string name="processes_nothing">Nothing here</string>
+    <string name="processes_nothing_body">Switch to All to see every process.</string>
+    <string name="start_help">The app is closed and started again, then held before any of its own code runs. Android ends an app that takes more than about ten seconds to come up, so resume it soon.</string>
+    <string name="apps_reading">Reading installed apps</string>
+    <string name="apps_reading_body">Asking Android which apps can be started.</string>
+    <string name="apps_no_match">No installed app matches \"%1$s\".</string>
+    <string name="app_starting">starting</string>
+    <string name="memory_in_use_description">Memory in use: %1$s of %2$s</string>
+    <string name="memory_in_use">%1$s of %2$s in use</string>
+    <string name="memory_top_apps">%1$s · top %2$d apps lit</string>
+    <string name="memory_unknown">Memory use unknown</string>
+    <string name="process_count">%1$d procs</string>
+
+    <!-- Session -->
+    <string name="tab_map">Map</string>
+    <string name="tab_code">Code</string>
+    <string name="tab_memory">Memory</string>
+    <string name="tab_thread">Thread</string>
+    <string name="tab_search">Search</string>
+    <string name="back_to_processes">Back to processes</string>
+    <string name="state_detached">Detached</string>
+    <string name="state_exited">Exited</string>
+    <string name="state_paused">Paused</string>
+    <string name="state_stepped">Stepped</string>
+    <string name="state_breakpoint">Breakpoint</string>
+    <string name="state_watchpoint">Watchpoint</string>
+    <string name="step_into">Into</string>
+    <string name="step_into_description">Step into: one instruction</string>
+    <string name="step_over">Over</string>
+    <string name="step_over_description">Step over: a call runs until it returns</string>
+    <string name="step_out">Out</string>
+    <string name="step_out_description">Step out: run until this function returns</string>
+    <string name="dock_not_attached_detail">Memory tools work without attaching</string>
+    <string name="dock_running_detail">pid %1$d · %2$d threads</string>
+    <string name="dock_exited_code">Exited with code %1$s</string>
+    <string name="dock_exited_signal">Exited on %1$s</string>
+    <string name="dock_session_closed">The session is closed</string>
+
+    <string name="notice_not_hex_number">\"%1$s\" is not a hex number.</string>
+    <string name="notice_not_hex_address">\"%1$s\" is not a hex address.</string>
+    <string name="notice_attach_watchpoints">Attach to the process to use watchpoints.</string>
+    <string name="notice_attach_breakpoints">Attach to the process to use breakpoints.</string>
+    <string name="notice_attach_signals">Attach to the process to choose its signals.</string>
+    <string name="notice_attach_syscalls">Attach to the process to log its system calls.</string>
+    <string name="notice_watching">Watching %1$d bytes at %2$s. The process stops when they are written.</string>
+    <string name="notice_no_code">No code at %1$s.</string>
+    <string name="notice_copied">Copied %1$d lines.</string>
+    <string name="set_again">Set again from last time: %1$s.</string>
+    <string name="set_again_loaded">Set again from last time, now that its library is loaded: %1$s.</string>
+    <plurals name="count_breakpoints">
+        <item quantity="one">%d breakpoint</item>
+        <item quantity="other">%d breakpoints</item>
+    </plurals>
+    <plurals name="count_watchpoints">
+        <item quantity="one">%d watchpoint</item>
+        <item quantity="other">%d watchpoints</item>
+    </plurals>
+    <plurals name="count_patches">
+        <item quantity="one">%d patch</item>
+        <item quantity="other">%d patches</item>
+    </plurals>
+    <plurals name="set_again_waiting">
+        <item quantity="one">%d more waits for its library to load.</item>
+        <item quantity="other">%d more wait for their libraries to load.</item>
+    </plurals>
+    <plurals name="set_again_failed">
+        <item quantity="one">%d could not be set again.</item>
+        <item quantity="other">%d could not be set again.</item>
+    </plurals>
+
+    <!-- Maps -->
+    <string name="maps_reading">Reading the memory map</string>
+    <string name="maps_reading_body">Asking the daemon for /proc/%1$d/maps.</string>
+    <string name="maps_none">No memory map</string>
+    <string name="maps_none_body">The process may have exited, or its map could not be read.</string>
+    <string name="maps_filter_hint">Module, path or address</string>
+    <string name="maps_no_match">Nothing matches \"%1$s\".</string>
+    <string name="address_space">Address space</string>
+    <string name="address_space_summary">%1$s regions · %2$s</string>
+    <string name="address_space_description">Memory map overview in address order</string>
+    <string name="expanded">expanded</string>
+    <string name="collapsed">collapsed</string>
+    <string name="maps_first_regions">First %1$d of %2$d regions. Filter by address to find others.</string>
+    <string name="kind_code">Code</string>
+    <string name="kind_data">Data</string>
+    <string name="kind_heap">Heap</string>
+    <string name="kind_stack">Stack</string>
+    <string name="kind_other">Other</string>
+    <string name="module_no_file">no backing file · %1$d regions</string>
+    <string name="module_main_stack">main thread stack</string>
+    <string name="module_named_anonymous">named anonymous memory</string>
+    <string name="module_kernel">kernel mapping</string>
+
+    <!-- Code -->
+    <string name="code_goto_hint">0x address or function</string>
+    <string name="show_pc">Show the program counter</string>
+    <string name="code_decompiling">Reading the function as C</string>
+    <string name="code_decompiling_body">Working out from its instructions what the function does. A long one takes a few seconds.</string>
+    <string name="refs_loading">Looking for references</string>
+    <string name="refs_loading_body">Reading the code of every loaded file for what calls, jumps to or points at the address.</string>
+    <string name="symbols_searching">Searching symbols</string>
+    <string name="symbols_searching_body">Reading the symbol tables of every loaded library. The first search takes longest.</string>
+    <string name="code_reading">Reading code</string>
+    <string name="code_none">No code open</string>
+    <string name="code_none_body">Type an address or part of a function\'s name, or attach to follow the program counter.</string>
+    <string name="trace">Trace</string>
+    <string name="no_symbols_here">no symbols here</string>
+    <string name="toggle_breakpoint">Toggle breakpoint</string>
+    <string name="condition_failed">Its condition could not be worked out %1$s× and those arrivals were let by.</string>
+    <string name="condition_failed_why">Its condition could not be worked out %1$s× and those arrivals were let by: %2$s</string>
+    <string name="code_break">Break</string>
+    <string name="code_clear_breakpoint">Clear</string>
+    <string name="code_edit_rule">Edit</string>
+    <string name="code_trace">Trace</string>
+    <string name="code_run_to">Run to</string>
+    <string name="code_follow">Follow</string>
+    <string name="code_note">Note</string>
+    <string name="code_as_c">As C</string>
+    <string name="symbols_none">No symbol matches</string>
+    <plurals name="symbols_count">
+        <item quantity="one">%d symbol</item>
+        <item quantity="other">%d symbols</item>
+    </plurals>
+    <string name="refs_none_to_it">Nothing refers to it</string>
+    <plurals name="refs_count">
+        <item quantity="one">%1$s reference</item>
+        <item quantity="other">%1$s references</item>
+    </plurals>
+    <string name="refs_to">to %1$s</string>
+    <string name="refs_none">No reference found</string>
+    <string name="refs_none_body">No loaded code calls or computes this address, and no pointer to it is stored in memory. Code can still reach it through a register.</string>
+    <string name="ref_call">call</string>
+    <string name="ref_jump">jump</string>
+    <string name="ref_branch">branch</string>
+    <string name="ref_uses">uses</string>
+    <string name="ref_pointer">pointer</string>
+
+    <string name="note_title">Note</string>
+    <string name="note_label">Label</string>
+    <string name="note_label_hint">a short name</string>
+    <string name="note_remark">Remark</string>
+    <string name="note_remark_hint">what happens here</string>
+    <string name="note_new_help">Kept with this program and shown again the next time it is opened.</string>
+    <string name="note_edit_help">Save one empty to remove it.</string>
+
+    <string name="pseudocode_as_c">as C · %1$s · %2$s</string>
+    <string name="pseudocode_copy">Copy the C text</string>
+    <string name="pseudocode_instructions">Show its instructions</string>
+    <string name="pseudocode_hide_locals">Hide the local variables</string>
+    <string name="pseudocode_show_locals">Show the local variables</string>
+    <string name="pseudocode_locals">%1$d local variables</string>
+    <string name="pseudocode_note">Worked out from the machine code by the Ghidra decompiler.\nNames and types are its guesses, not the program\'s own.</string>
+
+    <!-- Breakpoints -->
+    <string name="rule_traces_each">Traces each arrival</string>
+    <string name="rule_traces_each_returns">Traces each arrival and the return</string>
+    <string name="rule_traces">Traces %1$s</string>
+    <string name="rule_traces_returns">Traces %1$s and the return</string>
+    <string name="rule_stops">Stops</string>
+    <string name="rule_stops_every_time">Stops every time</string>
+    <string name="rule_stops_showing">Stops, showing %1$s</string>
+    <string name="rule_when_holds">%1$s when %2$s</string>
+    <string name="rule_skips">%1$s · not the first %2$d</string>
+    <plurals name="rule_limit">
+        <item quantity="one">%1$s · %2$d time, then gone</item>
+        <item quantity="other">%1$s · %2$d times, then gone</item>
+    </plurals>
+    <string name="rule_breakpoint">Breakpoint</string>
+    <string name="rule_new">New breakpoint</string>
+    <string name="rule_at">at %1$s</string>
+    <string name="rule_trace_run_on">Trace and run on</string>
+    <string name="rule_stop_here">Stop here</string>
+    <string name="rule_traces_help">Each time a thread gets here it is noted in the trace, and the program runs on.</string>
+    <string name="rule_stops_help">The program stops when a thread gets here.</string>
+    <string name="rule_when">When</string>
+    <string name="rule_when_hint">always, or arg0 == 3</string>
+    <string name="rule_show">Show</string>
+    <string name="rule_show_hint">nothing, or arg0, str(arg1)</string>
+    <string name="rule_and_returns">And what it returns</string>
+    <string name="rule_returns_note">for a function\'s first line</string>
+    <string name="rule_skip">Skip</string>
+    <string name="rule_skip_hint">none</string>
+    <string name="rule_times">Times</string>
+    <string name="rule_times_hint">any</string>
+    <string name="rule_set">Set</string>
+    <string name="rule_remove">Remove</string>
+    <string name="rule_help">Skip lets the first arrivals by, and after Times of them the breakpoint removes itself.\narg0, arg1 … are the arguments of the function that begins here, and registers go by their names. [x] is what memory holds at x and str(x) the text there. Compare with == != &lt; &gt;, join with &amp;&amp; and ||.</string>
+    <string name="rule_skip_not_number">Skip is a number of arrivals, like 2.</string>
+    <string name="rule_times_not_number">Times is a number of arrivals, like 2.</string>
+    <plurals name="trace_arrivals">
+        <item quantity="one">%1$s arrival</item>
+        <item quantity="other">%1$s arrivals</item>
+    </plurals>
+    <string name="newest_kept">newest %1$s kept</string>
+    <string name="trace_at_rules">at breakpoints with a rule</string>
+    <string name="trace_waiting">Waiting for an arrival</string>
+    <string name="trace_waiting_body">Nothing has reached a tracing breakpoint yet. The list fills as the program runs.</string>
+    <string name="trace_none">Nothing traced</string>
+    <string name="trace_none_body">Select a line of code and tap Trace: every time the program gets there is listed here, with what you ask to be shown, and the program runs on.</string>
+
+    <!-- Memory -->
+    <string name="address_hint">address</string>
+    <string name="reload_memory">Reload memory</string>
+    <string name="patches">Patches</string>
+    <string name="memory_none">No address open</string>
+    <string name="memory_none_body">Type an address, or open a region from Map, a hit from Search or a register.</string>
+    <string name="patches_none">Nothing is patched</string>
+    <string name="patches_none_body">Every byte is back to what the program had there.</string>
+    <plurals name="patches_count">
+        <item quantity="one">%d patch</item>
+        <item quantity="other">%d patches</item>
+    </plurals>
+    <plurals name="bytes_changed">
+        <item quantity="one">%d byte changed</item>
+        <item quantity="other">%d bytes changed</item>
+    </plurals>
+    <string name="revert_all">Revert all</string>
+    <string name="revert">Revert</string>
+    <string name="patch_was">was</string>
+    <string name="patch_now">now</string>
+    <string name="watch">Watch</string>
+    <string name="unwatch">Unwatch</string>
+    <string name="edit_byte">Edit byte</string>
+    <string name="points_to">Points to</string>
+    <string name="editing">Editing</string>
+    <string name="previous_byte">Previous byte</string>
+    <string name="next_byte">Next byte</string>
+    <string name="hex_digit">Hex %1$s</string>
+
+    <!-- Thread -->
+    <string name="view_registers">Registers</string>
+    <string name="view_calls">Calls</string>
+    <string name="view_stack">Stack</string>
+    <string name="view_syscalls">Syscalls</string>
+    <string name="view_signals">Signals</string>
+    <string name="registers_detached_body">Attaching stops the process so its threads and registers can be read. It runs again as soon as you resume or detach.</string>
+    <string name="process_exited">Process exited</string>
+    <string name="process_exited_body">There are no threads left to inspect.</string>
+    <string name="pause_to_read">Pause it to read its registers.</string>
+    <string name="registers_running_body">Registers change too fast to read while the process runs. Pause it to look, or follow the system calls it makes as it runs.</string>
+    <string name="log_syscalls">Log system calls</string>
+    <string name="registers_reading">Reading registers</string>
+    <string name="thread_number">Thread %1$d</string>
+    <string name="signal_in_thread">%1$s · thread %2$d</string>
+    <string name="signal_address">The address was %1$s.</string>
+    <string name="signal_address_at">The address was %1$s, %2$s.</string>
+    <string name="signal_from_self">The program sent it to itself.</string>
+    <string name="signal_from_process">Process %1$d sent it.</string>
+    <string name="signal_drop">Drop</string>
+    <string name="signal_dropped">Dropped</string>
+    <string name="signal_dropped_body">The program runs on as if the signal had never been raised.</string>
+    <string name="signal_pending_body">The program is handed the signal when it runs again. Drop forgets it instead.</string>
+    <string name="signals_help">The process stops when it is sent one of the signals picked here, before the program gets it. Any other goes straight to the program.</string>
+    <string name="signals_segv_note">SEGV is not picked to begin with: Android\'s own runtime raises it on purpose, again and again, and handles it itself.</string>
+    <string name="signal_meaning_ill">An instruction the processor cannot carry out.</string>
+    <string name="signal_meaning_abrt">The program gave up on itself: abort() was called.</string>
+    <string name="signal_meaning_bus">Memory was used in a way it cannot be.</string>
+    <string name="signal_meaning_fpe">An arithmetic error, such as dividing by zero.</string>
+    <string name="signal_meaning_segv">Memory was used that the program may not use.</string>
+    <string name="signal_meaning_pipe">A write to a pipe or socket nobody reads.</string>
+    <string name="signal_meaning_sys">A system call the program is not allowed.</string>
+    <string name="syscall_only">Only</string>
+    <string name="syscall_filter_hint">every call, or openat read …</string>
+    <string name="syscall_stop">Stop</string>
+    <string name="syscall_log">Log</string>
+    <string name="syscall_waiting">Waiting for a call</string>
+    <string name="syscall_waiting_body">Nothing yet. The log fills as the program runs: resume it, or step over a call.</string>
+    <string name="syscalls">System calls</string>
+    <string name="syscalls_body">Every file the program opens, every byte it reads or sends goes through a system call. Log them, then let the program run.</string>
+    <plurals name="syscall_count">
+        <item quantity="one">%1$d call</item>
+        <item quantity="other">%1$d calls</item>
+    </plurals>
+    <string name="no_arguments">no arguments</string>
+    <string name="program_counter">Program counter</string>
+    <string name="pc_stopped">stopped</string>
+    <plurals name="steps_since_stop">
+        <item quantity="one">%d step since stop</item>
+        <item quantity="other">%d steps since stop</item>
+    </plurals>
+    <string name="change_pc">Change the program counter</string>
+    <string name="register_set">Set</string>
+    <string name="register_apply">Set</string>
+    <string name="register_now">now %1$s</string>
+    <string name="register_stop_editing">Stop editing</string>
+    <string name="register_hint">hex value</string>
+    <string name="register_edit">Edit %1$s</string>
+    <string name="frames_only_current">Only the current function could be found. This code keeps no frame pointers, so its callers cannot be traced; the Stack view still shows the return addresses.</string>
+    <string name="stack_unreadable">Stack not readable</string>
+    <string name="stack_unreadable_body">Nothing could be read at %1$s.</string>
+    <string name="no_flags">no flags</string>
+
+    <!-- Search -->
+    <string name="mode_text">Text</string>
+    <string name="mode_number">Number</string>
+    <string name="mode_strings">Strings</string>
+    <string name="pattern_text">Text</string>
+    <string name="pattern_int32" translatable="false">Int32</string>
+    <string name="pattern_int64" translatable="false">Int64</string>
+    <string name="pattern_float" translatable="false">Float</string>
+    <string name="pattern_double" translatable="false">Double</string>
+    <string name="field_bytes">Bytes</string>
+    <string name="field_utf8" translatable="false">UTF-8</string>
+    <string name="field_value">Value</string>
+    <string name="hint_hex" translatable="false">de ad ?? ef</string>
+    <string name="hint_text">exact text</string>
+    <string name="hint_int" translatable="false">1337</string>
+    <string name="hint_float" translatable="false">99.5</string>
+    <string name="search_failed">Search failed</string>
+    <string name="search_hex_invalid">Hex bytes come in pairs of digits, like de ad be ef, with ?? for a byte that may be anything.</string>
+    <string name="search_type_text">Type the text to look for.</string>
+    <string name="search_all_open">At least one byte must be given whole: with every byte open there is nothing to look for.</string>
+    <string name="search_no_file_writable">No loaded file with \"%1$s\" in its name has writable memory to search.</string>
+    <string name="search_no_file_memory">No loaded file with \"%1$s\" in its name has memory to search.</string>
+    <string name="search_no_file_named">No loaded file has \"%1$s\" in its name.</string>
+    <string name="search_not_a_number">\"%1$s\" is not a valid %2$s number.</string>
+    <string name="search_type_number_now">Type the %1$s number the value has now.</string>
+    <string name="number_intro">Find where a number is kept</string>
+    <string name="number_intro_body">Search for the value it has now. Let it change in the program, then keep only the places that changed the same way. A few rounds leave the one that matters.</string>
+    <string name="number_more">%1$d more places are not listed. Narrow the search down to see them.</string>
+    <string name="strings_intro">List the text in memory</string>
+    <string name="strings_intro_body">Finds UTF-8 and UTF-16 strings that contain what you type, in the files you name or in all of memory. From a string, References leads to the code that uses it.</string>
+    <string name="strings_none">No string found</string>
+    <string name="strings_none_body">Nothing in the searched memory contains that text.</string>
+    <string name="strings_more">Showing the first %1$d strings. Type more of the text to narrow them.</string>
+    <string name="hex_intro">Find bytes in memory</string>
+    <string name="hex_intro_body">Every place the bytes occur is listed. Write ?? for a byte that may be anything: with the addresses inside its instructions left open, a function is found again in another build of the program. Code is not writable, so switch that off to look for it.</string>
+    <string name="text_intro">Find a text in memory</string>
+    <string name="text_intro_body">Every place the exact text occurs is listed. Writable regions hold what changes; code and read-only data rarely do.</string>
+    <string name="no_match_signature_body">Nothing in the searched memory fits. A signature that is too exact misses other builds: leave open every byte that holds an address or an offset.</string>
+    <string name="no_match_body">The pattern does not occur in the searched memory.</string>
+    <string name="matches_more">Showing the first %1$d matches. Search for a longer pattern to narrow them.</string>
+    <string name="refine_nothing_left">Nothing left</string>
+    <string name="refine_one_left">One place left</string>
+    <string name="refine_keep">Keep the places whose value is now</string>
+    <string name="refine_round">round %1$d</string>
+    <string name="refine_none_passed">No place passed. Search again for the value it has now.</string>
+    <string name="refine_one_body">Open it to edit the value, or watch it there to find the code that changes it.</string>
+    <string name="filter_equal">Equal</string>
+    <string name="filter_changed">Changed</string>
+    <string name="filter_same">Same</string>
+    <string name="filter_higher">Higher</string>
+    <string name="filter_lower">Lower</string>
+    <string name="filter_any">Any</string>
+    <string name="search_in">In</string>
+    <string name="search_in_hint">all memory, or part of a file name</string>
+    <string name="search_contains">Contains</string>
+    <string name="search_contains_hint">any text, or part of it</string>
+    <string name="search_scanning_button">Scanning</string>
+    <string name="search_new">New</string>
+    <string name="search_list">List</string>
+    <string name="search">Search</string>
+    <string name="scope_all_readable_memory">All readable memory</string>
+    <string name="scope_matching_files">Matching files</string>
+    <string name="scope_writable_matching">Writable regions of matching files</string>
+    <string name="scope_writable_only">Writable regions only</string>
+    <string name="scope_all_readable_regions">All readable regions</string>
+    <string name="scope_summary">%1$s · %2$d regions · %3$s</string>
+    <string name="switch_on">on</string>
+    <string name="switch_off">off</string>
+    <string name="scan_running_description">Scanning memory</string>
+    <string name="scan_idle_description">Scan idle</string>
+    <string name="scan_running">Scanning…</string>
+    <string name="scan_done">Done in %1$s s</string>
+    <string name="scan_ready">Ready</string>
+    <plurals name="found_places">
+        <item quantity="one">%1$s place</item>
+        <item quantity="other">%1$s places</item>
+    </plurals>
+    <plurals name="found_strings">
+        <item quantity="one">%1$s string</item>
+        <item quantity="other">%1$s strings</item>
+    </plurals>
+    <plurals name="found_hits">
+        <item quantity="one">%1$s hit</item>
+        <item quantity="other">%1$s hits</item>
+    </plurals>
 </resources>

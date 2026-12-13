@@ -1,18 +1,20 @@
 package io.github.sahuseyro.droiddbg.ui
 
+import androidx.annotation.StringRes
 import androidx.compose.ui.graphics.Color
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.MapRegion
 import io.github.sahuseyro.droiddbg.ui.theme.Dbg
 import kotlin.math.ln
 import kotlin.math.sqrt
 
 /** What a region holds, as far as its permissions and name tell. */
-enum class MemoryKind(val label: String, val color: Color) {
-    Code("Code", Dbg.Code),
-    Data("Data", Dbg.Copper),
-    Heap("Heap", Dbg.Heap),
-    Stack("Stack", Dbg.Stack),
-    Other("Other", Dbg.OtherMemory),
+enum class MemoryKind(@StringRes val labelRes: Int, val color: Color) {
+    Code(R.string.kind_code, Dbg.Code),
+    Data(R.string.kind_data, Dbg.Copper),
+    Heap(R.string.kind_heap, Dbg.Heap),
+    Stack(R.string.kind_stack, Dbg.Stack),
+    Other(R.string.kind_other, Dbg.OtherMemory),
 }
 
 private val HeapMarkers = listOf("malloc", "scudo", "jemalloc", "dalvik", "heap", "gralloc")
@@ -75,7 +77,7 @@ class AddressBook(val regions: List<MapRegion>) {
 data class Module(
     val path: String,
     val name: String,
-    val detail: String,
+    val detail: UiText,
     val regions: List<MapRegion>,
 ) {
     val start: ULong get() = regions.first().start
@@ -106,11 +108,11 @@ fun groupModules(regions: List<MapRegion>): List<Module> {
     for (region in regions) groups.getOrPut(region.path) { ArrayList() } += region
     return groups.map { (path, list) ->
         val detail = when {
-            path.startsWith("/") -> path.substringBeforeLast('/').ifEmpty { "/" }
-            path.isEmpty() -> "no backing file · ${list.size} regions"
-            path.startsWith("[stack") -> "main thread stack"
-            path.startsWith("[anon:") -> "named anonymous memory"
-            else -> "kernel mapping"
+            path.startsWith("/") -> UiText.Plain(path.substringBeforeLast('/').ifEmpty { "/" })
+            path.isEmpty() -> UiText.of(R.string.module_no_file, list.size)
+            path.startsWith("[stack") -> UiText.of(R.string.module_main_stack)
+            path.startsWith("[anon:") -> UiText.of(R.string.module_named_anonymous)
+            else -> UiText.of(R.string.module_kernel)
         }
         Module(path, list.first().shortName(), detail, list)
     }

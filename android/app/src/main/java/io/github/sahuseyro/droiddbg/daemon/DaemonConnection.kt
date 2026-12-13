@@ -3,10 +3,12 @@ package io.github.sahuseyro.droiddbg.daemon
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import io.github.sahuseyro.droiddbg.R
 import io.github.sahuseyro.droiddbg.proto.Command
 import io.github.sahuseyro.droiddbg.proto.ConnectionClosedException
 import io.github.sahuseyro.droiddbg.proto.DaemonClient
 import io.github.sahuseyro.droiddbg.proto.Reply
+import io.github.sahuseyro.droiddbg.ui.UiText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,7 +37,7 @@ sealed interface DaemonState {
         val elapsedMs: Long = 0,
     ) : DaemonState
 
-    data class Failed(val reason: FailReason, val detail: String) : DaemonState
+    data class Failed(val reason: FailReason, val detail: UiText) : DaemonState
 }
 
 enum class FailReason {
@@ -74,13 +76,13 @@ class DaemonConnection(private val context: Context, private val scope: Coroutin
     private suspend fun start(): DaemonState {
         val binary = File(context.applicationInfo.nativeLibraryDir, DAEMON_FILE)
         if (!binary.exists()) {
-            return DaemonState.Failed(FailReason.Other, "The daemon is missing from this build ($binary).")
+            return DaemonState.Failed(FailReason.Other, UiText.of(R.string.daemon_missing, binary.toString()))
         }
         val startedAt = SystemClock.elapsedRealtime()
         val (started, su) = withContext(Dispatchers.IO) { startSu(binary) }
             ?: return DaemonState.Failed(
                 FailReason.NoRoot,
-                "No su found on PATH or in ${SU_PATHS.joinToString()}.",
+                UiText.of(R.string.daemon_no_su, SU_PATHS.joinToString()),
             )
         process = started
         // The daemon logs to stderr; stdout carries only protocol frames.
@@ -95,24 +97,27 @@ class DaemonConnection(private val context: Context, private val scope: Coroutin
             // Generous: the user may be looking at the root grant dialog.
             withTimeout(HANDSHAKE_TIMEOUT_MS) { client.request<Reply.Hello>(Command.Hello) }
         } catch (e: ConnectionClosedException) {
-            return DaemonState.Failed(FailReason.RootDenied, "The daemon exited before answering.")
+            return DaemonState.Failed(FailReason.RootDenied, UiText.of(R.string.daemon_exited_early))
         } catch (e: TimeoutCancellationException) {
             client.close()
             started.destroy()
-            return DaemonState.Failed(FailReason.RootDenied, "No answer from the daemon.")
+            return DaemonState.Failed(FailReason.RootDenied, UiText.of(R.string.daemon_no_answer))
         } catch (e: IOException) {
             client.close()
-            return DaemonState.Failed(FailReason.Other, e.message ?: "handshake failed")
+            return DaemonState.Failed(
+                FailReason.Other,
+                e.message?.let { UiText.Plain(it) } ?: UiText.of(R.string.daemon_handshake_failed),
+            )
         }
         if (hello.uid != 0L) {
             client.close()
-            return DaemonState.Failed(FailReason.RootDenied, "The daemon runs as uid ${hello.uid}, not root.")
+            return DaemonState.Failed(FailReason.RootDenied, UiText.of(R.string.daemon_not_root, hello.uid))
         }
 
         scope.launch {
             client.closed.first { it }
             if ((_state.value as? DaemonState.Ready)?.client === client) {
-                _state.value = DaemonState.Failed(FailReason.Lost, "The daemon stopped.")
+                _state.value = DaemonState.Failed(FailReason.Lost, UiText.of(R.string.daemon_stopped))
             }
         }
         return DaemonState.Ready(client, hello, su, SystemClock.elapsedRealtime() - startedAt)
