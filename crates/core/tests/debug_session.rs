@@ -1044,6 +1044,12 @@ fn a_hook_changes_what_a_call_is_given_and_what_it_returns() {
     );
 
     // Returned from at once, the function never runs.
+    // The process may have been stopped inside the function last time:
+    // that call finishes, and is counted. No other call runs it.
+    let before = word("calls");
+    run_with(hook(&[], &["ret = 7"], true));
+    let ran = word("calls") - before;
+    assert!(ran <= 1, "{ran} calls ran the function");
     let before = word("calls");
     let noted = run_with(hook(&[], &["ret = 7"], true));
     assert!(noted.len() > 10, "only {} calls", noted.len());
