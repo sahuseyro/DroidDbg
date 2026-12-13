@@ -1,8 +1,10 @@
 //! `droiddbg`: command-line client for the DroidDbg daemon.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use droiddbg_proto::dump::{self, read_stretch};
 use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{Client, Command, ProtoError, Reply, DEFAULT_SOCKET};
 
@@ -68,6 +70,35 @@ enum Action {
         to: Option<u64>,
         #[arg(long, default_value_t = 1000)]
         max: u32,
+    },
+    /// Save memory to a file; what cannot be read is saved as zeros
+    Dump {
+        pid: i32,
+        #[arg(value_parser = parse_u64)]
+        addr: u64,
+        #[arg(value_parser = parse_u64)]
+        len: u64,
+        /// The file to write
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Save a loaded library as an ELF file again, built from memory, as it
+    /// is after it unpacked or patched itself
+    DumpModule {
+        pid: i32,
+        /// Any address inside the library
+        #[arg(value_parser = parse_u64)]
+        addr: u64,
+        /// The file to write
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// List the dex files of Java code in memory, and save them with --out
+    Dex {
+        pid: i32,
+        /// A directory to save every one found into
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Disassemble code
     Disasm {
@@ -149,6 +180,47 @@ fn hexdump(base: u64, data: &[u8]) {
             .collect();
         println!("{:016x}  {hex} {ascii}", base + (row * 16) as u64);
     }
+}
+
+fn failed(message: String) -> ProtoError {
+    ProtoError::Io(std::io::Error::other(message))
+}
+
+/// Reads up to `len` bytes of `pid`'s memory from `addr`; nothing where it
+/// cannot be read.
+fn read_some(client: &mut Client, pid: i32, addr: u64, len: usize) -> Vec<u8> {
+    let cmd = Command::ReadMem {
+        pid,
+        addr,
+        len: len as u32,
+    };
+    client
+        .call(cmd, &[])
+        .map(|frame| frame.payload)
+        .unwrap_or_default()
+}
+
+/// Where the ELF header of the library `addr` lies in is: at the start of
+/// its region, or of one of the same file before it.
+fn image_start(client: &mut Client, pid: i32, addr: u64) -> Result<u64, ProtoError> {
+    let Reply::Maps { regions } = client.call(Command::Maps { pid }, &[])?.msg else {
+        return Err(ProtoError::UnexpectedReply);
+    };
+    let region = regions
+        .iter()
+        .find(|r| r.start <= addr && addr < r.end)
+        .ok_or_else(|| failed(format!("nothing is mapped at {addr:#x}")))?;
+    let mut before: Vec<_> = regions
+        .iter()
+        .filter(|r| r.path == region.path && r.start <= region.start && r.readable())
+        .filter(|r| !region.path.is_empty() || r.start == region.start)
+        .collect();
+    before.sort_by_key(|r| std::cmp::Reverse(r.start));
+    before
+        .into_iter()
+        .map(|r| r.start)
+        .find(|&start| read_some(client, pid, start, 4) == b"\x7fELF")
+        .ok_or_else(|| failed(format!("no ELF header is mapped at or before {addr:#x}")))
 }
 
 fn run(cli: Cli) -> Result<(), ProtoError> {
@@ -260,6 +332,81 @@ fn run(cli: Cli) -> Result<(), ProtoError> {
                 let more = if truncated { " (stopped at --max)" } else { "" };
                 eprintln!("{} match(es){more}", addrs.len());
             }
+        }
+        Action::Dump {
+            pid,
+            addr,
+            len,
+            out,
+        } => {
+            if len == 0 || len > dump::MAX_FILE {
+                return Err(failed(format!("length must be 1..={}", dump::MAX_FILE)));
+            }
+            let mut read = |at, n| read_some(&mut client, pid, at, n);
+            let bytes = read_stretch(&mut read, addr, len);
+            if bytes.missing == len {
+                return Err(failed(format!("nothing from {addr:#x} on can be read")));
+            }
+            std::fs::write(&out, &bytes.data)?;
+            println!("saved {len} bytes from {addr:#x} to {}", out.display());
+            if bytes.missing > 0 {
+                eprintln!("{} bytes could not be read and are zeros", bytes.missing);
+            }
+        }
+        Action::DumpModule { pid, addr, out } => {
+            let base = image_start(&mut client, pid, addr)?;
+            let mut read = |at, n| read_some(&mut client, pid, at, n);
+            let image = dump::rebuild_elf(&mut read, base).map_err(failed)?;
+            std::fs::write(&out, &image.data)?;
+            println!(
+                "saved the {}-bit library at {base:#x}, {} bytes in {} parts, to {}",
+                image.bits,
+                image.data.len(),
+                image.segments,
+                out.display()
+            );
+            println!(
+                "it has no section headers; set the image base to {:#x} for its filled-in \
+                 pointers to line up",
+                image.bias
+            );
+            if image.missing > 0 {
+                eprintln!("{} bytes could not be read and are zeros", image.missing);
+            }
+        }
+        Action::Dex { pid, out } => {
+            let mut starts = Vec::new();
+            for magic in [&b"dex\n0"[..], b"cdex0"] {
+                let cmd = Command::Scan {
+                    pid,
+                    writable_only: false,
+                    max_matches: 10_000,
+                };
+                if let Reply::Matches { addrs, .. } = client.call(cmd, magic)?.msg {
+                    starts.extend(addrs);
+                }
+            }
+            starts.sort_unstable();
+            starts.dedup();
+            if let Some(dir) = &out {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut count = 0;
+            for start in starts {
+                let head = read_some(&mut client, pid, start, dump::DEX_HEADER);
+                let Some(dex) = dump::dex_header(&head) else {
+                    continue;
+                };
+                count += 1;
+                let kind = if dex.compact { "cdex" } else { "dex" };
+                println!("{start:#018x} {:>10} {kind} {}", dex.size, dex.version);
+                if let Some(dir) = &out {
+                    let mut read = |at, n| read_some(&mut client, pid, at, n);
+                    let bytes = read_stretch(&mut read, start, dex.size as u64);
+                    std::fs::write(dir.join(format!("{pid}-{start:x}.{kind}")), &bytes.data)?;
+                }
+            }
+            eprintln!("{count} dex file(s)");
         }
         Action::Disasm { pid, addr, count } => {
             let cmd = Command::Disasm {

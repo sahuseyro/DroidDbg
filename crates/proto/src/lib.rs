@@ -11,6 +11,7 @@
 //! See `docs/PROTOCOL.md` for the full description.
 
 mod client;
+pub mod dump;
 mod frame;
 pub mod guard;
 mod message;

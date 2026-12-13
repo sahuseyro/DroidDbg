@@ -114,6 +114,11 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Number search that narrows down: keep the places whose value changed,
   stayed, rose or fell since the last look
 - A list of every patch made to memory, with the original bytes to put back
+- Dumps to files (command line and MCP): any stretch of memory; a loaded
+  library laid out again as an ELF file, as it is after it unpacked or
+  decrypted itself, ready for Ghidra or IDA; and the dex files of Java code
+  in memory, also ones an app unpacked at run time and never wrote to disk,
+  ready for jadx
 - System call log: each call a thread makes, the file it names and what
   the kernel answered, for all calls or the ones you name
 - Pseudocode: a function read back as C by the Ghidra decompiler, which is
@@ -248,6 +253,8 @@ cd /data/local/tmp
 ./droiddbg symbols 12345 malloc
 ./droiddbg disasm 12345 0x7b2c4d1000 32
 ./droiddbg decompile 12345 0x7b2c4d1000
+./droiddbg dump-module 12345 0x7b2c4d1000 -o libgame.so
+./droiddbg dex 12345 --out dex/
 ./droiddbg launch com.example.app
 ```
 

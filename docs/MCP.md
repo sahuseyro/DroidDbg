@@ -116,6 +116,11 @@ break:
 | It cannot attach to, write to or restart what the device depends on: `init`, Android's system processes (every process that is not an app), the root manager, the system UI, DroidDbg itself | `--allow-system` |
 | A process left stopped for 60 seconds with no tool called is detached and runs on; the next answer says so | `--hold-seconds N`, 0 for never |
 
+The dump tools write files on the machine the server runs on, never on the
+phone, and only into one directory: `~/.droiddbg/dumps`, or the one given
+with `--dump-dir DIR`. The server names the files itself; the assistant
+cannot choose a path.
+
 These options go before `--socket` or `--spawn`. They limit the tools of
 this server and nothing else: an assistant whose terminal holds root does
 not need DroidDbg to do damage, which is why the setup above keeps root
@@ -141,6 +146,9 @@ stays right when the program is started again.
 | `read_memory` | A hex dump of any readable address |
 | `write_memory` | Writes bytes, read-only code included (with `--allow-write`) |
 | `search_memory` | Finds bytes or a text, in all of memory or in one file; with `??` for the bytes that may differ it is a signature that finds the same code in another build |
+| `dump_memory` | Saves a stretch of memory to a file; what cannot be read is saved as zeros |
+| `dump_module` | Saves a loaded library as an ELF file again, built from memory: as it is after it unpacked, decrypted or patched itself, for Ghidra, IDA or radare2 |
+| `find_dex` | Lists the dex files of Java code in memory, also ones an app unpacked at run time and never wrote to disk, and saves them for jadx; a dex whose checksum no longer holds was changed after it was made |
 | `disassemble` | Instructions at an address or function; in a 32-bit process as ARM or Thumb, by the address, the symbol or `mode` |
 | `decompile` | A whole function read back as C, with its calls named and strings shown |
 | `find_symbols` | Functions and variables whose name contains some text, each marked `func` or `data`; `kind` lists only one of the two |

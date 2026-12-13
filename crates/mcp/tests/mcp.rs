@@ -366,6 +366,141 @@ fn a_signature_finds_code_by_its_look() {
     }
 }
 
+/// The file a dump tool says it saved, after "to ".
+fn saved_path(text: &str) -> std::path::PathBuf {
+    let rest = &text[text
+        .find(" to /")
+        .unwrap_or_else(|| panic!("no path in {text}"))
+        + 4..];
+    let end = [". ", ".\n", ", "]
+        .iter()
+        .filter_map(|stop| rest.find(stop))
+        .min()
+        .unwrap_or(rest.trim_end().len() - 1);
+    rest[..end].into()
+}
+
+/// A dex file of `size` bytes whose header is right, checksum and all.
+fn made_dex(size: usize) -> Vec<u8> {
+    let mut file: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+    file[..8].copy_from_slice(b"dex\n039\0");
+    file[0x20..0x24].copy_from_slice(&(size as u32).to_le_bytes());
+    file[0x24..0x28].copy_from_slice(&0x70u32.to_le_bytes());
+    file[0x28..0x2c].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let sum = droiddbg_proto::dump::dex_checksum(&file);
+    file[8..12].copy_from_slice(&sum.to_le_bytes());
+    file
+}
+
+#[test]
+fn libraries_memory_and_dex_files_are_saved_to_files() {
+    use object::{Object, ObjectSegment};
+
+    let dir = std::env::temp_dir().join(format!("droiddbg-dumps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut mcp = Mcp::with("dumps", &["--dump-dir", dir.to_str().unwrap()]);
+    let target = Target::spawn();
+    let pid = target.pid();
+
+    // The C library, laid out again as its file: it parses, and the code
+    // of a function in it is the code in memory.
+    let saved = mcp.ok("dump_module", json!({"pid": pid, "module": "libc"}));
+    let file = std::fs::read(saved_path(&saved)).unwrap();
+    assert!(saved_path(&saved).starts_with(&dir), "{saved}");
+    let elf = object::File::parse(&*file).unwrap_or_else(|e| panic!("{e}: {saved}"));
+    let bias = u64::from_str_radix(
+        hex_after(&saved, "image base to ")
+            .trim_end_matches('.')
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap();
+    let symbols = mcp.ok("find_symbols", json!({"pid": pid, "query": "_exit"}));
+    let exit = symbols
+        .lines()
+        .find(|line| line.ends_with("!_exit"))
+        .and_then(|line| line.split_whitespace().find(|word| word.starts_with("0x")))
+        .unwrap_or_else(|| panic!("{symbols}"));
+    let exit = u64::from_str_radix(exit.trim_start_matches("0x"), 16).unwrap();
+    let in_file = elf
+        .segments()
+        .find_map(|segment| segment.data_range(exit - bias, 16).ok().flatten())
+        .unwrap_or_else(|| panic!("_exit is in no part of {saved}"));
+    let memory = mcp.ok(
+        "dump_memory",
+        json!({"pid": pid, "address": format!("{exit:#x}"), "length": 16}),
+    );
+    assert_eq!(
+        in_file,
+        std::fs::read(saved_path(&memory)).unwrap(),
+        "{memory}"
+    );
+    // By an address inside it, the same library.
+    let by_address = mcp.ok("dump_module", json!({"pid": pid, "address": "_exit"}));
+    assert_eq!(saved_path(&by_address), saved_path(&saved));
+
+    // Memory that is partly not mapped is saved with zeros for that part.
+    let regions = mcp.ok("memory_map", json!({"pid": pid, "filter": "libc"}));
+    let last_end = regions
+        .lines()
+        .filter_map(|line| line.split_once('-'))
+        .filter_map(|(_, rest)| u64::from_str_radix(rest.split_whitespace().next()?, 16).ok())
+        .max()
+        .unwrap();
+    let edge = mcp.ok(
+        "dump_memory",
+        json!({"pid": pid, "address": format!("{:#x}", last_end - 0x1000), "length": 0x3000}),
+    );
+    assert_eq!(std::fs::read(saved_path(&edge)).unwrap().len(), 0x3000);
+
+    for (tool, arguments, why) in [
+        (
+            "dump_memory",
+            json!({"pid": pid, "address": "0x10", "length": 16}),
+            "nothing",
+        ),
+        (
+            "dump_memory",
+            json!({"pid": pid, "address": "_exit"}),
+            "length",
+        ),
+        (
+            "dump_module",
+            json!({"pid": pid, "module": "no-such-file"}),
+            "memory_map",
+        ),
+        ("dump_module", json!({"pid": pid}), "module or address"),
+    ] {
+        let (text, failed) = mcp.tool(tool, arguments.clone());
+        assert!(failed && text.contains(why), "{tool} {arguments}: {text}");
+    }
+
+    // A dex file in this test's own memory is found and saved, and one
+    // changed after it was made is told by its checksum.
+    let me = std::process::id();
+    let dex = made_dex(0x400);
+    let at = format!("{:#x}", dex.as_ptr() as u64);
+    let found = mcp.ok("find_dex", json!({"pid": me, "filter": "anon"}));
+    assert!(found.contains(&format!("{at}  ")), "{found}");
+    assert!(found.contains("dex 039"), "{found}");
+    let kept = mcp.ok("find_dex", json!({"pid": me, "address": at, "save": true}));
+    assert!(
+        kept.starts_with("1 dex file\n") && kept.contains("checksum holds"),
+        "{kept}"
+    );
+    assert_eq!(std::fs::read(saved_path(&kept)).unwrap(), dex);
+    let mut changed = dex.clone();
+    changed[0x200] ^= 1;
+    let at = format!("{:#x}", changed.as_ptr() as u64);
+    let told = mcp.ok("find_dex", json!({"pid": me, "address": at, "save": true}));
+    assert!(told.contains("checksum differs"), "{told}");
+    let none = mcp.ok("find_dex", json!({"pid": me, "address": "_exit"}));
+    assert!(none.contains("no dex header"), "{none}");
+    std::hint::black_box((&dex, &changed));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_debugging_session_through_tools() {
     let mut mcp = Mcp::start("session");

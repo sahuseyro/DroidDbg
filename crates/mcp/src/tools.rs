@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
+    dump::{self, read_stretch},
     guard::{kept, KEPT_PACKAGES},
     signal,
     signature::Signature,
@@ -58,6 +60,8 @@ pub struct Server {
     held: HashMap<i32, Instant>,
     /// What happened between tool calls, told with the next answer.
     notices: Vec<String>,
+    /// The one directory dumps are saved in, on this machine.
+    dumps: PathBuf,
 }
 
 /// One tool: its name, what it is for, and its parameters as
@@ -113,6 +117,34 @@ const TOOLS: &[Tool] = &[
             ("length", "integer", "Bytes to search from address", false),
             ("writable_only", "boolean", "Search only writable memory (data, heap, stack)", false),
             ("max", "integer", "Most matches to return, default 50", false),
+        ],
+    },
+    Tool {
+        name: "dump_memory",
+        about: "Save process memory to a file on the machine this server runs on, for a disassembler or hex editor. Memory that cannot be read is saved as zeros, and the answer says how much. Needs no attach.",
+        params: &[
+            PID,
+            ("address", "string", ADDRESS, true),
+            ("length", "integer", "Bytes to save, at most 1 GiB", true),
+        ],
+    },
+    Tool {
+        name: "dump_module",
+        about: "Save a loaded library or program as an ELF file again, built from memory: each part the loader mapped is put back where the file has it, as it is in memory now. A library that unpacks or decrypts its code as it loads is saved unpacked, which its file on disk is not, and a patch made in memory is in it. The file has program headers and no section headers, which Ghidra, IDA and radare2 read; its exported functions are still named through its table of dynamic links. Needs no attach.",
+        params: &[
+            PID,
+            ("module", "string", "The file, by part of its path, such as \"libgame.so\"", false),
+            ("address", "string", "Instead of module: any address inside the library. This also finds a library an app loads straight out of its APK", false),
+        ],
+    },
+    Tool {
+        name: "find_dex",
+        about: "Find the files of Java code (dex) the process has in memory, also ones an app unpacked or decrypted at run time and never kept on disk, and with save, save them to files on the machine this server runs on for a tool such as jadx. Each line gives the address, the size, the format version and the memory it lies in. Needs no attach.",
+        params: &[
+            PID,
+            ("save", "boolean", "Save what is listed to files. Without address or filter the system's own are left out", false),
+            ("address", "string", "Only the dex at this address", false),
+            ("filter", "string", "Only dex whose memory's path contains this; \"anon\" for memory that is no file, where unpacked code usually is", false),
         ],
     },
     Tool {
@@ -377,6 +409,39 @@ pub fn definitions(guard: &Guard) -> Value {
 
 fn hex(value: u64) -> String {
     format!("{value:#x}")
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// An amount of bytes the way a person reads it: 512 B, 12.5 K, 3.0 M.
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=0xf_ffff => format!("{:.1} K", bytes as f64 / 1024.0),
+        _ => format!("{:.1} M", bytes as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+/// Whether `path` is one of the system's own files rather than the app's.
+fn system_path(path: &str) -> bool {
+    const SYSTEM: &[&str] = &[
+        "/system/",
+        "/system_ext/",
+        "/apex/",
+        "/product/",
+        "/vendor/",
+        "/odm/",
+    ];
+    SYSTEM.iter().any(|dir| path.starts_with(dir))
+        || path.contains("@system@")
+        || path.contains("@apex@")
+        || path.contains("/boot")
 }
 
 fn parse_number(text: &str) -> Option<u64> {
@@ -810,13 +875,14 @@ fn exit_text(status: ExitStatus) -> String {
 }
 
 impl Server {
-    pub fn new(transport: Transport, guard: Guard) -> Self {
+    pub fn new(transport: Transport, guard: Guard, dumps: PathBuf) -> Self {
         Server {
             transport,
             link: None,
             guard,
             held: HashMap::new(),
             notices: Vec::new(),
+            dumps,
         }
     }
 
@@ -939,6 +1005,9 @@ impl Server {
             "read_memory" => self.read_memory(args),
             "write_memory" => self.write_memory(args),
             "search_memory" => self.search_memory(args),
+            "dump_memory" => self.dump_memory(args),
+            "dump_module" => self.dump_module(args),
+            "find_dex" => self.find_dex(args),
             "disassemble" => self.disassemble(args),
             "find_symbols" => self.find_symbols(args),
             "attach" => self.attach(args),
@@ -1527,6 +1596,365 @@ impl Server {
             out.push_str(
                 "(no code or data fits; a signature that is too exact misses other builds: \
                  leave open every byte that holds an address or an offset)\n",
+            );
+        }
+        Ok(out)
+    }
+
+    fn regions(&mut self, pid: i32) -> Result<Vec<MapRegion>, String> {
+        match self.ask(Command::Maps { pid })? {
+            Reply::Maps { regions } => Ok(regions),
+            _ => Err("unexpected reply".into()),
+        }
+    }
+
+    /// Reads `len` bytes from `addr` in `pid` as a dump does: what cannot
+    /// be read is left as zeros and counted.
+    fn read_out(&mut self, pid: i32, addr: u64, len: u64) -> Result<dump::Bytes, String> {
+        let link = self.link()?;
+        let mut read = |addr: u64, len: usize| {
+            let cmd = Command::ReadMem {
+                pid,
+                addr,
+                len: len as u32,
+            };
+            link.call(cmd, &[])
+                .map(|(_, data)| data)
+                .unwrap_or_default()
+        };
+        let bytes = read_stretch(&mut read, addr, len);
+        if link.dead {
+            return Err("the daemon went away during the dump".into());
+        }
+        Ok(bytes)
+    }
+
+    /// Writes a dump into the dump directory under a name made safe.
+    fn save(&self, name: &str, data: &[u8]) -> Result<String, String> {
+        let shown = self.dumps.display();
+        std::fs::create_dir_all(&self.dumps)
+            .map_err(|e| format!("cannot make the dump directory {shown}: {e}"))?;
+        let path = self.dumps.join(dump::file_name(name));
+        std::fs::write(&path, data).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(path.display().to_string())
+    }
+
+    fn dump_memory(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let addr = self.address(pid, args.get("address"))?;
+        let len = number(args, "length")?
+            .filter(|&len| len > 0)
+            .ok_or("length is required")?;
+        if len > dump::MAX_FILE {
+            return Err(format!(
+                "at most {} bytes are dumped at once",
+                dump::MAX_FILE
+            ));
+        }
+        let end = addr.saturating_add(len);
+        let regions = self.regions(pid)?;
+        let mut data = vec![0u8; len as usize];
+        let mut read = 0;
+        // Only what is mapped readable is asked for: a gap costs nothing.
+        for region in regions
+            .iter()
+            .filter(|r| r.readable() && r.end > addr && r.start < end)
+        {
+            let (from, to) = (region.start.max(addr), region.end.min(end));
+            let bytes = self.read_out(pid, from, to - from)?;
+            let at = (from - addr) as usize;
+            data[at..at + bytes.data.len()].copy_from_slice(&bytes.data);
+            read += (to - from) - bytes.missing;
+        }
+        if read == 0 {
+            return Err(format!(
+                "nothing from {} on can be read; see memory_map",
+                hex(addr)
+            ));
+        }
+        let path = self.save(&format!("{pid}-{addr:x}-{len:x}.bin"), &data)?;
+        let mut out = format!("Saved {} from {} to {path}.", size_text(len), hex(addr));
+        if read < len {
+            let _ = write!(
+                out,
+                " {} of it could not be read and is zeros.",
+                size_text(len - read)
+            );
+        }
+        Ok(out)
+    }
+
+    /// Where the ELF header of the library `address` or `module` names is.
+    fn image_start(&mut self, pid: i32, args: &Value) -> Result<(u64, String), String> {
+        let regions = self.regions(pid)?;
+        let starts_elf = |server: &mut Self, at: u64| {
+            server
+                .read_out(pid, at, 4)
+                .is_ok_and(|bytes| bytes.data == b"\x7fELF")
+        };
+        if let Some(value) = args.get("address").filter(|v| !v.is_null()) {
+            let addr = self.address(pid, Some(value))?;
+            let region = regions
+                .iter()
+                .find(|r| r.start <= addr && addr < r.end)
+                .ok_or_else(|| format!("nothing is mapped at {}", hex(addr)))?
+                .clone();
+            // The header is at the start of the image's first mapping, which
+            // is this one or one of the same file before it.
+            let mut before: Vec<&MapRegion> = regions
+                .iter()
+                .filter(|r| r.path == region.path && r.start <= region.start)
+                .filter(|r| !region.path.is_empty() || r.start == region.start)
+                .collect();
+            before.sort_by_key(|r| std::cmp::Reverse(r.start));
+            for candidate in before {
+                if candidate.readable() && starts_elf(self, candidate.start) {
+                    return Ok((candidate.start, region.path));
+                }
+            }
+            return Err(format!(
+                "no ELF header is mapped at or before {} in {}",
+                hex(addr),
+                if region.path.is_empty() {
+                    "its memory"
+                } else {
+                    &region.path
+                }
+            ));
+        }
+        let module = text(args, "module").ok_or("give module or address")?;
+        let mut paths: Vec<&str> = regions
+            .iter()
+            .filter(|r| r.path.contains(module))
+            .map(|r| r.path.as_str())
+            .collect();
+        paths.dedup();
+        paths.sort_unstable();
+        paths.dedup();
+        let path = match paths.as_slice() {
+            [] => {
+                return Err(format!(
+                    "no mapped file has {module} in its path; see memory_map"
+                ))
+            }
+            [one] => one.to_string(),
+            many => {
+                return Err(format!(
+                    "{} files have {module} in their path; name one more exactly:\n{}",
+                    many.len(),
+                    many.join("\n")
+                ))
+            }
+        };
+        let mapped: Vec<MapRegion> = regions
+            .iter()
+            .filter(|r| r.path == path && r.readable())
+            .cloned()
+            .collect();
+        let mut starts = Vec::new();
+        for region in &mapped {
+            if starts_elf(self, region.start) {
+                starts.push(region.start);
+            }
+        }
+        // A file may also be mapped whole just to be read; the copy that
+        // runs is the one followed by code of the same file.
+        let runs = |start: u64| {
+            mapped
+                .iter()
+                .any(|r| r.start >= start && r.executable() && r.start - start < 1 << 32)
+        };
+        let running: Vec<u64> = starts.iter().copied().filter(|&s| runs(s)).collect();
+        let starts = if running.is_empty() { starts } else { running };
+        match starts.as_slice() {
+            [] => Err(format!("{path} has no ELF header in memory")),
+            [one] => Ok((*one, path)),
+            many => Err(format!(
+                "{path} holds {} libraries; give an address inside the one to save: {}",
+                many.len(),
+                many.iter().map(|&s| hex(s)).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
+
+    fn dump_module(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let (base, path) = self.image_start(pid, args)?;
+        let link = self.link()?;
+        let mut read = |addr: u64, len: usize| {
+            let cmd = Command::ReadMem {
+                pid,
+                addr,
+                len: len as u32,
+            };
+            link.call(cmd, &[])
+                .map(|(_, data)| data)
+                .unwrap_or_default()
+        };
+        let image = dump::rebuild_elf(&mut read, base)?;
+        let short = path.rsplit('/').next().unwrap_or("").to_string();
+        let name = match short.as_str() {
+            "" => format!("{pid}-{base:x}.so"),
+            s if s.ends_with(".so") || s.contains(".so.") => format!("{pid}-{base:x}-{s}"),
+            s => format!("{pid}-{base:x}-{s}.so"),
+        };
+        let saved = self.save(&name, &image.data)?;
+        let what = if short.is_empty() {
+            "The library in memory that is no file".to_string()
+        } else {
+            short
+        };
+        let mut out = format!(
+            "Saved {what}, a {}-bit ELF file of {} in {} parts, to {saved}.\n",
+            image.bits,
+            size_text(image.data.len() as u64),
+            image.segments
+        );
+        if image.missing > 0 {
+            let _ = writeln!(
+                out,
+                "{} of its parts could not be read and are zeros.",
+                size_text(image.missing)
+            );
+        }
+        if image.restored > 0 {
+            let _ = writeln!(
+                out,
+                "{} addresses in its table of dynamic links had been moved by the loader and \
+                 were put back.",
+                image.restored
+            );
+        }
+        let _ = write!(
+            out,
+            "It has no section headers; open it by its program headers. Its code and data are \
+             as they are in memory now, so pointers the loader or the program filled in point \
+             into this process: set the image base to {} for them to line up.",
+            hex(image.bias)
+        );
+        Ok(out)
+    }
+
+    fn find_dex(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let only = match args.get("address").filter(|v| !v.is_null()) {
+            Some(value) => Some(self.address(pid, Some(value))?),
+            None => None,
+        };
+        let filter = text(args, "filter");
+        let save = args.get("save").and_then(Value::as_bool).unwrap_or(false);
+        let regions = self.regions(pid)?;
+        let path_at = |addr: u64| {
+            regions
+                .iter()
+                .find(|r| r.start <= addr && addr < r.end)
+                .map_or("", |r| r.path.as_str())
+        };
+        let mut starts = Vec::new();
+        match only {
+            Some(addr) => starts.push(addr),
+            None => {
+                for magic in [&b"dex\n0"[..], b"cdex0"] {
+                    let cmd = Command::Scan {
+                        pid,
+                        writable_only: false,
+                        max_matches: 10_000,
+                    };
+                    if let Reply::Matches { addrs, .. } = self.link()?.call(cmd, magic)?.0 {
+                        starts.extend(addrs);
+                    }
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let mut found = Vec::new();
+        for start in starts {
+            let path = path_at(start).to_string();
+            // The heap, anonymous memory, or a file that exists only in memory.
+            let anon = !path.starts_with('/')
+                || path.starts_with("/memfd:")
+                || path.starts_with("/dev/ashmem");
+            let wanted = match filter {
+                Some("anon") => anon,
+                Some(filter) => path.contains(filter),
+                None => true,
+            };
+            if !wanted {
+                continue;
+            }
+            let head = self.read_out(pid, start, dump::DEX_HEADER as u64)?;
+            if head.missing > 0 {
+                continue;
+            }
+            if let Some(dex) = dump::dex_header(&head.data) {
+                found.push((start, dex, path, anon));
+            }
+        }
+        if found.is_empty() {
+            return Ok(match only {
+                Some(addr) => format!("There is no dex header at {}.", hex(addr)),
+                None => "No dex file was found in this process's memory.".into(),
+            });
+        }
+        // What the app unpacked itself first, then its own files, then the system's.
+        found.sort_by_key(|(start, _, path, anon)| (!anon, system_path(path), *start));
+        let mut out = format!("{} dex file{}\n", found.len(), plural(found.len()));
+        let mut left_out = 0;
+        let mut saved_count = 0;
+        for (start, dex, path, anon) in &found {
+            let kind = if dex.compact { "cdex" } else { "dex" };
+            let place = if *anon {
+                format!("{path} (memory that is no file)")
+            } else {
+                path.clone()
+            };
+            let _ = write!(
+                out,
+                "{}  {:>7}  {kind} {}  {}",
+                hex(*start),
+                size_text(dex.size as u64),
+                dex.version,
+                place.trim()
+            );
+            if save {
+                if only.is_none() && filter.is_none() && system_path(path) {
+                    left_out += 1;
+                    out.push('\n');
+                    continue;
+                }
+                let bytes = self.read_out(pid, *start, dex.size as u64)?;
+                let name = format!("{pid}-{start:x}.{kind}");
+                let saved = self.save(&name, &bytes.data)?;
+                saved_count += 1;
+                let sum = if dex.compact {
+                    String::new()
+                } else if dump::dex_checksum(&bytes.data) == dex.checksum {
+                    ", checksum holds".into()
+                } else {
+                    ", checksum differs: changed since it was made".into()
+                };
+                let _ = write!(out, "\n    saved to {saved}{sum}");
+                if bytes.missing > 0 {
+                    let _ = write!(out, ", {} unreadable as zeros", size_text(bytes.missing));
+                }
+            }
+            out.push('\n');
+        }
+        if save {
+            let _ = writeln!(out, "{saved_count} saved.");
+        }
+        if left_out > 0 {
+            let _ = writeln!(
+                out,
+                "{left_out} of the system's own were not saved; name them with filter or address \
+                 to save them."
+            );
+        }
+        if found.iter().any(|(_, dex, ..)| dex.compact) {
+            out.push_str(
+                "A cdex is compact dex, which Android 9 and 10 keep in .vdex files: its shared \
+                 data lies outside it, so most tools need the whole .vdex instead.\n",
             );
         }
         Ok(out)

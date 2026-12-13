@@ -12,6 +12,7 @@ mod tools;
 
 use std::io::{BufRead, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -65,6 +66,10 @@ An assistant can be wrong, so by default it may look but not break:
                           seconds with no tool called, so that a forgotten
                           session does not leave an app frozen. Default 60;
                           0 never detaches.
+
+    --dump-dir <DIR>      Where dump_memory, dump_module and find_dex save
+                          files, on this machine. Default ~/.droiddbg/dumps.
+                          Nothing is written anywhere else.
 ";
 
 const INSTRUCTIONS: &str = "\
@@ -103,9 +108,18 @@ fn default_daemon() -> Vec<String> {
     vec![program, "--stdio".to_string()]
 }
 
+/// Where dumps go unless `--dump-dir` says otherwise.
+fn default_dumps() -> PathBuf {
+    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        Some(home) => PathBuf::from(home).join(".droiddbg").join("dumps"),
+        None => PathBuf::from("droiddbg-dumps"),
+    }
+}
+
 fn main() -> ExitCode {
     let mut transport = Transport::Spawn(default_daemon());
     let mut guard = Guard::default();
+    let mut dumps = default_dumps();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -157,6 +171,10 @@ fn main() -> ExitCode {
                 Some(seconds) => guard.hold = Some(Duration::from_secs(seconds)),
                 None => return usage_error("--hold-seconds needs a number of seconds"),
             },
+            "--dump-dir" => match args.next() {
+                Some(dir) => dumps = PathBuf::from(dir),
+                None => return usage_error("--dump-dir needs a directory"),
+            },
             "--spawn" => {
                 let command: Vec<String> = args.by_ref().collect();
                 if command.is_empty() {
@@ -168,7 +186,13 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut server = Server::new(transport, guard);
+    // Files are named by the server and kept to this one directory; an
+    // absolute path lets the assistant open them whatever its own.
+    let dumps = match std::env::current_dir() {
+        Ok(here) if dumps.is_relative() => here.join(dumps),
+        _ => dumps,
+    };
+    let mut server = Server::new(transport, guard, dumps);
     // Requests are read on a thread of their own, so that the time between
     // two of them can be used to look after what was left stopped.
     let (tx, requests) = mpsc::channel();
