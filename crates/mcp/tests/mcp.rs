@@ -1074,6 +1074,12 @@ fn looks_but_does_not_break_unless_allowed() {
         json!({"pid": pid, "name": "pc", "value": "0"}),
     );
     assert!(failed && text.contains("--allow-write"), "{text}");
+    // A breakpoint that changes the call is a hook, and writes.
+    let (text, failed) = mcp.tool(
+        "set_breakpoint",
+        json!({"pid": pid, "address": "0x1000", "set": "arg0 = 0"}),
+    );
+    assert!(failed && text.contains("--allow-write"), "{text}");
     assert_eq!(
         mcp.ok(
             "read_memory",
@@ -1199,6 +1205,15 @@ fn a_device_elsewhere_connects_in_and_is_held_back() {
     let (text, failed) = mcp.tool("drop_signal", json!({"pid": pid}));
     assert!(
         failed && text.contains("switched off on the device"),
+        "{text}"
+    );
+    // Nor is a hook set, which changes the calls it is on.
+    let (text, failed) = mcp.tool(
+        "set_breakpoint",
+        json!({"pid": pid, "address": "0x1000", "return_at_once": true}),
+    );
+    assert!(
+        failed && text.contains("switched off on the device") && text.contains("hook"),
         "{text}"
     );
     let (text, failed) = mcp.tool("attach", json!({"pid": 1}));

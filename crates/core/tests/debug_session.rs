@@ -951,6 +951,137 @@ fn a_breakpoint_that_logs_notes_calls_and_what_they_return_without_stopping() {
     session.detach().unwrap();
 }
 
+/// A program that calls `check` without end and keeps what it was
+/// given, how often its code ran, and what the call came back with.
+const CHECKED: &str = "
+    volatile long calls, first, second, result, fifty = 50;
+    __attribute__((noinline)) int check(int n, int m) {
+        __sync_fetch_and_add(&calls, 1);
+        first = n;
+        second = m;
+        return n * 2;
+    }
+    int main(void) {
+        for (int i = 0;; i = (i + 1) % 10) result = check(i, fifty);
+    }
+";
+
+#[test]
+fn a_hook_changes_what_a_call_is_given_and_what_it_returns() {
+    let Some((target, at)) = compiled("hook", CHECKED) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let check = at("check");
+    let word = |name: &str| {
+        let bytes = read_memory(pid, at(name), 8).unwrap();
+        i64::from_le_bytes(bytes.try_into().unwrap())
+    };
+    let hook = |set: &[&str], on_return: &[&str], return_at_once: bool| BreakRule {
+        log: true,
+        set: set.iter().map(|s| s.to_string()).collect(),
+        on_return: on_return.iter().map(|s| s.to_string()).collect(),
+        return_at_once,
+        ..BreakRule::default()
+    };
+    // Runs the program with `rule` on `check` for a while, and stops it.
+    let run_with = |rule: BreakRule| {
+        session.set_rule(check, rule).unwrap();
+        session.cont().unwrap();
+        let mut noted = hits_for(&rx, Duration::from_millis(300));
+        session.interrupt().unwrap();
+        noted.extend(hits_for(&rx, Duration::from_millis(100)));
+        noted
+    };
+
+    // What is wrong with a hook is told when it is set.
+    for (wrong, why) in [
+        (hook(&["x0 == 1"], &[], false), "sets nothing"),
+        (hook(&["str(arg0) = 1"], &[], false), "cannot be set"),
+        (hook(&["arg0 = str(arg1)"], &[], false), "is a text"),
+        (
+            BreakRule {
+                log: false,
+                ..hook(&[], &[], true)
+            },
+            "has to log",
+        ),
+    ] {
+        match session.set_rule(check, wrong) {
+            Err(Error::BadRequest(told)) => assert!(told.contains(why), "{told}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // The arguments are swapped, both worked out from what came.
+    let noted = run_with(hook(&["arg0 = arg1", "arg1 = arg0"], &[], false));
+    assert!(noted.len() > 10, "only {} calls", noted.len());
+    assert_eq!(word("first"), 50);
+    assert!((0..10).contains(&word("second")), "{}", word("second"));
+    assert_eq!(word("result"), 100);
+
+    // What it returns is changed where it returns; what is noted of the
+    // return is what the function itself returned.
+    let rule = BreakRule {
+        returns: true,
+        ..hook(&[], &["ret = ret + 1000"], false)
+    };
+    let noted = run_with(rule);
+    let back: Vec<&HitRecord> = noted.iter().filter(|h| h.ret.is_some()).collect();
+    assert!(back.len() > 10, "{noted:?}");
+    assert!(back
+        .iter()
+        .all(|h| h.ret.unwrap() % 2 == 0 && h.ret.unwrap() < 20));
+    let given = word("first");
+    assert!((0..10).contains(&given));
+    assert_eq!(word("second"), 50);
+    let result = word("result");
+    assert!(
+        (1000..1020).contains(&result) && result % 2 == 0,
+        "{result}"
+    );
+
+    // Returned from at once, the function never runs.
+    let before = word("calls");
+    let noted = run_with(hook(&[], &["ret = 7"], true));
+    assert!(noted.len() > 10, "only {} calls", noted.len());
+    assert_eq!(word("calls"), before);
+    assert_eq!(word("result"), 7);
+    assert!(session.breakpoint_details().unwrap()[0].failed == 0);
+
+    // Where it returns to, a breakpoint there is run into, not passed.
+    let noted = run_with(BreakRule {
+        capture: vec!["caller".into()],
+        ..hook(&[], &["ret = 9"], true)
+    });
+    let caller = noted[0].values[0].value;
+    session.set_breakpoint(caller).unwrap();
+    session.cont().unwrap();
+    let (_, stop) = hits_then_stop(&rx);
+    assert_eq!((stop.reason, stop.pc), (StopReason::Breakpoint, caller));
+    assert_eq!(session.regs(pid).unwrap().pc, caller);
+    session.remove_breakpoint(caller).unwrap();
+    session.cont().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    session.interrupt().unwrap();
+    let _ = hits_for(&rx, Duration::from_millis(100));
+    assert_eq!(word("result"), 9);
+    assert_eq!(word("calls"), before);
+
+    // Taken away, the program goes back to what it did.
+    session.remove_breakpoint(check).unwrap();
+    session.cont().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    session.interrupt().unwrap();
+    assert!(word("calls") > before);
+    let result = word("result");
+    assert!((0..20).contains(&result) && result % 2 == 0, "{result}");
+    assert_eq!(word("second"), 50);
+    session.detach().unwrap();
+}
+
 #[test]
 fn the_returns_of_calls_within_calls_are_told_apart() {
     // Every call of `fact` but the outermost comes back to the same

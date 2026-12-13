@@ -204,6 +204,9 @@ In the app:
   returned, while the app runs on
 - A breakpoint can be told to stop only when a condition holds, to let the
   first arrivals by, or to remove itself after so many
+- Hooks: a breakpoint on a function can change the arguments it is called
+  with, change what it returns, or return at once without running it,
+  while the app runs on
 - A stop for a signal says what went wrong and where, and the signal can be
   dropped; which signals stop the app is yours to pick
 - Patch list in the hex editor: what each change was and is, with revert
@@ -319,6 +322,7 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
 - [x] Pseudocode view from the Ghidra decompiler
 - [x] Start an app suspended, before its first instruction
 - [x] Conditional breakpoints, and breakpoints that log calls and returns
+- [x] Hooks: change a call's arguments or return value, or skip the call
 - [x] Configurable signal handling
 - [x] Names of Java methods, classes and strings in compiled Java code
 - [ ] Java/ART layer: method signatures, Java call stack, breakpoints by

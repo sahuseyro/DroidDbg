@@ -331,9 +331,18 @@ data class BreakRule(
     val capture: List<String> = emptyList(),
     /** Note as well what the function returns. */
     val returns: Boolean = false,
+    /** A hook: registers to change at each arrival, as `arg1 = 0`. */
+    val set: List<String> = emptyList(),
+    /** A hook: registers to change where the call returns, as `ret = 1`. */
+    @SerialName("on_return") val onReturn: List<String> = emptyList(),
+    /** A hook: return to the caller at once without running the function. */
+    @SerialName("return_at_once") val returnAtOnce: Boolean = false,
 ) {
     /** Stop every time and note nothing: what a breakpoint does when given no rule. */
     val isPlain: Boolean get() = this == Plain
+
+    /** Whether it changes the calls it is on. */
+    val changes: Boolean get() = set.isNotEmpty() || onReturn.isNotEmpty() || returnAtOnce
 
     companion object {
         val Plain = BreakRule()

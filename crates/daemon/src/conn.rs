@@ -753,6 +753,16 @@ impl Conn {
                 }
                 *pid
             }
+            Command::SetBreakpoint { pid, rule, .. } if rule.changes() => {
+                if !self.policy.write {
+                    return denied(
+                        "this connection may look but not change: a breakpoint that changes \
+                         registers is a hook, and writing is switched off on the device"
+                            .into(),
+                    );
+                }
+                *pid
+            }
             Command::Attach { pid } => *pid,
             Command::Launch { package } => {
                 if !self.policy.system && guard::KEPT_PACKAGES.contains(&package.as_str()) {

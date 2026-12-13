@@ -66,6 +66,9 @@ fun BreakRule.summary(): String {
         condition.isEmpty() -> stringResource(R.string.rule_stops_every_time)
         else -> stringResource(R.string.rule_stops)
     }
+    if (set.isNotEmpty()) text = stringResource(R.string.rule_hook_sets, text, set.joinToString(", "))
+    if (returnAtOnce) text = stringResource(R.string.rule_hook_at_once, text)
+    if (onReturn.isNotEmpty()) text = stringResource(R.string.rule_hook_sets_on_return, text, onReturn.joinToString(", "))
     if (condition.isNotEmpty()) text = stringResource(R.string.rule_when_holds, text, condition)
     if (skip > 0) text = stringResource(R.string.rule_skips, text, skip)
     if (limit > 0) text = pluralStringResource(R.plurals.rule_limit, limit, text, limit)
@@ -172,6 +175,44 @@ fun RuleEditor(vm: SessionViewModel, addr: ULong, modifier: Modifier = Modifier)
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(stringResource(R.string.rule_returns_note), style = Dbg.Caption, maxLines = 2, modifier = Modifier.weight(1f))
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                stringResource(R.string.rule_hook),
+                style = Dbg.Small,
+                fontWeight = FontWeight.SemiBold,
+                color = Dbg.Text,
+            )
+            Text(stringResource(R.string.rule_hook_help), style = Dbg.Caption)
+            TextInput(
+                value = vm.ruleSet,
+                onValueChange = { vm.ruleSet = it },
+                placeholder = stringResource(R.string.rule_change_hint),
+                label = stringResource(R.string.rule_change),
+                mono = true,
+                imeAction = ImeAction.Next,
+                height = 44.dp,
+            )
+            TextInput(
+                value = vm.ruleOnReturn,
+                onValueChange = { vm.ruleOnReturn = it },
+                placeholder = stringResource(R.string.rule_change_return_hint),
+                label = stringResource(R.string.rule_change_return),
+                mono = true,
+                imeAction = ImeAction.Done,
+                onSubmit = vm::submitRule,
+                height = 44.dp,
+            )
+            if (vm.ruleTraces) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Chip(
+                        label = stringResource(R.string.rule_return_at_once),
+                        selected = vm.ruleReturnAtOnce,
+                        onClick = { vm.ruleReturnAtOnce = !vm.ruleReturnAtOnce },
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(stringResource(R.string.rule_return_at_once_note), style = Dbg.Caption, maxLines = 2, modifier = Modifier.weight(1f))
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

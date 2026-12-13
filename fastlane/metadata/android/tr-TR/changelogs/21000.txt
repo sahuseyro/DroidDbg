@@ -1,0 +1,1 @@
+• Hook: bir fonksiyondaki breakpoint, uygulama çalışırken fonksiyonun aldığı argümanları ve döndürdüğü değeri değiştirebilir ya da fonksiyonu hiç çalıştırmadan hemen döndürebilir

@@ -282,6 +282,17 @@
     <string name="rule_show_hint">nothing, or arg0, str(arg1)</string>
     <string name="rule_and_returns">And what it returns</string>
     <string name="rule_returns_note">for a function\'s first line</string>
+    <string name="rule_hook">Hook: change the call</string>
+    <string name="rule_hook_help">The program goes on with what is set here. Write each change as register = value; the values are worked out from the registers as they came.</string>
+    <string name="rule_change">Set on arrival</string>
+    <string name="rule_change_hint">nothing, or arg1 = 0</string>
+    <string name="rule_change_return">Set where it returns</string>
+    <string name="rule_change_return_hint">nothing, or ret = 1</string>
+    <string name="rule_return_at_once">Don\'t run it</string>
+    <string name="rule_return_at_once_note">returns to the caller at once, with the value set above</string>
+    <string name="rule_hook_sets">%1$s · sets %2$s</string>
+    <string name="rule_hook_sets_on_return">%1$s · where it returns sets %2$s</string>
+    <string name="rule_hook_at_once">%1$s · returns without running</string>
     <string name="rule_skip">Skip</string>
     <string name="rule_skip_hint">none</string>
     <string name="rule_times">Times</string>

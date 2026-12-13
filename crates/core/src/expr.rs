@@ -600,6 +600,83 @@ impl Expr {
     }
 }
 
+/// A change a hook makes to a register, written `register = value`: as in
+/// `arg1 = 0`, `x0 = arg0 + 8` or, where a call returns, `ret = 1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    /// The word of the registers written.
+    register: usize,
+    value: Expr,
+    narrow: bool,
+}
+
+impl Assignment {
+    /// Reads `source` as [`Expr::parse`] reads an expression; the error
+    /// says what is wrong with it.
+    pub fn parse(source: &str, narrow: bool) -> Result<Assignment, String> {
+        let bytes = source.as_bytes();
+        // The first `=` that is not part of `==`, `!=`, `<=` or `>=`.
+        let at = (0..bytes.len())
+            .find(|&i| {
+                bytes[i] == b'='
+                    && bytes.get(i + 1) != Some(&b'=')
+                    && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+            })
+            .ok_or_else(|| {
+                "it sets nothing: write it as register = value, as in arg1 = 0".to_string()
+            })?;
+        let name = source[..at].trim();
+        let parser = Parser {
+            tokens: Vec::new(),
+            at: 0,
+            narrow,
+            depth: 0,
+        };
+        let register = match parser.value(name) {
+            Some(Node::Reg(register)) => register,
+            Some(_) if name.starts_with("arg") => {
+                return Err(format!(
+                    "{name} is passed on the stack, not in a register; set the memory it is \
+                     in instead"
+                ))
+            }
+            _ if name.is_empty() => {
+                return Err("nothing stands before the =: write the register to set".into())
+            }
+            _ => {
+                return Err(format!(
+                    "{name} cannot be set: only a whole register can, by its name, or as arg0, \
+                     arg1 and so on, or ret"
+                ))
+            }
+        };
+        let value = Expr::parse(&source[at + 1..], narrow)?;
+        if value.is_text() {
+            return Err(format!(
+                "{name} is set to a number, and the value is a text"
+            ));
+        }
+        Ok(Assignment {
+            register,
+            value,
+            narrow,
+        })
+    }
+
+    /// The word of the registers to write, and what to write there,
+    /// worked out against `scene`.
+    pub fn work_out(&self, scene: &Scene) -> Result<(usize, u64), String> {
+        let value = number(&self.value.node, scene)?;
+        // A 32-bit thread's registers hold 32 bits.
+        let value = if self.narrow {
+            value & 0xffff_ffff
+        } else {
+            value
+        };
+        Ok((self.register, value))
+    }
+}
+
 fn number(node: &Node, scene: &Scene) -> Result<u64, String> {
     match eval(node, scene)? {
         Value::Number(n) => Ok(n),
@@ -925,5 +1002,45 @@ mod tests {
         assert!(wrong(&"!".repeat(200)).contains("too deeply"));
         assert!(Expr::parse("str(pc)", false).unwrap().is_text());
         assert!(!Expr::parse("pc", false).unwrap().is_text());
+    }
+
+    #[test]
+    fn a_hook_sets_a_register_to_what_its_value_comes_to() {
+        let mut raw = [0u64; regs::WORDS];
+        let first = regs::index(NATIVE.arguments[0]).unwrap();
+        let second = regs::index(NATIVE.arguments[1]).unwrap();
+        let result = regs::index(NATIVE.result).unwrap();
+        raw[first] = 3;
+        raw[second] = 40;
+        let read = memory(0, &[]);
+        let scene = Scene {
+            raw: &raw,
+            tid: 1,
+            read: &read,
+        };
+        let set = |source: &str, narrow: bool| {
+            Assignment::parse(source, narrow)
+                .unwrap_or_else(|e| panic!("{source}: {e}"))
+                .work_out(&scene)
+                .unwrap_or_else(|e| panic!("{source}: {e}"))
+        };
+        assert_eq!(set("arg0 = arg1 + 2", false), (first, 42));
+        assert_eq!(set(" arg1=arg0==3 ", false), (second, 1));
+        assert_eq!(set("ret = -1", false), (result, u64::MAX));
+        assert_eq!(set("pc = 0x4000", false), (regs::PC, 0x4000));
+        // A 32-bit thread's registers take 32 bits.
+        let (_, value) = set("r1 = -1", true);
+        assert_eq!(value, 0xffff_ffff);
+
+        let wrong = |source: &str| Assignment::parse(source, false).expect_err(source);
+        assert!(wrong("arg0 == 1").contains("sets nothing"));
+        assert!(wrong("arg0 <= 1").contains("sets nothing"));
+        assert!(wrong("= 1").contains("nothing stands before"));
+        assert!(wrong("[sp] = 1").contains("cannot be set"));
+        assert!(wrong("tid = 1").contains("cannot be set"));
+        assert!(wrong("arg0 = str(arg1)").contains("is a text"));
+        assert!(wrong("arg0 = 1 +").contains("still to come"));
+        let on_stack = Assignment::parse("arg4 = 1", true).expect_err("arg4");
+        assert!(on_stack.contains("on the stack"), "{on_stack}");
     }
 }

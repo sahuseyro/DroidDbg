@@ -270,6 +270,21 @@ with none stops the target every time, as before there were rules:
 | `log` | The arrival is noted and the target runs on, instead of being stopped |
 | `capture` | Up to 16 expressions, worked out at each arrival that is stopped for or noted |
 | `returns` | With `log`, on the first instruction of a function: what the function returns is noted as well |
+| `set` | A hook: up to 16 changes to registers, made at each arrival that is stopped for or noted, each written `register = value`, as in `"arg1 = 0"` or `"x2 = arg0 + 16"` |
+| `on_return` | A hook, on the first instruction of a function: changes made where each such call returns, as in `"ret = 1"`; there, `ret` is what the function returned |
+| `return_at_once` | A hook, with `log`, on the first instruction of a function: the function is not run, and the call returns to its caller at once, with what `on_return` gives |
+
+A rule with `set`, `on_return` or `return_at_once` changes what the
+program does, so a connection that may not write is refused it with
+`permission_denied`. The register to set is named as an expression would
+name it: a register, `arg0` and on while the argument is in a register, or
+`ret`. All the values of `set` are worked out from the registers as the
+thread came, so `"arg0 = arg1", "arg1 = arg0"` swaps the two. A hook that
+cannot be worked out for an arrival changes nothing of that call, and is
+counted in `failed` with the reason in `failure`. `return_at_once` is not
+offered for 32-bit processes; `on_return` is. A daemon older than these
+parts ignores them: a client that sends one checks that the rule in the
+reply has it.
 
 Setting a breakpoint where there is one replaces its rule and starts its
 count again. A rule that cannot be read fails with `bad_request` and a
@@ -291,10 +306,11 @@ belong to:
 one entry for each expression in `capture`: its `value`, for a text the
 address the text is at and the `text` itself, or the `error` that kept it
 from being worked out. A record with `ret` is the return of the call that
-was noted under the same `count`, with what the function returned; it has
-no `values`. `last` marks the arrival after which the breakpoint removed
-itself. A breakpoint without a rule sends none of this, so a client that
-never sets a rule never sees a `hits` event.
+was noted under the same `count`, with what the function returned, before
+any `on_return` changed it (or, with `return_at_once`, what it was made
+to return); it has no `values`. `last` marks the arrival after which the
+breakpoint removed itself. A breakpoint without a rule sends none of this,
+so a client that never sets a rule never sees a `hits` event.
 
 `breakpoints` replies carry `details` beside `addrs`: for each breakpoint
 its `addr`, its `rule`, `hits` (the arrivals that counted so far), and,
