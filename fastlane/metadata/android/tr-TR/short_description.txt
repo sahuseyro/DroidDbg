@@ -1,0 +1,1 @@
+Root'lu Android için hata ayıklayıcı: breakpoint, bellek, kod ve C, telefonda

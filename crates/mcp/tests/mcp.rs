@@ -512,6 +512,55 @@ fn function_addr(mcp: &mut Mcp, pid: i32, name: &str) -> u64 {
     u64::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap()
 }
 
+/// A table for RegisterNatives, as a library keeps one: constant data
+/// that the loader fills with addresses.
+#[repr(C)]
+#[allow(dead_code)] // read only by the debugger, from memory
+struct NativeEntry(*const u8, *const u8, extern "C" fn());
+
+#[allow(dead_code)]
+struct NativeTable([NativeEntry; 2]);
+
+// SAFETY: only read, never written.
+unsafe impl Sync for NativeTable {}
+
+extern "C" fn droiddbg_native_open() {}
+extern "C" fn droiddbg_native_close() {}
+
+#[used]
+static NATIVES: NativeTable = NativeTable([
+    NativeEntry(
+        b"open\0".as_ptr(),
+        b"(Ljava/lang/String;I)J\0".as_ptr(),
+        droiddbg_native_open,
+    ),
+    NativeEntry(
+        b"close\0".as_ptr(),
+        b"(J)V\0".as_ptr(),
+        droiddbg_native_close,
+    ),
+]);
+
+#[test]
+fn native_methods_are_found_in_their_tables() {
+    let mut mcp = Mcp::start("natives");
+    let me = std::process::id();
+    let program = std::env::current_exe().unwrap();
+    let program = program.file_name().unwrap().to_str().unwrap();
+    let found = mcp.ok("jni_methods", json!({"pid": me, "module": program}));
+    let table = format!("table at {:#x}:", std::ptr::addr_of!(NATIVES) as u64);
+    assert!(found.contains(&table), "{found}");
+    let open = format!(
+        "    open (Ljava/lang/String;I)J  ->  {:#x}",
+        droiddbg_native_open as *const () as usize
+    );
+    assert!(found.contains(&open), "{found}");
+    assert!(found.contains("close (J)V"), "{found}");
+    // The app's own libraries, of which a test has none.
+    let none = mcp.ok("jni_methods", json!({"pid": me}));
+    assert!(none.starts_with("0 native methods"), "{none}");
+}
+
 #[test]
 fn code_changed_in_memory_is_told_from_its_file() {
     use std::os::unix::fs::FileExt;
@@ -556,6 +605,43 @@ fn code_changed_in_memory_is_told_from_its_file() {
     assert!(!theirs.contains("write_memory"), "{found}");
     assert!(theirs.contains("now   90 90 90 90"), "{found}");
     assert!(theirs.contains("runs  nop"), "{found}");
+
+    // An import slot sent elsewhere is told by its name.
+    let program = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    let program = program.to_str().unwrap();
+    let clean = mcp.ok("imports", json!({"pid": pid, "module": program}));
+    assert!(clean.contains("; 0 lead somewhere other"), "{clean}");
+    let all = mcp.ok(
+        "imports",
+        json!({"pid": pid, "module": program, "all": true}),
+    );
+    // A function the busy loop of the shell does not call.
+    let line = all
+        .lines()
+        .find(|line| line.contains(" getpw"))
+        .or_else(|| all.lines().nth(1))
+        .unwrap_or_else(|| panic!("{all}"));
+    let slot = line.split_whitespace().next().unwrap();
+    let name = line.split_whitespace().nth(1).unwrap();
+    let kill = function_addr(&mut mcp, pid, "kill");
+    let word: String = kill
+        .to_le_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    mcp.ok(
+        "write_memory",
+        json!({"pid": pid, "address": slot, "hex": word}),
+    );
+    let sent = mcp.ok("imports", json!({"pid": pid, "module": program}));
+    assert!(sent.contains("; 1 leads somewhere other"), "{sent}");
+    assert!(sent.contains(&format!("{slot}  {name}")), "{sent}");
+    assert!(
+        sent.contains("!kill") && sent.contains(&format!("<< not {name}")),
+        "{sent}"
+    );
+    let (text, failed) = mcp.tool("imports", json!({"pid": pid, "module": "no-such-file"}));
+    assert!(failed && text.contains("no mapped file"), "{text}");
 
     // Put back, the code is its file again.
     mcp.ok("revert_patch", json!({"pid": pid}));

@@ -78,6 +78,10 @@ struct Module {
     /// what a routine answered, each with its routine's address.
     chosen: Vec<(u64, Box<str>)>,
     answers: Vec<(u64, u64)>,
+    /// Every name the file gives others with its address, sorted by name:
+    /// also those that share an address with another, of which `symbols`
+    /// keeps one.
+    exported: Vec<(Box<str>, u64)>,
     /// Whether the code is 32-bit ARM.
     arm: bool,
     /// Where 32-bit ARM code keeps the table that says how to get from
@@ -372,8 +376,13 @@ impl Module {
             })
             .chain(packed_relocations(&file))
             .filter_map(|(slot, index)| {
-                let name = file.dynamic_symbol_table()?.symbol_by_index(index).ok()?;
-                let name = name.name().ok().filter(|name| !name.is_empty())?;
+                let symbol = file.dynamic_symbol_table()?.symbol_by_index(index).ok()?;
+                // A thread's own variable: its slot holds an offset into
+                // each thread's storage, not an address.
+                if symbol.kind() == SymbolKind::Tls {
+                    return None;
+                }
+                let name = symbol.name().ok().filter(|name| !name.is_empty())?;
                 Some((slot, name.into()))
             })
             .collect();
@@ -384,6 +393,20 @@ impl Module {
             imports,
             chosen: chosen_at_load(&file),
             answers: answers(&file),
+            exported: {
+                let mut names: Vec<(Box<str>, u64)> = file
+                    .dynamic_symbols()
+                    .filter(|s| s.is_definition())
+                    .filter_map(|s| {
+                        let name = s.name().ok().filter(|n| !n.is_empty())?;
+                        // The address of a Thumb function is odd.
+                        Some((name.into(), s.address() & !1))
+                    })
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                names
+            },
             arm: file.architecture() == object::Architecture::Arm,
             unwind_table: file
                 .section_by_name(".ARM.exidx")
@@ -728,6 +751,32 @@ impl Process<'_> {
                 Some((mapped.start + (file_offset - mapped.offset), demangle(name)))
             })
             .collect()
+    }
+
+    /// Whether `addr` is where the file mapped there has the loader find
+    /// `name`: the file gives that name to exactly this address, maybe as
+    /// well as another, or `name` is one the loader chooses a function for
+    /// among several of the file's. A name may be given as the file stores
+    /// it or demangled.
+    pub fn defines(&mut self, addr: u64, name: &str) -> bool {
+        let Some((_, _, module, vaddr)) = self.located(addr) else {
+            return false;
+        };
+        let name = name.split('@').next().unwrap_or(name);
+        let readable = name.contains("::");
+        let same = |stored: &str| stored == name || (readable && demangle(stored) == name);
+        let start = module.exported.partition_point(|(n, _)| &**n < name);
+        let given = module.exported[start..]
+            .iter()
+            .take_while(|(n, _)| &**n == name)
+            .any(|&(_, at)| at == vaddr);
+        given
+            || (readable
+                && module
+                    .exported
+                    .iter()
+                    .any(|(n, at)| *at == vaddr && same(n)))
+            || module.chosen.iter().any(|(_, chosen)| same(chosen))
     }
 
     /// Where the file of compiled Java code mapped at `addr` has the

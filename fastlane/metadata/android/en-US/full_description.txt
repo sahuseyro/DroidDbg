@@ -1,0 +1,29 @@
+<p>DroidDbg is a debugger and runtime analysis tool for native code that runs on the phone itself. No computer, no USB cable: pick a process, read its code, stop it at a breakpoint and step through it, all on a touch screen.</p>
+
+<p><b>Root is required.</b> The app starts its own small helper through your root manager (Magisk, KernelSU, APatch) and talks to it over a private pipe that no other app can reach.</p>
+
+<p><b>Code</b></p>
+<ul>
+<li>Disassembly for arm64 and x86_64, and 32-bit ARM and Thumb, with function names from every loaded library and calls, jumps and strings written as what they mean</li>
+<li>A whole function read back as C, by the Ghidra decompiler built into the app</li>
+<li>Breakpoints, step into, over and out, run to a line</li>
+<li>Breakpoints with a condition, that let the first arrivals by, or that trace every call with its arguments and what it returned, while the app runs on</li>
+<li>Hardware watchpoints that stop when chosen bytes are written or read</li>
+<li>Registers, call stack and stack view; tap a register to change it</li>
+<li>The signals to stop for, such as a crash, with where and why it happened</li>
+</ul>
+
+<p><b>Memory</b></p>
+<ul>
+<li>Memory map, and a hex editor with a value inspector and a hex keypad</li>
+<li>Search for bytes, text and numbers; signatures with bytes left open, such as fd 7b ?? a9</li>
+<li>Number search in rounds: keep the places that changed, stayed, rose or fell</li>
+<li>Strings in memory, and the code that uses each</li>
+<li>Every patch listed, with the original bytes to put back</li>
+<li>A log of the system calls a process makes: files, sockets and what the kernel answered</li>
+</ul>
+
+<p><b>For AI assistants and computers</b></p>
+<p>A command-line client and an MCP server let a computer, or an AI assistant, drive the same debugger over an encrypted link. From there it can also save libraries as they are in memory, find Java code unpacked at run time, and find code changed in memory after loading.</p>
+
+<p>DroidDbg is free software under the GPL-3.0. It is in early development; expect rough edges.</p>

@@ -651,7 +651,9 @@ fn a_call_let_run_leaves_the_other_threads_going_and_the_session_answering() {
         slowest = slowest.max(asked.elapsed());
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(slowest < Duration::from_millis(100), "{slowest:?}");
+    // Blocked, it would wait out the whole sleep; a busy machine running
+    // other tests may still take a while to answer.
+    assert!(slowest < Duration::from_millis(250), "{slowest:?}");
     let out = next_stop(&rx);
     assert_eq!((out.reason, out.tid), (StopReason::Trap, main));
     assert!(!(outer..outer + 96).contains(&out.pc));

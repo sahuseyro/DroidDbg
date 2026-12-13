@@ -16,8 +16,8 @@ use droiddbg_proto::{
     signal,
     signature::Signature,
     BreakRule, BreakpointInfo, Captured, CodeMode, Command, ComparedCode, ExitStatus, HitRecord,
-    Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo, StopReason,
-    SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
+    ImportSlot, Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo,
+    StopReason, SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
 };
 use serde_json::{json, Value};
 
@@ -154,6 +154,24 @@ const TOOLS: &[Tool] = &[
             PID,
             ("module", "string", "Only the files whose path contains this, which is much quicker", false),
             ("max", "integer", "Most changes to list, default 50", false),
+        ],
+    },
+    Tool {
+        name: "jni_methods",
+        about: "Find which native functions carry out an app's Java native methods: the tables a library hands to RegisterNatives (found by their look in its data, so also when the library names no functions at all, as obfuscated ones do), and functions named after their method (Java_com_example_Foo_bar). Each line gives the Java method with its signature and the function's address, ready for set_breakpoint. Tables a library builds only while running are not found. Needs no attach.",
+        params: &[
+            PID,
+            ("module", "string", "Only the files whose path contains this; left out, the app's own libraries", false),
+        ],
+    },
+    Tool {
+        name: "imports",
+        about: "Show what a library or program takes from other files: each slot of its import table (GOT) the loader filled with an address, the name it was looked up by, and where the slot leads now. A slot that leads somewhere other than its name says, or into memory that is no file, was redirected after loading, which is how hooks on imports work and which changed_code does not see, as slots are data. Needs no attach.",
+        params: &[
+            PID,
+            ("module", "string", "The file, by part of its path, such as \"libgame.so\"", true),
+            ("all", "boolean", "List every slot, not only those that lead elsewhere", false),
+            ("filter", "string", "Only names that contain this", false),
         ],
     },
     Tool {
@@ -434,6 +452,90 @@ fn size_text(bytes: u64) -> String {
         0..=1023 => format!("{bytes} B"),
         1024..=0xf_ffff => format!("{:.1} K", bytes as f64 / 1024.0),
         _ => format!("{:.1} M", bytes as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+/// The Java method a function named after it is for, as Java writes it:
+/// `Java_com_example_Foo_bar_1baz` is `com.example.Foo.bar_baz`. What
+/// follows a double underscore, the signature of an overloaded method,
+/// is left out.
+fn java_name(function: &str) -> String {
+    let mangled = function.strip_prefix("Java_").unwrap_or(function);
+    let mut out = String::new();
+    let mut chars = mangled.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '_' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('1') => {
+                chars.next();
+                out.push('_');
+            }
+            Some('2') => {
+                chars.next();
+                out.push(';');
+            }
+            Some('3') => {
+                chars.next();
+                out.push('[');
+            }
+            Some('0') => {
+                chars.next();
+                let code: String = chars.by_ref().take(4).collect();
+                match u32::from_str_radix(&code, 16).ok().and_then(char::from_u32) {
+                    Some(decoded) => out.push(decoded),
+                    None => out.push('?'),
+                }
+            }
+            Some('_') => break,
+            _ => out.push('.'),
+        }
+    }
+    out
+}
+
+/// Why an import slot of the file `own` leads somewhere other than the
+/// name it was looked up by; `None` where it leads where it should.
+fn import_verdict(import: &ImportSlot, own: &str) -> Option<String> {
+    // Empty, a weak name nothing defined; or still in its own file, where
+    // a call is first sent through the loader to be bound.
+    // The file it leads into defines the name: where the loader put it,
+    // as the variant it chose or by another name for the same function.
+    // The kernel's own code answers for some, such as gettimeofday.
+    if import.value == 0
+        || import.target_path == own
+        || import.defined_there
+        || matches!(import.target_path.as_str(), "[vdso]" | "[vsyscall]")
+    {
+        return None;
+    }
+    // One function goes by several names: `malloc` and `__libc_malloc`,
+    // or `strlen` and the `__strlen_avx2` the loader chose for it.
+    let core = |name: &str| {
+        name.split('@')
+            .next()
+            .unwrap_or(name)
+            .trim_start_matches('_')
+            .to_lowercase()
+    };
+    let asked = core(&import.name);
+    if let Some(target) = &import.target {
+        let got = core(&target.name);
+        // A variable may lie in the room after its file, which is no file,
+        // and still be the file's: the symbol says so.
+        if asked.is_empty() || got.contains(&asked) || asked.contains(&got) {
+            return None;
+        }
+    }
+    let path = &import.target_path;
+    if !path.starts_with('/') || path.starts_with("/memfd:") {
+        return Some("leads into memory that is no file".into());
+    }
+    match &import.target {
+        Some(_) => Some(format!("not {}", import.name)),
+        None => Some("leads to no named function".into()),
     }
 }
 
@@ -1018,6 +1120,8 @@ impl Server {
             "dump_module" => self.dump_module(args),
             "find_dex" => self.find_dex(args),
             "changed_code" => self.changed_code(args),
+            "imports" => self.imports(args),
+            "jni_methods" => self.jni_methods(args),
             "disassemble" => self.disassemble(args),
             "find_symbols" => self.find_symbols(args),
             "attach" => self.attach(args),
@@ -2023,6 +2127,151 @@ impl Server {
             );
         }
         Ok(out)
+    }
+
+    fn jni_methods(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let module = text(args, "module");
+        let cmd = Command::NativeMethods {
+            pid,
+            module: module.map(str::to_string),
+            max: 2000,
+        };
+        let Reply::NativeMethods { methods, truncated } =
+            self.link()?.call(cmd, &[]).map_err(outdated)?.0
+        else {
+            return Err("unexpected reply".into());
+        };
+        let short = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut out = format!(
+            "{} native method{} in tables for RegisterNatives{}\n",
+            methods.len(),
+            plural(methods.len()),
+            if truncated { " (there are more)" } else { "" }
+        );
+        let places = self.locate(pid, &methods.iter().map(|m| m.function).collect::<Vec<_>>())?;
+        let mut last_entry = None;
+        for (method, place) in methods.iter().zip(places) {
+            // Entries that follow one another are one table.
+            let width = if method.function > u32::MAX as u64 {
+                24
+            } else {
+                12
+            };
+            if last_entry.map_or(true, |last: u64| method.entry != last + width) {
+                let _ = writeln!(
+                    out,
+                    "{} table at {}:",
+                    short(&method.path),
+                    hex(method.entry)
+                );
+            }
+            last_entry = Some(method.entry);
+            let _ = writeln!(
+                out,
+                "    {} {}  ->  {}  {}",
+                method.name,
+                method.signature,
+                hex(method.function),
+                place.unwrap_or_default()
+            );
+        }
+        // And those named after their method.
+        let cmd = Command::FindSymbols {
+            pid,
+            query: "Java_".into(),
+            max: 2000,
+            only: Some(SymbolType::Function),
+        };
+        if let Reply::Symbols { symbols, .. } = self.ask(cmd)? {
+            let named: Vec<_> = symbols
+                .iter()
+                .filter(|s| s.name.starts_with("Java_"))
+                .filter(|s| module.map_or(true, |m| s.module.contains(m)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "\n{} native method{} by name (Java_ functions)",
+                named.len(),
+                plural(named.len())
+            );
+            for symbol in named.iter().take(500) {
+                let _ = writeln!(
+                    out,
+                    "    {}  ->  {}  {}!{}",
+                    java_name(&symbol.name),
+                    hex(symbol.addr),
+                    symbol.module,
+                    symbol.name
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    fn imports(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let module = text(args, "module").ok_or("module is required")?;
+        let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let filter = text(args, "filter").map(str::to_lowercase);
+        let cmd = Command::Imports {
+            pid,
+            module: module.to_string(),
+        };
+        let Reply::Imports { path, imports } = self.link()?.call(cmd, &[]).map_err(outdated)?.0
+        else {
+            return Err("unexpected reply".into());
+        };
+        let short = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut out = String::new();
+        let mut elsewhere = 0;
+        let mut listed = 0;
+        for import in &imports {
+            if filter
+                .as_ref()
+                .is_some_and(|f| !import.name.to_lowercase().contains(f))
+            {
+                continue;
+            }
+            let verdict = import_verdict(import, &path);
+            let redirected = verdict.is_some();
+            elsewhere += redirected as usize;
+            if !redirected && !all {
+                continue;
+            }
+            listed += 1;
+            if listed > 500 {
+                continue;
+            }
+            let leads = match &import.target {
+                Some(symbol) if symbol.offset == 0 => format!("{}!{}", symbol.module, symbol.name),
+                Some(symbol) => format!("{}!{}+{:#x}", symbol.module, symbol.name, symbol.offset),
+                None if import.target_path.is_empty() => "nothing mapped".into(),
+                None => short(&import.target_path),
+            };
+            let _ = writeln!(
+                out,
+                "{}  {:<28} -> {}  {leads}{}",
+                hex(import.slot),
+                import.name,
+                hex(import.value),
+                verdict
+                    .map(|why| format!("   << {why}"))
+                    .unwrap_or_default()
+            );
+        }
+        if listed > 500 {
+            out.push_str("(more not shown; use filter)\n");
+        }
+        let head = format!(
+            "{} takes {} address{} from other files; {elsewhere} lead{} somewhere other than \
+             the name says.\n",
+            short(&path),
+            imports.len(),
+            if imports.len() == 1 { "" } else { "es" },
+            if elsewhere == 1 { "s" } else { "" }
+        );
+        Ok(head + &out)
     }
 
     fn find_dex(&mut self, args: &Value) -> Outcome {
@@ -3492,6 +3741,23 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_named_after_its_java_method_is_read_back() {
+        assert_eq!(java_name("Java_com_example_Foo_bar"), "com.example.Foo.bar");
+        assert_eq!(
+            java_name("Java_com_ex_1ample_Foo_get_1id"),
+            "com.ex_ample.Foo.get_id"
+        );
+        assert_eq!(
+            java_name("Java_com_example_Foo_bar__Ljava_lang_String_2"),
+            "com.example.Foo.bar"
+        );
+        assert_eq!(
+            java_name("Java_com_example_Caf_000e9_go"),
+            "com.example.Café.go"
+        );
+    }
 
     fn region(path: &str) -> MapRegion {
         MapRegion {

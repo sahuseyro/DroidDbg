@@ -9,13 +9,13 @@ use droiddbg_core::disasm::{self, Arch, Takes};
 use droiddbg_core::patch::PatchSet;
 use droiddbg_core::scan::{scan, scan_signature, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::{Process, Symbols};
-use droiddbg_core::{arm32, changed, ehabi, mem, procfs, refs, regs, strings, unwind};
+use droiddbg_core::{arm32, changed, ehabi, jni, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::signature::Signature;
 use droiddbg_proto::{
     guard, read_frame, write_frame, BreakpointInfo, CodeChange, CodeMode, Command, ComparedCode,
-    ErrorCode, ErrorInfo, Event, Frame, Instruction, InstructionKind, ProtoError, Reference,
-    Refers, Registers, Reply, Request, Response, ServerMessage, StackFrame, SymbolRef, Watchpoint,
-    PROTOCOL_VERSION,
+    ErrorCode, ErrorInfo, Event, Frame, ImportSlot, Instruction, InstructionKind, NativeMethodInfo,
+    ProtoError, Reference, Refers, Registers, Reply, Request, Response, ServerMessage, StackFrame,
+    SymbolRef, Watchpoint, PROTOCOL_VERSION,
 };
 
 use crate::{android, anr, launch, pseudo};
@@ -510,6 +510,135 @@ impl Conn {
         Ok((Reply::Patches { patches }, payload))
     }
 
+    /// What the file `module` names takes from other files, and what each
+    /// slot holds now.
+    fn imports(&mut self, pid: i32, module: &str) -> Result<(Reply, Vec<u8>), Fail> {
+        let narrow = procfs::is_32bit(pid);
+        let memory = mem::ProcMem::open(pid, false)?;
+        let mut process = self.symbols.process(pid)?;
+        let mut paths: Vec<&str> = process
+            .regions()
+            .iter()
+            .filter(|r| r.path.starts_with('/') && r.path.contains(module))
+            .map(|r| r.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let path = match paths.as_slice() {
+            [one] => one.to_string(),
+            [] => {
+                return Err(Fail(
+                    ErrorCode::BadRequest,
+                    format!("no mapped file has {module} in its path"),
+                ))
+            }
+            many => {
+                return Err(Fail(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "{} files have {module} in their path: {}",
+                        many.len(),
+                        many.join(", ")
+                    ),
+                ))
+            }
+        };
+        // The copy that runs: the one with code in it.
+        let Some(code) = process
+            .regions()
+            .iter()
+            .find(|r| r.path == path && r.executable())
+            .map(|r| r.start)
+        else {
+            return Err(Fail(
+                ErrorCode::BadRequest,
+                format!("{path} is mapped, but none of it as code"),
+            ));
+        };
+        let width = if narrow { 4 } else { 8 };
+        let imports = process
+            .imports(code)
+            .into_iter()
+            .filter_map(|(slot, name)| {
+                let mut word = [0u8; 8];
+                (memory.read(slot, &mut word[..width]).ok()? == width).then_some(())?;
+                let value = u64::from_le_bytes(word);
+                // A pointer to Thumb code is odd; the code is at the even
+                // address below it.
+                let at = if narrow { value & !1 } else { value };
+                let target_path = process
+                    .region_at(at)
+                    .map(|r| r.path.clone())
+                    .unwrap_or_default();
+                Some(ImportSlot {
+                    slot,
+                    value,
+                    target: process.name(at),
+                    target_path,
+                    defined_there: process.defines(at, &name),
+                    name,
+                })
+            })
+            .collect();
+        Ok((Reply::Imports { path, imports }, Vec::new()))
+    }
+
+    /// The native-method tables in the libraries of `pid`.
+    fn native_methods(
+        &mut self,
+        pid: i32,
+        module: Option<&str>,
+        max: u32,
+    ) -> Result<(Reply, Vec<u8>), Fail> {
+        // The system registers its own Java's natives by the thousand; left
+        // to itself the search keeps to the app's libraries.
+        const SYSTEM: &[&str] = &[
+            "/system/",
+            "/system_ext/",
+            "/apex/",
+            "/vendor/",
+            "/product/",
+            "/odm/",
+        ];
+        let regions = procfs::maps(pid)?;
+        let searched: Vec<_> = regions
+            .iter()
+            .filter(|r| match module {
+                Some(module) => r.path.contains(module),
+                None => {
+                    let library = r.path.contains(".so") || r.path.ends_with(".apk");
+                    r.path.starts_with('/')
+                        && library
+                        && !SYSTEM.iter().any(|dir| r.path.starts_with(dir))
+                }
+            })
+            .cloned()
+            .collect();
+        let width = if procfs::is_32bit(pid) { 4 } else { 8 };
+        let memory = mem::ProcMem::open(pid, false)?;
+        let max = max.min(MAX_LISTED) as usize;
+        let (found, truncated) = jni::find_tables(&memory, &regions, &searched, width, max);
+        let mut process = self.symbols.process(pid)?;
+        let methods = found
+            .into_iter()
+            .map(|method| {
+                let path = process
+                    .region_at(method.entry)
+                    .map(|r| r.path.clone())
+                    .unwrap_or_default();
+                NativeMethodInfo {
+                    entry: method.entry,
+                    symbol: process.name(method.function & !1),
+                    name: method.name,
+                    signature: method.signature,
+                    function: method.function,
+                    path,
+                }
+            })
+            .collect();
+        Ok((Reply::NativeMethods { methods, truncated }, Vec::new()))
+    }
+
     /// Compares the code mapped from files in `pid` with the files.
     fn changed_code(
         &mut self,
@@ -992,6 +1121,10 @@ impl Conn {
             Command::Patches { pid } => self.list_patches(pid),
             Command::ChangedCode { pid, module, max } => {
                 self.changed_code(pid, module.as_deref(), max)
+            }
+            Command::Imports { pid, module } => self.imports(pid, &module),
+            Command::NativeMethods { pid, module, max } => {
+                self.native_methods(pid, module.as_deref(), max)
             }
             Command::RevertPatch { pid, addr } => {
                 if let Some(set) = self.patches.get_mut(&pid) {

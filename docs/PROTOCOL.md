@@ -162,6 +162,8 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `find_refs` | `pid`, `addr`, `max` (500) | | `refs` |
 | `patches` | `pid` | | `patches`, bytes in payload |
 | `revert_patch` | `pid`, `addr` (all when left out) | | `patches`, bytes in payload |
+| `imports` | `pid`, `module` (part of a path, naming one file) | | `imports`: `path`, and for each slot the loader filled with another file's address: `slot`, `name`, `value` (what it holds now), `target` (symbol there), `target_path`, `defined_there` (the file there gives `name` to that address) |
+| `native_methods` | `pid`, `module` (part of a path; the app's own libraries when left out), `max` (1000) | | `native_methods`: `methods` (`entry`, `name`, `signature`, `function`, `symbol`, `path` of each entry of a `JNINativeMethod` table, found by its look), `truncated` |
 | `changed_code` | `pid`, `module` (part of a path; all files when left out), `max` (1000) | | `changed_code`: `compared` (each executable mapping of a file: `path`, `start`, `compared`, `differing` bytes), `changes` (`addr`, `len`, `path`, `file_offset`, `ours`), `unfiled` (executable regions that are no readable file), `unreadable` (paths), `truncated`; payload: each change's bytes as in the file, then as in memory |
 | `scan_new` | `pid`, `kind` (`int`), `writable_only` (true), `max` (200) | the value | `scan_set`, values in payload |
 | `scan_refine` | `pid`, `filter`, `max` (200) | the value, for `equal` | `scan_set`, values in payload |

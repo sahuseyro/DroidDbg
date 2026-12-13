@@ -1,0 +1,1 @@
+Debugger for rooted Android: breakpoints, memory, code and C, on the phone

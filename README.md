@@ -117,7 +117,12 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Code changed in memory (MCP): every library's code compared with its
   file, to find inline hooks and patches, with what the new code does and
   where it leads, libraries that unpacked themselves, and code made at run
-  time
+  time; and every library's import table checked for slots sent somewhere
+  other than their name says
+- Java's native methods traced to their code (MCP): the tables a library
+  hands to `RegisterNatives`, found by their look even when the library
+  names nothing, and the `Java_` functions, each with its Java name and
+  signature
 - Dumps to files (command line and MCP): any stretch of memory; a loaded
   library laid out again as an ELF file, as it is after it unpacked or
   decrypted itself, ready for Ghidra or IDA; and the dex files of Java code

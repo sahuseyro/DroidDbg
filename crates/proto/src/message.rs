@@ -236,6 +236,26 @@ pub enum Command {
         #[serde(default = "default_max_matches")]
         max: u32,
     },
+    /// What the file whose path contains `module` takes from other files:
+    /// each slot the loader fills with an address, the name it looked
+    /// that up by, and what the slot holds now. Replies `imports`.
+    Imports {
+        pid: i32,
+        module: String,
+    },
+    /// Finds the tables of `JNINativeMethod` a library hands to
+    /// `RegisterNatives`, which say which function carries out which Java
+    /// `native` method, by their look in the libraries' data. Replies
+    /// `native_methods`.
+    NativeMethods {
+        pid: i32,
+        /// Only the files whose path contains this; left out, the app's
+        /// own libraries, not the system's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module: Option<String>,
+        #[serde(default = "default_max_matches")]
+        max: u32,
+    },
     /// Writes the original bytes back over the patch containing `addr`, or
     /// over all of them when `addr` is left out. Replies like `patches`.
     RevertPatch {
@@ -439,6 +459,15 @@ pub enum Reply {
     /// its current bytes, in the order of `patches`.
     Patches {
         patches: Vec<Patch>,
+    },
+    Imports {
+        /// The file the imports are of.
+        path: String,
+        imports: Vec<ImportSlot>,
+    },
+    NativeMethods {
+        methods: Vec<NativeMethodInfo>,
+        truncated: bool,
     },
     /// The frame payload holds each change's bytes as the file has them
     /// followed by its bytes in memory, in the order of `changes`.
@@ -675,6 +704,44 @@ pub struct ComparedCode {
     /// encrypted and unpacked in memory, or replaced since it was loaded.
     pub compared: u64,
     pub differing: u64,
+}
+
+/// One entry of a table of native methods.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeMethodInfo {
+    /// Where the entry is.
+    pub entry: u64,
+    /// The Java method's name and signature, as `(Ljava/lang/String;)V`.
+    pub name: String,
+    pub signature: String,
+    /// The function that carries it out, and its symbol if it has one.
+    pub function: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolRef>,
+    /// The file the table is in.
+    pub path: String,
+}
+
+/// One slot of a file's imports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportSlot {
+    /// Where the slot is.
+    pub slot: u64,
+    /// The name the loader looked the address up by.
+    pub name: String,
+    /// What the slot holds now.
+    pub value: u64,
+    /// The symbol that address lies in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SymbolRef>,
+    /// The path of the memory that address lies in; empty for none.
+    #[serde(default)]
+    pub target_path: String,
+    /// Whether the file that address lies in defines `name`: then the
+    /// slot leads where the loader put it, whatever the symbol there is
+    /// called.
+    #[serde(default)]
+    pub defined_there: bool,
 }
 
 /// A stretch of code that differs from its file.
