@@ -17,20 +17,23 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
-    DeliveredSignal, Event, ExitStatus, InstructionKind, Registers, StopInfo, StopReason,
-    SyscallRecord, ThreadInfo, Watchpoint,
+    signal, BreakRule, BreakpointInfo, Captured, DeliveredSignal, Event, ExitStatus, HitRecord,
+    InstructionKind, Registers, StopInfo, StopReason, SyscallRecord, ThreadInfo, Watchpoint,
+    MAX_CAPTURES, MAX_EXPRESSION,
 };
 use libc::{c_int, c_long, pid_t};
 
 use crate::arm32;
 use crate::disasm::{self, Arch, Decoded};
+use crate::expr::{Expr, Scene, Value};
 use crate::mem::ProcMem;
 pub use crate::spawn::Told;
-use crate::{procfs, regs, spawn, syscalls, watch, Error, Result};
+use crate::{procfs, regs, spawn, syscalls, unwind, watch, Error, Result};
 
 // Kernel ABI constants, defined here because the libc crate does not export
 // all of them for every target we build for.
@@ -84,11 +87,6 @@ const CALL_DELAY: Duration = Duration::from_millis(30);
 /// The longest path read out of a call's arguments.
 const PATH_BYTES: usize = 256;
 
-/// Signals that stop the target and are reported to the user. Everything
-/// else is passed straight through: Android runtimes use SIGSEGV and the
-/// real-time signals internally, and stopping on them would be noise.
-const REPORTED_SIGNALS: &[c_int] = &[libc::SIGILL, libc::SIGABRT, libc::SIGBUS, libc::SIGFPE];
-
 /// The signal bionic keeps for asking a process to have its threads'
 /// stacks written out: the fourth of the real-time ones.
 const DUMP_REQUEST: c_int = 35;
@@ -98,23 +96,70 @@ const DUMP_REQUEST: c_int = 35;
 const SI_USER: c_int = 0;
 const SI_QUEUE: c_int = -1;
 const SI_TKILL: c_int = -6;
+/// And one the kernel raised with nothing to say about where.
+const SI_KERNEL: c_int = 0x80;
 
-/// The process that sent the signal `tid` has just stopped for, when it
-/// was sent by one.
-fn sender(tid: pid_t) -> Option<i32> {
+/// The signals the kernel raises over an address: the memory a thread
+/// could not access, or the instruction it could not carry out.
+const RAISED_OVER_AN_ADDRESS: &[c_int] = &[
+    libc::SIGILL,
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGSEGV,
+    libc::SIGSYS,
+];
+
+/// What the kernel tells about the signal a thread has just stopped for.
+struct Raised {
+    /// How it came about: one of the marks above, or for a signal the
+    /// kernel raised a positive number saying over what.
+    code: c_int,
+    /// The sender's pid, for one that was sent.
+    pid: i32,
+    /// The address, for one that was raised over one.
+    addr: u64,
+}
+
+fn raised(tid: pid_t) -> Option<Raised> {
     // What the kernel fills in: three numbers, then on a 64-bit system a
-    // gap, then for a signal that was sent the sender's pid.
+    // gap, then for a signal that was sent the sender's pid, and for one
+    // raised over an address that address.
     #[repr(C, align(8))]
     struct Info([i32; 32]);
     let mut info = Info([0; 32]);
     ptrace(PTRACE_GETSIGINFO, tid, 0, &mut info as *mut Info as usize).ok()?;
-    let pid_at = if cfg!(target_pointer_width = "64") {
+    let at = if cfg!(target_pointer_width = "64") {
         4
     } else {
         3
     };
-    matches!(info.0[2], SI_USER | SI_QUEUE | SI_TKILL).then_some(info.0[pid_at])
+    Some(Raised {
+        code: info.0[2],
+        pid: info.0[at],
+        addr: info.0[at] as u32 as u64 | (info.0[at + 1] as u32 as u64) << 32,
+    })
 }
+
+/// The process that sent the signal `tid` has just stopped for, when it
+/// was sent by one.
+fn sender(tid: pid_t) -> Option<i32> {
+    let raised = raised(tid)?;
+    matches!(raised.code, SI_USER | SI_QUEUE | SI_TKILL).then_some(raised.pid)
+}
+
+/// The address the kernel raised `signal` over, which `tid` has just
+/// stopped for, when it raised it over one.
+fn fault_address(tid: pid_t, signal: c_int) -> Option<u64> {
+    if !RAISED_OVER_AN_ADDRESS.contains(&signal) {
+        return None;
+    }
+    let raised = raised(tid)?;
+    (raised.code > 0 && raised.code != SI_KERNEL).then_some(raised.addr)
+}
+
+/// The most calls whose return is waited for at a time. A function that
+/// never comes back the way it was called would otherwise pile them up.
+const MAX_AWAITED: usize = 4096;
 
 pub type EventSink = Box<dyn Fn(Event) + Send>;
 
@@ -149,12 +194,18 @@ enum Cmd {
     StepOut(i32, bool, Reply<()>),
     Followed(Reply<Vec<u64>>),
     RunTo(u64, Reply<()>),
-    SetBreakpoint(u64, Reply<Vec<u64>>),
-    RemoveBreakpoint(u64, Reply<Vec<u64>>),
-    Breakpoints(Reply<Vec<u64>>),
+    SetBreakpoint(u64, BreakRule, Reply<Vec<BreakpointInfo>>),
+    RemoveBreakpoint(u64, Reply<Vec<BreakpointInfo>>),
+    Breakpoints(Reply<Vec<BreakpointInfo>>),
     Patches(Reply<Vec<(u64, Vec<u8>)>>),
     TraceSyscalls(bool, Vec<String>, Reply<()>),
+    Signals(Option<Vec<i32>>, Reply<Vec<i32>>),
+    DropSignal(Reply<()>),
     Detach(Reply<()>),
+}
+
+fn addresses(breakpoints: Vec<BreakpointInfo>) -> Vec<u64> {
+    breakpoints.iter().map(|b| b.addr).collect()
 }
 
 /// A debug session on one process. Dropping it detaches.
@@ -219,6 +270,11 @@ impl Session {
                     syscalls: None,
                     calls: Vec::new(),
                     calls_since: Instant::now(),
+                    awaited: Vec::new(),
+                    hits: Vec::new(),
+                    hits_since: Instant::now(),
+                    stops_on: signal::STOPPED_ON.to_vec(),
+                    reported: None,
                     quiet: 0,
                     mem: None,
                     narrow: false,
@@ -334,15 +390,41 @@ impl Session {
     /// Sets a breakpoint and returns all that are set. Works on a running
     /// target as well.
     pub fn set_breakpoint(&self, addr: u64) -> Result<Vec<u64>> {
-        self.call(|r| Cmd::SetBreakpoint(addr, r))
+        self.set_rule(addr, BreakRule::default()).map(addresses)
+    }
+
+    /// Sets a breakpoint that does what `rule` says when it is reached,
+    /// in place of any that is at `addr` already, and returns all that
+    /// are set. What it notes arrives through the event sink.
+    pub fn set_rule(&self, addr: u64, rule: BreakRule) -> Result<Vec<BreakpointInfo>> {
+        self.call(|r| Cmd::SetBreakpoint(addr, rule, r))
     }
 
     pub fn remove_breakpoint(&self, addr: u64) -> Result<Vec<u64>> {
-        self.call(|r| Cmd::RemoveBreakpoint(addr, r))
+        self.call(|r| Cmd::RemoveBreakpoint(addr, r)).map(addresses)
     }
 
     pub fn breakpoints(&self) -> Result<Vec<u64>> {
+        self.breakpoint_details().map(addresses)
+    }
+
+    /// The breakpoints that are set, each with its rule and how often it
+    /// has been reached.
+    pub fn breakpoint_details(&self) -> Result<Vec<BreakpointInfo>> {
         self.call(Cmd::Breakpoints)
+    }
+
+    /// The signals that stop the target and are reported, after setting
+    /// them to `stop` if that is given. Any other signal is handed
+    /// straight to the program.
+    pub fn signals(&self, stop: Option<Vec<i32>>) -> Result<Vec<i32>> {
+        self.call(|r| Cmd::Signals(stop, r))
+    }
+
+    /// Forgets the signal the target last stopped for, so that its thread
+    /// goes on without it.
+    pub fn drop_signal(&self) -> Result<()> {
+        self.call(Cmd::DropSignal)
     }
 
     /// The code bytes that trap instructions are standing in for right
@@ -451,6 +533,72 @@ struct Breakpoint {
     saved: Option<Vec<u8>>,
     /// In a 32-bit ARM target, whether the code there is Thumb.
     thumb: bool,
+    /// What the user's breakpoint does when it is reached, if that is
+    /// anything but stopping the target every time.
+    rule: Option<Arc<Rule>>,
+    /// How many arrivals have counted, how many could not be judged
+    /// because the condition could not be worked out, and why the latest
+    /// of those could not.
+    hits: u64,
+    failed: u64,
+    failure: Option<String>,
+}
+
+impl Breakpoint {
+    /// One that nothing stands on yet.
+    fn bare(thumb: bool) -> Self {
+        Breakpoint {
+            user: false,
+            temporary: None,
+            saved: None,
+            thumb,
+            rule: None,
+            hits: 0,
+            failed: 0,
+            failure: None,
+        }
+    }
+}
+
+/// A breakpoint's rule as the user gave it, and its expressions as read.
+struct Rule {
+    given: BreakRule,
+    condition: Option<Expr>,
+    capture: Vec<Expr>,
+}
+
+/// A call that a breakpoint noted being made, until the function returns
+/// and that is noted too.
+struct Awaited {
+    tid: i32,
+    /// Where the function returns to.
+    at: u64,
+    /// The stack pointer the function was entered with. It is back
+    /// there, or above, once the function has returned; a call of the
+    /// same function further down the stack returns with it below.
+    min_sp: u64,
+    /// The breakpoint, and which of its arrivals this was.
+    from: u64,
+    count: u64,
+}
+
+/// What a captured expression came to, as it is noted.
+fn captured(result: std::result::Result<Value, String>) -> Captured {
+    match result {
+        Ok(Value::Number(value)) => Captured {
+            value,
+            ..Captured::default()
+        },
+        Ok(Value::Text { addr, text }) => Captured {
+            value: addr,
+            text: Some(text),
+            error: None,
+        },
+        Err(why) => Captured {
+            error: Some(why),
+            ..Captured::default()
+        },
+    }
 }
 
 /// Which arrivals at a temporary breakpoint end the step.
@@ -464,10 +612,12 @@ struct Condition {
 
 /// What reaching a breakpoint means.
 enum Hit {
+    /// The user's breakpoint, and its rule says to stop.
     User,
     /// The end of a step-over or run-to.
     StepDone,
-    /// Not for this thread or this stack depth: carry on.
+    /// Not for this thread or this stack depth, or only to be noted:
+    /// carry on.
     Pass,
 }
 
@@ -515,6 +665,17 @@ struct Engine {
     /// Logged calls not sent on yet, and when the first of them was made.
     calls: Vec<SyscallRecord>,
     calls_since: Instant,
+    /// Calls that breakpoints noted and that have not returned yet.
+    awaited: Vec<Awaited>,
+    /// What breakpoints noted and has not been sent on yet, and when the
+    /// first of it was.
+    hits: Vec<HitRecord>,
+    hits_since: Instant,
+    /// The signals that stop the target and are reported.
+    stops_on: Vec<c_int>,
+    /// The thread whose stop for a signal was reported last and the
+    /// signal, for as long as the thread has not been handed it.
+    reported: Option<(i32, c_int)>,
     /// Polls in a row that found no event.
     quiet: u32,
     /// The target's memory, kept open for reading paths while logging.
@@ -609,11 +770,18 @@ impl Engine {
                 (true, _) => Duration::ZERO,
                 // Events were coming just now: look for more at once.
                 (false, true) if self.quiet == 0 => Duration::ZERO,
-                (false, true) if self.syscalls.is_none() => POLL_RUNNING,
+                (false, true) if !self.held_up() => POLL_RUNNING,
                 (false, true) if self.quiet < QUIET_SPINS => Duration::ZERO,
                 (false, true) if self.quiet < QUIET_AFTER => POLL_SYSCALLS,
                 (false, true) => POLL_SYSCALLS_QUIET,
                 (false, false) => POLL_STOPPED,
+            };
+            // What is waiting to be sent on is not kept for longer.
+            let unsent = !self.calls.is_empty() || !self.hits.is_empty();
+            let timeout = if unsent {
+                timeout.min(CALL_DELAY)
+            } else {
+                timeout
             };
             match rx.recv_timeout(timeout) {
                 Ok(cmd) => {
@@ -635,7 +803,26 @@ impl Engine {
             {
                 self.flush_calls();
             }
+            if self.hits.len() >= CALL_BATCH
+                || (!self.hits.is_empty() && self.hits_since.elapsed() >= CALL_DELAY)
+            {
+                self.flush_hits();
+            }
         }
+    }
+
+    /// Whether the target is made to wait for this engine again and
+    /// again while it runs: at every system call that is logged, at
+    /// every arrival at a breakpoint that is let by or only noted, and
+    /// where a noted call returns. The sooner each is seen to, the less
+    /// the program is slowed.
+    fn held_up(&self) -> bool {
+        self.syscalls.is_some()
+            || !self.awaited.is_empty()
+            || self
+                .breakpoints
+                .values()
+                .any(|b| b.user && b.rule.is_some())
     }
 
     fn flush_calls(&mut self) {
@@ -647,10 +834,28 @@ impl Engine {
         }
     }
 
-    /// Sends an event on, after the calls logged before it happened.
+    fn flush_hits(&mut self) {
+        if !self.hits.is_empty() {
+            (self.sink)(Event::Hits {
+                pid: self.pid,
+                hits: std::mem::take(&mut self.hits),
+            });
+        }
+    }
+
+    /// Sends an event on, after what was logged and noted before it
+    /// happened.
     fn emit(&mut self, event: Event) {
         self.flush_calls();
+        self.flush_hits();
         (self.sink)(event);
+    }
+
+    fn note_hit(&mut self, hit: HitRecord) {
+        if self.hits.is_empty() {
+            self.hits_since = Instant::now();
+        }
+        self.hits.push(hit);
     }
 
     fn log_call(&mut self, call: SyscallRecord) {
@@ -808,6 +1013,10 @@ impl Engine {
             Cmd::Interrupt(reply) => {
                 self.end_stepping();
                 let result = self.halt();
+                // What happened before the target stood still is told
+                // before it is said to stand still.
+                self.flush_calls();
+                self.flush_hits();
                 let _ = reply.send(result);
                 return self.flow();
             }
@@ -859,8 +1068,10 @@ impl Engine {
                 let _ = reply.send(result);
                 return self.flow();
             }
-            Cmd::SetBreakpoint(addr, reply) => {
-                let result = self.set_breakpoint(addr).map(|()| self.user_breakpoints());
+            Cmd::SetBreakpoint(addr, rule, reply) => {
+                let result = self
+                    .set_breakpoint(addr, rule)
+                    .map(|()| self.user_breakpoints());
                 let _ = reply.send(result);
                 return self.flow();
             }
@@ -887,8 +1098,19 @@ impl Engine {
                 let _ = reply.send(result);
                 return self.flow();
             }
+            Cmd::Signals(stop, reply) => {
+                let result = match stop {
+                    Some(stop) => self.stop_on(stop),
+                    None => Ok(()),
+                };
+                let _ = reply.send(result.map(|()| self.stops_on.clone()));
+            }
+            Cmd::DropSignal(reply) => {
+                let _ = reply.send(self.drop_signal());
+            }
             Cmd::Detach(reply) => {
                 self.flush_calls();
+                self.flush_hits();
                 self.detach_all();
                 let _ = reply.send(Ok(()));
                 return Flow::Finished;
@@ -959,7 +1181,7 @@ impl Engine {
                 Outcome::Stop {
                     reason: StopReason::Signal,
                     signal,
-                } if !REPORTED_SIGNALS.contains(&signal) => {
+                } if !self.stops_on.contains(&signal) => {
                     // The thread a step out is following, on its way
                     // through a call.
                     if self.trace.as_ref().is_some_and(|trace| trace.tid == tid) {
@@ -978,17 +1200,17 @@ impl Engine {
                     }
                     let mut reason = reason;
                     if reason == StopReason::Breakpoint {
-                        let mut hit = self.hit(tid);
-                        if matches!(hit, Hit::Pass) {
-                            // A thread that was found on a breakpoint
-                            // while the others were being stopped may be
-                            // one that is stopped for. Left to run into it
-                            // again, it could be found so every time, by
-                            // threads that only pass, and never be heard.
-                            if let Some(other) = self.arrived() {
-                                tid = other;
-                                hit = self.hit(tid);
-                            }
+                        let mut hit = self.take_up(tid);
+                        // A thread that was found on a breakpoint while
+                        // the others were being stopped may be one that
+                        // is stopped for. Left to run into it again, it
+                        // could be found so every time, by threads that
+                        // only pass, and never be heard. So what there is
+                        // to make of each such arrival is made now.
+                        while matches!(hit, Hit::Pass) {
+                            let Some(other) = self.unheard() else { break };
+                            tid = other;
+                            hit = self.take_up(other);
                         }
                         match hit {
                             Hit::User => {}
@@ -1038,7 +1260,14 @@ impl Engine {
             return Passing::No;
         };
         let addr = raw[regs::PC];
-        let waited = match self.breakpoints.get(&addr) {
+        // The threads the breakpoint is there for: the one a step waits
+        // for, and those whose noted calls come back to this place.
+        let mut waited: Vec<i32> = match self.breakpoints.get(&addr) {
+            Some(Breakpoint {
+                user: false,
+                temporary: None,
+                ..
+            }) => Vec::new(),
             Some(Breakpoint {
                 user: false,
                 temporary:
@@ -1046,62 +1275,296 @@ impl Engine {
                         tid: Some(waited), ..
                     }),
                 ..
-            }) if *waited != tid => *waited,
+            }) => vec![*waited],
             _ => return Passing::No,
         };
-        let held = self.threads.get(&waited).is_some_and(|t| !t.stopped);
-        if held {
-            let _ = ptrace(PTRACE_INTERRUPT, waited, 0, 0);
-            let outcome = self.wait_for(waited, None);
-            self.settle(waited, outcome);
+        waited.extend(self.awaited.iter().filter(|a| a.at == addr).map(|a| a.tid));
+        waited.sort_unstable();
+        waited.dedup();
+        // One that nobody waits at any more is seen to with all stopped.
+        if waited.is_empty() || waited.contains(&tid) {
+            return Passing::No;
+        }
+        let mut held = Vec::new();
+        for &other in &waited {
+            if self.threads.get(&other).is_some_and(|t| !t.stopped) {
+                let _ = ptrace(PTRACE_INTERRUPT, other, 0, 0);
+                let outcome = self.wait_for(other, None);
+                self.settle(other, outcome);
+                held.push(other);
+            }
         }
         self.disarm(addr);
         let _ = self.step(tid);
         self.arm(addr);
         self.resume(tid);
-        // Found on the breakpoint itself, it has arrived. That is taken up
-        // now: run into the breakpoint again it would be found like this
-        // again, as long as others keep passing.
-        let arrived = self.threads.get_mut(&waited).is_some_and(|t| {
-            let arrived = t.stopped && t.unheard;
-            t.unheard = false;
-            arrived
+        // Found on a breakpoint itself, one of them has arrived. That is
+        // taken up now: run into the breakpoint again it would be found
+        // like this again, as long as others keep passing.
+        let arrived = waited.iter().copied().find(|other| {
+            self.threads
+                .get(other)
+                .is_some_and(|t| t.stopped && t.unheard)
         });
-        if arrived {
-            return Passing::Arrived(waited);
+        if let Some(arrived) = arrived {
+            return Passing::Arrived(arrived);
         }
-        if held {
-            self.resume(waited);
+        for other in held {
+            self.resume(other);
         }
         Passing::Done
     }
 
     /// A stopped thread that stands on a breakpoint nothing has been made
-    /// of yet, and that the breakpoint is there for.
-    fn arrived(&mut self) -> Option<i32> {
-        let unheard: Vec<i32> = self
-            .threads
+    /// of yet.
+    fn unheard(&self) -> Option<i32> {
+        self.threads
             .iter()
-            .filter(|(_, t)| t.stopped && t.unheard)
+            .find(|(_, t)| t.stopped && t.unheard)
             .map(|(&tid, _)| tid)
-            .collect();
-        let tid = unheard
-            .into_iter()
-            .find(|&tid| !matches!(self.hit(tid), Hit::Pass))?;
+    }
+
+    /// Makes of the breakpoint `tid` stands on all there is to make of
+    /// its arrival there, once: notes the return of a call that was
+    /// noted, applies the rule of a user's breakpoint, and says what the
+    /// arrival means for the target. Called with every thread stopped.
+    fn take_up(&mut self, tid: i32) -> Hit {
         if let Some(tracee) = self.threads.get_mut(&tid) {
             tracee.unheard = false;
         }
-        Some(tid)
+        let Ok(raw) = self.raw_regs(tid) else {
+            return Hit::Pass;
+        };
+        let (addr, sp) = (raw[regs::PC], raw[regs::SP]);
+        self.note_return(tid, &raw);
+        // Whatever this thread was still to return to from further down
+        // the stack than it now is, it left some other way.
+        self.awaited.retain(|a| a.tid != tid || a.min_sp >= sp);
+        let Some(breakpoint) = self.breakpoints.get(&addr) else {
+            return Hit::Pass;
+        };
+        let step_done = breakpoint
+            .temporary
+            .is_some_and(|c| c.tid.map_or(true, |t| t == tid) && sp >= c.min_sp);
+        let stop = breakpoint.user && self.apply_rule(addr, tid, &raw);
+        self.drop_unwanted(addr);
+        if stop {
+            Hit::User
+        } else if step_done {
+            Hit::StepDone
+        } else {
+            Hit::Pass
+        }
+    }
+
+    /// Works `work` out against the stopped thread whose registers are
+    /// `raw`, with the target's memory to read.
+    fn with_scene<T>(
+        &mut self,
+        tid: i32,
+        raw: &[u64; regs::WORDS],
+        work: impl FnOnce(&Scene) -> T,
+    ) -> T {
+        if self.mem.is_none() {
+            self.mem = ProcMem::open(self.pid, false).ok();
+        }
+        let mem = self.mem.as_ref();
+        let read =
+            |addr: u64, buf: &mut [u8]| mem.and_then(|mem| mem.read(addr, buf).ok()).unwrap_or(0);
+        work(&Scene {
+            raw,
+            tid,
+            read: &read,
+        })
+    }
+
+    /// Applies the rule of the user's breakpoint at `addr` to the arrival
+    /// of `tid` there, and says whether the target stays stopped for it.
+    fn apply_rule(&mut self, addr: u64, tid: i32, raw: &[u64; regs::WORDS]) -> bool {
+        let Some(rule) = self.breakpoints.get(&addr).and_then(|b| b.rule.clone()) else {
+            if let Some(breakpoint) = self.breakpoints.get_mut(&addr) {
+                breakpoint.hits += 1;
+            }
+            return true;
+        };
+        let holds = match &rule.condition {
+            Some(condition) => self.with_scene(tid, raw, |scene| condition.holds(scene)),
+            None => Ok(true),
+        };
+        let Some(breakpoint) = self.breakpoints.get_mut(&addr) else {
+            return false;
+        };
+        match holds {
+            Ok(true) => {}
+            Ok(false) => return false,
+            // An arrival that cannot be judged is let by: a breakpoint
+            // that only notes must never stop the program by surprise.
+            Err(why) => {
+                breakpoint.failed += 1;
+                breakpoint.failure = Some(why);
+                return false;
+            }
+        }
+        breakpoint.hits += 1;
+        let count = breakpoint.hits;
+        let given = &rule.given;
+        if count <= given.skip as u64 {
+            return false;
+        }
+        let last = given.limit != 0 && count - given.skip as u64 >= given.limit as u64;
+        if last {
+            breakpoint.user = false;
+            breakpoint.rule = None;
+        }
+        let values = self.with_scene(tid, raw, |scene| {
+            rule.capture
+                .iter()
+                .map(|expr| captured(expr.eval(scene)))
+                .collect()
+        });
+        self.note_hit(HitRecord {
+            addr,
+            tid,
+            count,
+            values,
+            ret: None,
+            last,
+        });
+        if given.returns {
+            self.await_return(addr, tid, count, raw);
+        }
+        !given.log
+    }
+
+    /// Where a thread standing on a function's first instruction returns
+    /// to, and for a 32-bit ARM thread whether that is Thumb code.
+    fn return_place(&self, raw: &[u64; regs::WORDS]) -> Option<(u64, bool)> {
+        if cfg!(target_arch = "aarch64") {
+            // x30, or lr of a 32-bit thread.
+            let (at, thumb) = code_at(self.narrow, raw[regs::narrow::LR]);
+            if self.narrow || self.check_code(at).is_ok() {
+                return Some((at, thumb));
+            }
+            // Past the instruction that signs it, the address carries an
+            // authentication code above the bits that are address.
+            let highest = procfs::maps(self.pid).ok()?.iter().map(|r| r.end).max()?;
+            return Some((at & unwind::address_mask(highest), false));
+        }
+        let mut word = [0u8; 8];
+        let mem = ProcMem::open(self.pid, false).ok()?;
+        (mem.read(raw[regs::SP], &mut word).ok()? == 8).then(|| (u64::from_le_bytes(word), false))
+    }
+
+    /// Has the return of the call `tid` is making noted when it comes:
+    /// the thread stands on the first instruction of the function the
+    /// breakpoint at `from` is on, as that breakpoint's arrival `count`.
+    fn await_return(&mut self, from: u64, tid: i32, count: u64, raw: &[u64; regs::WORDS]) {
+        if self.awaited.len() >= MAX_AWAITED {
+            return;
+        }
+        let Some((at, thumb)) = self.return_place(raw) else {
+            return;
+        };
+        if self.check_code(at).is_err() {
+            return;
+        }
+        // It gets its trap when the target next runs.
+        self.breakpoints
+            .entry(at)
+            .or_insert(Breakpoint::bare(thumb));
+        self.awaited.push(Awaited {
+            tid,
+            at,
+            min_sp: raw[regs::SP],
+            from,
+            count,
+        });
+    }
+
+    /// Notes the return of every call of `tid` that was noted being made
+    /// and that comes back to where the thread now stands, with the
+    /// stack back where it was. A function that ended by jumping to
+    /// another has returned with that one: both come back here at once.
+    fn note_return(&mut self, tid: i32, raw: &[u64; regs::WORDS]) {
+        if self.awaited.is_empty() {
+            return;
+        }
+        let (pc, sp) = (raw[regs::PC], raw[regs::SP]);
+        let back = |a: &Awaited| a.tid == tid && a.at == pc && sp >= a.min_sp;
+        if !self.awaited.iter().any(back) {
+            return;
+        }
+        let ret_at = if self.narrow {
+            regs::narrow::index("r0")
+        } else if cfg!(target_arch = "aarch64") {
+            regs::index("x0")
+        } else {
+            regs::index("rax")
+        };
+        let ret = ret_at.map(|index| raw[index]);
+        let (mut returned, waiting): (Vec<Awaited>, Vec<Awaited>) =
+            std::mem::take(&mut self.awaited)
+                .into_iter()
+                .partition(back);
+        self.awaited = waiting;
+        // The call made last, deepest in the stack, is the first to end.
+        returned.reverse();
+        returned.sort_by_key(|a| a.min_sp);
+        for call in returned {
+            self.note_hit(HitRecord {
+                addr: call.from,
+                tid,
+                count: call.count,
+                values: Vec::new(),
+                ret,
+                last: false,
+            });
+        }
+    }
+
+    /// Whether anything still stands on the breakpoint at `addr`.
+    fn wanted(&self, addr: u64) -> bool {
+        self.breakpoints
+            .get(&addr)
+            .is_some_and(|b| b.user || b.temporary.is_some())
+            || self.awaited.iter().any(|a| a.at == addr)
+    }
+
+    /// Takes the breakpoint at `addr` away if nothing stands on it any
+    /// more. Only called while the target is stopped.
+    fn drop_unwanted(&mut self, addr: u64) {
+        if self.breakpoints.contains_key(&addr) && !self.wanted(addr) {
+            self.disarm(addr);
+            self.breakpoints.remove(&addr);
+        }
+    }
+
+    /// Takes away every breakpoint nothing stands on any more. Only
+    /// called while the target is stopped.
+    fn sweep(&mut self) {
+        let addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
+        for addr in addrs {
+            self.drop_unwanted(addr);
+        }
+    }
+
+    /// Forgets a thread that is gone, and what was waited for from it.
+    fn forget(&mut self, tid: i32) {
+        self.threads.remove(&tid);
+        self.awaited.retain(|a| a.tid != tid);
+        if self.reported.is_some_and(|(of, _)| of == tid) {
+            self.reported = None;
+        }
     }
 
     /// Updates thread state from a wait status.
     fn record(&mut self, tid: i32, status: c_int) -> Outcome {
         if libc::WIFEXITED(status) {
-            self.threads.remove(&tid);
+            self.forget(tid);
             return Outcome::Gone(ExitStatus::Code(libc::WEXITSTATUS(status)));
         }
         if libc::WIFSIGNALED(status) {
-            self.threads.remove(&tid);
+            self.forget(tid);
             return Outcome::Gone(ExitStatus::Signal(libc::WTERMSIG(status)));
         }
         if !libc::WIFSTOPPED(status) {
@@ -1192,7 +1655,7 @@ impl Engine {
                     continue;
                 }
                 // ECHILD: the thread is no longer ours to wait for.
-                self.threads.remove(&tid);
+                self.forget(tid);
                 return Some(Outcome::Gone(ExitStatus::Unknown));
             }
             polls += 1;
@@ -1219,9 +1682,15 @@ impl Engine {
             if running.is_empty() {
                 break;
             }
-            for tid in running {
-                // A thread that is already gone is reaped by the wait below.
+            // All are told before any is waited for, so that they stop
+            // side by side: told and waited for one at a time, a program
+            // with a hundred threads takes a hundred times as long to
+            // stop, each time it has to. A thread that is already gone is
+            // reaped by the wait below.
+            for &tid in &running {
                 let _ = ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+            }
+            for tid in running {
                 let outcome = self.wait_for(tid, None);
                 self.settle(tid, outcome);
             }
@@ -1294,6 +1763,9 @@ impl Engine {
 
     fn resume(&mut self, tid: i32) {
         self.sync_watchpoints(tid);
+        if self.reported.is_some_and(|(of, _)| of == tid) {
+            self.reported = None;
+        }
         if let Some(t) = self.threads.get_mut(&tid) {
             let signal = std::mem::take(&mut t.pending_signal);
             t.stopped = false;
@@ -1391,12 +1863,74 @@ impl Engine {
         }
     }
 
-    fn user_breakpoints(&self) -> Vec<u64> {
+    fn user_breakpoints(&self) -> Vec<BreakpointInfo> {
         self.breakpoints
             .iter()
             .filter(|(_, b)| b.user)
-            .map(|(&addr, _)| addr)
+            .map(|(&addr, b)| BreakpointInfo {
+                addr,
+                rule: b
+                    .rule
+                    .as_ref()
+                    .map(|rule| rule.given.clone())
+                    .unwrap_or_default(),
+                hits: b.hits,
+                failed: b.failed,
+                failure: b.failure.clone(),
+            })
             .collect()
+    }
+
+    /// Reads a rule as it was given, so that what is wrong with it is
+    /// told before the breakpoint is set. `None` for the rule of a
+    /// breakpoint that just stops.
+    fn compile(&self, given: BreakRule) -> Result<Option<Arc<Rule>>> {
+        if given.is_plain() {
+            return Ok(None);
+        }
+        let wrong = |what: String| Err(Error::BadRequest(what));
+        if given.capture.len() > MAX_CAPTURES {
+            return wrong(format!("a breakpoint notes at most {MAX_CAPTURES} things"));
+        }
+        if given.returns && !given.log {
+            return wrong(
+                "what a function returns is noted only by a breakpoint that logs; one that \
+                 stops is asked with a breakpoint where the function returns to"
+                    .into(),
+            );
+        }
+        let read = |source: &str, what: &str| {
+            if source.len() > MAX_EXPRESSION {
+                return Err(Error::BadRequest(format!(
+                    "{what} is longer than {MAX_EXPRESSION} characters"
+                )));
+            }
+            Expr::parse(source, self.narrow)
+                .map_err(|why| Error::BadRequest(format!("{what} `{source}`: {why}")))
+        };
+        let condition = match given.condition.trim() {
+            "" => None,
+            source => {
+                let condition = read(source, "the condition")?;
+                if condition.is_text() {
+                    return wrong(format!(
+                        "the condition `{source}` comes to a text, not to yes or no; compare \
+                         it with one, as in {source} == \"name\""
+                    ));
+                }
+                Some(condition)
+            }
+        };
+        let capture = given
+            .capture
+            .iter()
+            .map(|source| read(source.trim(), "what to note"))
+            .collect::<Result<Vec<Expr>>>()?;
+        Ok(Some(Arc::new(Rule {
+            given,
+            condition,
+            capture,
+        })))
     }
 
     /// Fails unless an instruction can be read at `addr`.
@@ -1433,35 +1967,42 @@ impl Engine {
         Ok(())
     }
 
-    fn set_breakpoint(&mut self, addr: u64) -> Result<()> {
+    fn set_breakpoint(&mut self, addr: u64, rule: BreakRule) -> Result<()> {
+        let rule = self.compile(rule)?;
         let (addr, thumb) = code_at(self.narrow, addr);
         self.check_code(addr)?;
         let running = self.threads.values().any(|t| !t.stopped);
         let mut armed = false;
         self.with_target_paused(|engine| {
-            let breakpoint = engine.breakpoints.entry(addr).or_insert(Breakpoint {
-                user: false,
-                temporary: None,
-                saved: None,
-                thumb,
-            });
-            let was_user = std::mem::replace(&mut breakpoint.user, true);
+            let fresh = !engine.breakpoints.contains_key(&addr);
+            engine
+                .breakpoints
+                .entry(addr)
+                .or_insert(Breakpoint::bare(thumb));
             // Readable code is not always writable: a shared mapping, such
             // as a JIT's code cache, refuses the trap. Find out now rather
             // than keep a breakpoint that can never be reached.
             engine.arm(addr);
             armed = engine.breakpoints[&addr].saved.is_some();
             if !armed {
-                let keep = engine.breakpoints.get_mut(&addr).is_some_and(|b| {
-                    b.user = was_user;
-                    b.user || b.temporary.is_some()
-                });
-                if !keep {
+                if fresh {
                     engine.breakpoints.remove(&addr);
                 }
-            } else if !running {
+                return;
+            }
+            if !running {
                 engine.disarm(addr);
             }
+            if let Some(breakpoint) = engine.breakpoints.get_mut(&addr) {
+                breakpoint.user = true;
+                breakpoint.rule = rule;
+                breakpoint.hits = 0;
+                breakpoint.failed = 0;
+                breakpoint.failure = None;
+            }
+            // Calls the breakpoint that was here noted are its own.
+            engine.awaited.retain(|a| a.from != addr);
+            engine.sweep();
         })?;
         if armed {
             Ok(())
@@ -1476,14 +2017,13 @@ impl Engine {
             return Err(Error::BadRequest(format!("no breakpoint at {addr:#x}")));
         }
         self.with_target_paused(|engine| {
-            let keep = engine.breakpoints.get_mut(&addr).is_some_and(|b| {
-                b.user = false;
-                b.temporary.is_some()
-            });
-            if !keep {
-                engine.disarm(addr);
-                engine.breakpoints.remove(&addr);
+            if let Some(breakpoint) = engine.breakpoints.get_mut(&addr) {
+                breakpoint.user = false;
+                breakpoint.rule = None;
             }
+            // Nor is the return of the calls it noted waited for.
+            engine.awaited.retain(|a| a.from != addr);
+            engine.sweep();
         })
     }
 
@@ -1494,12 +2034,7 @@ impl Engine {
         self.check_code(addr)?;
         self.breakpoints
             .entry(addr)
-            .or_insert(Breakpoint {
-                user: false,
-                temporary: None,
-                saved: None,
-                thumb,
-            })
+            .or_insert(Breakpoint::bare(thumb))
             .temporary = Some(condition);
         Ok(())
     }
@@ -1512,14 +2047,55 @@ impl Engine {
             .map(|(&addr, _)| addr)
             .collect();
         for addr in addrs {
-            let user = self.breakpoints.get_mut(&addr).is_some_and(|b| {
-                b.temporary = None;
-                b.user
-            });
-            if !user {
-                self.disarm(addr);
-                self.breakpoints.remove(&addr);
+            if let Some(breakpoint) = self.breakpoints.get_mut(&addr) {
+                breakpoint.temporary = None;
             }
+            self.drop_unwanted(addr);
+        }
+    }
+
+    /// Sets which signals stop the target.
+    fn stop_on(&mut self, mut signals: Vec<i32>) -> Result<()> {
+        signals.sort_unstable();
+        signals.dedup();
+        if let Some(&bad) = signals
+            .iter()
+            .find(|s| !(1..=signal::LAST).contains(*s) || signal::NOT_TO_STOP_ON.contains(*s))
+        {
+            return Err(Error::BadRequest(if (1..=signal::LAST).contains(&bad) {
+                format!(
+                    "{} cannot be stopped on: the kernel acts on it itself, or it is what \
+                     breakpoints and steps are made of",
+                    signal::label(bad)
+                )
+            } else {
+                format!(
+                    "there is no signal {bad}; they are numbered 1 to {}",
+                    signal::LAST
+                )
+            }));
+        }
+        self.stops_on = signals;
+        Ok(())
+    }
+
+    /// Forgets the signal the target last stopped for.
+    fn drop_signal(&mut self) -> Result<()> {
+        let dropped = self.reported.take().is_some_and(|(tid, signal)| {
+            self.threads.get_mut(&tid).is_some_and(|t| {
+                let held = t.stopped && t.pending_signal == signal;
+                if held {
+                    t.pending_signal = 0;
+                }
+                held
+            })
+        });
+        if dropped {
+            Ok(())
+        } else {
+            Err(Error::BadRequest(
+                "the target is not stopped for a signal that is still to be handed to it".into(),
+            ))
         }
     }
 
@@ -1672,9 +2248,14 @@ impl Engine {
 
     /// Where `tid` stands, as a stop to report.
     fn stop_info(&mut self, tid: i32, reason: StopReason, signal: c_int) -> StopInfo {
-        let addr = match reason {
-            StopReason::Watchpoint => self.finish_watch(tid),
-            _ => None,
+        let (addr, sender) = match reason {
+            StopReason::Watchpoint => (self.finish_watch(tid), None),
+            StopReason::Signal => {
+                // What `drop_signal` is asked to forget.
+                self.reported = Some((tid, signal));
+                (fault_address(tid, signal), sender(tid))
+            }
+            _ => (None, None),
         };
         StopInfo {
             tid,
@@ -1682,6 +2263,7 @@ impl Engine {
             signal,
             pc: self.pc(tid),
             addr,
+            sender,
             delivered: std::mem::take(&mut self.delivered),
         }
     }
@@ -1723,23 +2305,6 @@ impl Engine {
         }
         self.write_regs(tid, &mut raw)?;
         self.regs(tid)
-    }
-
-    /// What the breakpoint `tid` is standing on means for it.
-    fn hit(&mut self, tid: i32) -> Hit {
-        let Ok(raw) = self.raw_regs(tid) else {
-            return Hit::Pass;
-        };
-        match self.breakpoints.get(&raw[regs::PC]) {
-            None => Hit::Pass,
-            Some(b) if b.user => Hit::User,
-            Some(b) => match b.temporary {
-                Some(c) if c.tid.map_or(true, |t| t == tid) && raw[regs::SP] >= c.min_sp => {
-                    Hit::StepDone
-                }
-                _ => Hit::Pass,
-            },
-        }
     }
 
     /// The instruction at `addr`, if its bytes can be read, and whether it
@@ -1827,14 +2392,7 @@ impl Engine {
     /// Where a thread standing on a function's first instruction returns
     /// to: what the call that brought it there left for it.
     fn return_address(&self, raw: &[u64; regs::WORDS]) -> Option<u64> {
-        if cfg!(target_arch = "aarch64") {
-            // x30, and lr of a 32-bit thread without the bit for Thumb.
-            let lr = raw[regs::narrow::LR];
-            return Some(if self.narrow { lr & !1 } else { lr });
-        }
-        let mut word = [0u8; 8];
-        let mem = ProcMem::open(self.pid, false).ok()?;
-        (mem.read(raw[regs::SP], &mut word).ok()? == 8).then(|| u64::from_le_bytes(word))
+        self.return_place(raw).map(|(addr, _)| addr)
     }
 
     /// One move of a step-out. Returns the stop that ends it, or `None`
@@ -2019,6 +2577,13 @@ impl Engine {
         if let Some(planted) = planted {
             self.unplant(&planted);
         }
+        // Stepped to where a call that was noted comes back to, the
+        // thread never runs into the breakpoint that waits for it there.
+        if !self.awaited.is_empty() {
+            if let Ok(raw) = self.raw_regs(tid) {
+                self.note_return(tid, &raw);
+            }
+        }
         result
     }
 
@@ -2074,6 +2639,9 @@ impl Engine {
         // step itself does; step again until the real result shows up.
         for _ in 0..8 {
             self.sync_watchpoints(tid);
+            if self.reported.is_some_and(|(of, _)| of == tid) {
+                self.reported = None;
+            }
             let tracee = self.stopped_tracee(tid)?;
             let signal = std::mem::take(&mut tracee.pending_signal);
             tracee.stopped = false;
@@ -2110,7 +2678,7 @@ impl Engine {
                 Outcome::Stop {
                     reason: StopReason::Signal,
                     signal,
-                } if !REPORTED_SIGNALS.contains(&signal) => {
+                } if !self.stops_on.contains(&signal) => {
                     self.note_delivered(tid, signal);
                     continue;
                 }

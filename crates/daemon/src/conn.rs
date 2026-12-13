@@ -11,8 +11,8 @@ use droiddbg_core::scan::{scan, ScanOptions, ValueSearch};
 use droiddbg_core::symbols::{Process, Symbols};
 use droiddbg_core::{arm32, ehabi, mem, procfs, refs, regs, strings, unwind};
 use droiddbg_proto::{
-    guard, read_frame, write_frame, CodeMode, Command, ErrorCode, ErrorInfo, Event, Frame,
-    Instruction, InstructionKind, ProtoError, Reference, Refers, Registers, Reply, Request,
+    guard, read_frame, write_frame, BreakpointInfo, CodeMode, Command, ErrorCode, ErrorInfo, Event,
+    Frame, Instruction, InstructionKind, ProtoError, Reference, Refers, Registers, Reply, Request,
     Response, ServerMessage, StackFrame, SymbolRef, Watchpoint, PROTOCOL_VERSION,
 };
 
@@ -532,7 +532,11 @@ impl Conn {
     fn permitted(&self, cmd: &Command) -> Result<(), Fail> {
         let denied = |what: String| Err(Fail(ErrorCode::PermissionDenied, what));
         let pid = match cmd {
-            Command::WriteMem { pid, .. } | Command::SetReg { pid, .. } => {
+            // A signal that is dropped changes what the program goes on
+            // to do, as much as a register that is set does.
+            Command::WriteMem { pid, .. }
+            | Command::SetReg { pid, .. }
+            | Command::DropSignal { pid } => {
                 if !self.policy.write {
                     return denied(
                         "this connection may look but not change: writing is switched off \
@@ -779,19 +783,26 @@ impl Conn {
                 self.session(pid)?.run_to(addr)?;
                 plain(Reply::Done {})
             }
-            Command::SetBreakpoint { pid, addr } => {
+            Command::SetBreakpoint { pid, addr, rule } => {
                 self.session(pid)?;
                 let addr = self.code_address(pid, addr);
-                plain(Reply::Breakpoints {
-                    addrs: self.session(pid)?.set_breakpoint(addr)?,
-                })
+                plain(breakpoints(self.session(pid)?.set_rule(addr, rule)?))
             }
-            Command::RemoveBreakpoint { pid, addr } => plain(Reply::Breakpoints {
-                addrs: self.session(pid)?.remove_breakpoint(addr)?,
+            Command::RemoveBreakpoint { pid, addr } => {
+                let session = self.session(pid)?;
+                session.remove_breakpoint(addr)?;
+                plain(breakpoints(session.breakpoint_details()?))
+            }
+            Command::Breakpoints { pid } => {
+                plain(breakpoints(self.session(pid)?.breakpoint_details()?))
+            }
+            Command::Signals { pid, stop } => plain(Reply::Signals {
+                stop: self.session(pid)?.signals(stop)?,
             }),
-            Command::Breakpoints { pid } => plain(Reply::Breakpoints {
-                addrs: self.session(pid)?.breakpoints()?,
-            }),
+            Command::DropSignal { pid } => {
+                self.session(pid)?.drop_signal()?;
+                plain(Reply::Done {})
+            }
             Command::Disasm {
                 pid,
                 addr,
@@ -1193,6 +1204,15 @@ fn leave_innermost(
     }
 }
 
+/// The answer that lists a session's breakpoints: their addresses, as
+/// every client reads them, and what there is to say of each.
+fn breakpoints(details: Vec<BreakpointInfo>) -> Reply {
+    Reply::Breakpoints {
+        addrs: details.iter().map(|b| b.addr).collect(),
+        details,
+    }
+}
+
 fn target_pid(cmd: &Command) -> Option<i32> {
     match *cmd {
         Command::Threads { pid }
@@ -1211,6 +1231,8 @@ fn target_pid(cmd: &Command) -> Option<i32> {
         | Command::SetBreakpoint { pid, .. }
         | Command::RemoveBreakpoint { pid, .. }
         | Command::TraceSyscalls { pid, .. }
+        | Command::Signals { pid, .. }
+        | Command::DropSignal { pid }
         | Command::Breakpoints { pid } => Some(pid),
         _ => None,
     }

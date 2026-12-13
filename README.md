@@ -92,9 +92,18 @@ documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Function names from the ELF symbol tables of every mapped library,
   including ones loaded straight from an APK; C++ and Rust names demangled
 - Software breakpoints, step over, step out and run to an address
+- Breakpoints with a rule: stop only when a condition holds
+  (`str(arg1) endswith ".json" && arg2 > 16`), after so many arrivals, or
+  so many times and no more
+- Breakpoints that note instead of stopping: every call of a function with
+  the arguments, memory and texts you name, the caller, and what the call
+  returned, while the app runs on
 - Hardware watchpoints: stop when chosen bytes are written or read
 - Call stack by frame pointers, and register editing
 - Stop events for fatal signals, exit events, automatic tracking of new threads
+- A choice of the signals to stop for, such as `SIGSEGV` to catch a crash
+  where it happens: the stop says the address of the fault or the process
+  that sent the signal, and the signal can be dropped instead of handed on
 - Strings in memory (UTF-8 and UTF-16), and the code and pointers that
   refer to an address
 - Number search that narrows down: keep the places whose value changed,
@@ -270,7 +279,8 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
 - [x] Listing that names strings, pointers and jump paths
 - [x] Pseudocode view from the Ghidra decompiler
 - [x] Start an app suspended, before its first instruction
-- [ ] Configurable signal handling
+- [x] Conditional breakpoints, and breakpoints that log calls and returns
+- [x] Configurable signal handling
 - [x] Names of Java methods, classes and strings in compiled Java code
 - [ ] Java/ART layer: method signatures, Java call stack, breakpoints by
       method name
@@ -291,6 +301,12 @@ https://github.com/sahuseyro/DroidDbg/blob/main/AI.md and follow it."
   real devices.
 - Java code is shown as the machine code it was compiled to, with method,
   class and string names; there is no Java-level stepping yet.
+- Breakpoints with a rule, and the choice of signals, are reached through
+  the assistant's tools and the protocol; the app's own screens set plain
+  breakpoints only.
+- A breakpoint that checks a condition or notes a call stops every thread
+  for a moment each time it is reached. Where code runs thousands of times
+  a second that slows the app a great deal.
 
 ## Requirements
 

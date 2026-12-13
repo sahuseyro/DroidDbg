@@ -387,6 +387,157 @@ fn a_debugging_session_through_tools() {
     assert!(failed);
 }
 
+#[test]
+fn breakpoints_that_note_and_the_choice_of_signals() {
+    let mut mcp = Mcp::start("notes");
+    // A shell that keeps opening the same file.
+    let child = Command::new("sh")
+        .args(["-c", "while :; do read line < /proc/version; done"])
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    thread::sleep(Duration::from_millis(100));
+    let target = Target(child);
+    let pid = target.pid();
+    mcp.ok("attach", json!({"pid": pid}));
+
+    // What is wrong with a rule is said at once, in words to act on.
+    let (text, failed) = mcp.tool(
+        "set_breakpoint",
+        json!({"pid": pid, "address": "open", "condition": "arg0 =="}),
+    );
+    assert!(failed && text.contains("arg0 =="), "{text}");
+    let (text, failed) = mcp.tool(
+        "set_breakpoint",
+        json!({"pid": pid, "address": "open", "returns": true}),
+    );
+    assert!(failed && text.contains("logs"), "{text}");
+    assert!(mcp
+        .ok("status", json!({"pid": pid}))
+        .contains("0 breakpoints"));
+
+    // Every opening of that file is noted, with what was asked of it and
+    // what came of it, and the shell is never stopped.
+    let set = mcp.ok(
+        "set_breakpoint",
+        json!({
+            "pid": pid,
+            "address": "open",
+            "log": true,
+            "condition": "str(arg0) endswith \"version\"",
+            "capture": "str(arg0), arg1 & 3, caller",
+            "returns": true,
+        }),
+    );
+    assert!(set.contains("notes arrivals"), "{set}");
+    assert!(set.contains("breakpoint_log"), "{set}");
+    assert!(mcp.ok("resume", json!({"pid": pid})).contains("running"));
+    let log = mcp.ok("breakpoint_log", json!({"pid": pid, "wait_ms": 500}));
+    let lines: Vec<&str> = log.lines().collect();
+    let arrival = lines
+        .iter()
+        .position(|line| line.contains(": str(arg0) = "))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(lines[arrival].starts_with(&format!("[{pid}] ")), "{log}");
+    assert!(
+        lines[arrival].contains("str(arg0) = \"/proc/version\", arg1 & 3 = 0, caller = 0x"),
+        "{log}"
+    );
+    // The caller is named: it is code of the shell.
+    assert!(lines[arrival].ends_with(')'), "{log}");
+    // What the call returned follows it, under the same number: the
+    // file's descriptor.
+    let nth = hex_after(lines[arrival], "!open ").trim_end_matches(':');
+    assert!(
+        lines[arrival + 1].contains(&format!("!open {nth} returned ")),
+        "{log}"
+    );
+    let returned = lines[arrival + 1].rsplit(' ').next().unwrap();
+    assert!(returned.parse::<u32>().is_ok(), "{log}");
+    assert!(log.contains("its condition held"), "{log}");
+    assert!(mcp.ok("status", json!({"pid": pid})).starts_with("Running"));
+
+    // Few lines, and only those asked for.
+    let few = mcp.ok(
+        "breakpoint_log",
+        json!({"pid": pid, "wait_ms": 300, "max": 2, "filter": "returned"}),
+    );
+    assert!(few.contains("the last 2 shown"), "{few}");
+    assert!(
+        !few.contains("str(arg0)") || few.contains("notes str(arg0)"),
+        "{few}"
+    );
+
+    // In its place, one that stops the first time its condition holds,
+    // says what it noted, and removes itself.
+    mcp.ok(
+        "set_breakpoint",
+        json!({
+            "pid": pid,
+            "address": "open",
+            "condition": "str(arg0) contains \"proc\" && arg0 != 0",
+            "capture": ["str(arg0)"],
+            "limit": 1,
+        }),
+    );
+    let stop = mcp.ok("wait_for_stop", json!({"pid": pid, "timeout_ms": 10_000}));
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(
+        stop.contains("Noted: str(arg0) = \"/proc/version\""),
+        "{stop}"
+    );
+    assert!(stop.contains("removed itself"), "{stop}");
+    let status = mcp.ok("status", json!({"pid": pid}));
+    assert!(status.contains("0 breakpoints"), "{status}");
+
+    // The signals the shell is stopped for, and one more.
+    assert!(
+        status.contains("gets them: SIGILL (4), SIGABRT (6), SIGBUS (7), SIGFPE (8). Any other"),
+        "{status}"
+    );
+    let (text, failed) = mcp.tool("signals", json!({"pid": pid, "stop": "SIGKILL"}));
+    assert!(failed && text.contains("SIGKILL (9) cannot"), "{text}");
+    let (text, failed) = mcp.tool("signals", json!({"pid": pid, "stop": "+usr1, segv"}));
+    assert!(failed && text.contains("not both"), "{text}");
+    let (text, failed) = mcp.tool("signals", json!({"pid": pid, "stop": "SIGNOPE"}));
+    assert!(failed && text.contains("SIGNOPE is not a signal"), "{text}");
+    let chosen = mcp.ok("signals", json!({"pid": pid, "stop": "+usr1, -SIGBUS"}));
+    assert!(
+        chosen.contains("gets them: SIGILL (4), SIGABRT (6), SIGFPE (8), SIGUSR1 (10). Any other"),
+        "{chosen}"
+    );
+    assert_eq!(mcp.ok("signals", json!({"pid": pid})), chosen);
+
+    // There is nothing to drop until the shell is stopped for a signal.
+    let (text, failed) = mcp.tool("drop_signal", json!({"pid": pid}));
+    assert!(
+        failed && text.contains("not stopped for a signal"),
+        "{text}"
+    );
+    mcp.ok("resume", json!({"pid": pid}));
+    // SAFETY: kill has no preconditions.
+    unsafe { libc::kill(pid, libc::SIGUSR1) };
+    let stop = mcp.ok("wait_for_stop", json!({"pid": pid, "timeout_ms": 10_000}));
+    assert!(stop.contains("stopped: SIGUSR1 (10)."), "{stop}");
+    assert!(
+        stop.contains(&format!("sent by process {}", std::process::id())),
+        "{stop}"
+    );
+    assert!(stop.contains("drop_signal"), "{stop}");
+
+    // Handed over it would end the shell; dropped, the shell runs on.
+    let dropped = mcp.ok("drop_signal", json!({"pid": pid}));
+    assert!(dropped.contains("SIGUSR1 (10) is forgotten"), "{dropped}");
+    assert!(mcp.ok("status", json!({"pid": pid})).contains("paused"));
+    mcp.ok("resume", json!({"pid": pid}));
+    thread::sleep(Duration::from_millis(200));
+    assert!(mcp.ok("status", json!({"pid": pid})).starts_with("Running"));
+    assert!(mcp
+        .ok("signals", json!({"pid": pid, "stop": "none"}))
+        .starts_with("No signal stops the process"));
+    mcp.ok("detach", json!({"pid": pid}));
+}
+
 /// The pid tracing `pid`, 0 if none.
 fn tracer(pid: i32) -> i32 {
     std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -415,6 +566,9 @@ fn looks_but_does_not_break_unless_allowed() {
         .collect();
     assert!(names.contains(&"read_memory") && names.contains(&"attach"));
     assert!(!names.contains(&"write_memory") && !names.contains(&"set_register"));
+    assert!(names.contains(&"signals") && !names.contains(&"drop_signal"));
+    let (text, failed) = mcp.tool("drop_signal", json!({"pid": pid}));
+    assert!(failed && text.contains("--allow-write"), "{text}");
     let map = mcp.ok("memory_map", json!({"pid": pid, "filter": "[stack]"}));
     let stack = map.lines().find(|line| line.contains("[stack]")).unwrap();
     let addr = format!("0x{}", stack.split('-').next().unwrap().trim());
@@ -549,6 +703,12 @@ fn a_device_elsewhere_connects_in_and_is_held_back() {
         "write_memory",
         json!({"pid": pid, "address": addr, "hex": "00"}),
     );
+    assert!(
+        failed && text.contains("switched off on the device"),
+        "{text}"
+    );
+    // Nor is a signal kept from the program, which changes it as much.
+    let (text, failed) = mcp.tool("drop_signal", json!({"pid": pid}));
     assert!(
         failed && text.contains("switched off on the device"),
         "{text}"

@@ -8,6 +8,7 @@ pub mod art;
 pub mod debug;
 pub mod disasm;
 pub mod ehabi;
+pub mod expr;
 pub mod mem;
 pub mod patch;
 pub mod procfs;

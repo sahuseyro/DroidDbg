@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use droiddbg_core::debug::Session;
 use droiddbg_core::disasm::{self, Arch};
-use droiddbg_core::mem::read_memory;
+use droiddbg_core::mem::{read_memory, write_memory};
 use droiddbg_core::symbols::Symbols;
 use droiddbg_core::Error;
-use droiddbg_proto::{Event, ExitStatus, InstructionKind, StopInfo, StopReason};
+use droiddbg_proto::{
+    BreakRule, Event, ExitStatus, HitRecord, InstructionKind, StopInfo, StopReason,
+};
 
 /// A child that burns CPU in user space, so single-steps always finish.
 struct Target(Child);
@@ -708,6 +710,476 @@ fn pc_name() -> &'static str {
         Arch::Aarch64 => "pc",
         Arch::X86_64 => "rip",
     }
+}
+
+/// What breakpoints noted up to the next stop, and that stop.
+fn hits_then_stop(rx: &mpsc::Receiver<Event>) -> (Vec<HitRecord>, StopInfo) {
+    let mut noted = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("a stop") {
+            Event::Hits { hits, .. } => noted.extend(hits),
+            Event::Stopped { stop, .. } => return (noted, stop),
+            other => panic!("expected a stop, got {other:?}"),
+        }
+    }
+}
+
+/// What breakpoints noted within `wait`.
+fn hits_for(rx: &mpsc::Receiver<Event>, wait: Duration) -> Vec<HitRecord> {
+    let until = Instant::now() + wait;
+    let mut noted = Vec::new();
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(Event::Hits { hits, .. }) => noted.extend(hits),
+            Ok(other) => panic!("expected what breakpoints noted, got {other:?}"),
+            Err(_) => break,
+        }
+    }
+    noted
+}
+
+/// A program that calls `work` without end, with a number that goes from
+/// 0 to 9 and one of four names, and counts the calls itself.
+const WORK: &str = "
+    volatile long calls;
+    __attribute__((noinline)) int work(int n, const char *name) {
+        __sync_fetch_and_add(&calls, 1);
+        volatile char first = name[0];
+        (void)first;
+        return n * 2;
+    }
+    static const char *names[] = {\"alpha\", \"beta\", \"gamma\", \"delta\"};
+    int main(void) {
+        volatile int sum = 0;
+        for (int i = 0;; i = (i + 1) % 10) sum += work(i, names[i % 4]);
+    }
+";
+const NAMES: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
+
+#[test]
+fn a_breakpoint_with_a_condition_stops_only_when_it_holds() {
+    let Some((target, at)) = compiled("rule", WORK) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let work = at("work");
+    let rule = |condition: &str, capture: &[&str]| BreakRule {
+        condition: condition.into(),
+        capture: capture.iter().map(|c| c.to_string()).collect(),
+        ..BreakRule::default()
+    };
+
+    // What is wrong with a rule is told when it is set, and nothing is.
+    for (wrong, why) in [
+        (rule("arg0 ==", &[]), "still to come"),
+        (rule("str(arg1)", &[]), "comes to a text"),
+        (rule("", &["nosuch"]), "not known"),
+        (
+            BreakRule {
+                returns: true,
+                ..BreakRule::default()
+            },
+            "logs",
+        ),
+    ] {
+        match session.set_rule(work, wrong) {
+            Err(Error::BadRequest(told)) => assert!(told.contains(why), "{told}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(session.breakpoints().unwrap().is_empty());
+
+    // Of ten calls one is stopped at, and what was asked for is noted.
+    let seventh = rule("arg0 == 7", &["arg0", "str(arg1)", "arg0 * 2 + 1"]);
+    let set = session.set_rule(work, seventh.clone()).unwrap();
+    assert_eq!(set.len(), 1);
+    assert_eq!(
+        (set[0].addr, &set[0].rule, set[0].hits),
+        (work, &seventh, 0)
+    );
+    for round in 1..=3 {
+        session.cont().unwrap();
+        let (noted, stop) = hits_then_stop(&rx);
+        assert_eq!((stop.reason, stop.pc), (StopReason::Breakpoint, work));
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        let hit = &noted[0];
+        assert_eq!(
+            (hit.addr, hit.tid, hit.count, hit.ret, hit.last),
+            (work, pid, round, None, false)
+        );
+        assert_eq!(hit.values[0].value, 7);
+        assert_eq!(hit.values[1].text.as_deref(), Some("delta"));
+        assert_eq!(hit.values[2].value, 15);
+    }
+    assert_eq!(session.breakpoint_details().unwrap()[0].hits, 3);
+
+    // A new rule in the old one's place counts from nothing. This one
+    // goes by a text the function is handed.
+    let named = rule("str(arg1) contains \"amm\" && arg0 > 5", &["arg0"]);
+    session.set_rule(work, named).unwrap();
+    session.cont().unwrap();
+    let (noted, _) = hits_then_stop(&rx);
+    assert_eq!((noted[0].count, noted[0].values[0].value), (1, 6));
+
+    // Two arrivals that count are let by, two are stopped at, and with
+    // the second of those the breakpoint is gone.
+    let few = BreakRule {
+        skip: 2,
+        limit: 2,
+        ..rule("arg0 == 3", &[])
+    };
+    session.set_rule(work, few).unwrap();
+    for (count, last) in [(3, false), (4, true)] {
+        session.cont().unwrap();
+        let (noted, stop) = hits_then_stop(&rx);
+        assert_eq!(stop.pc, work);
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        assert_eq!((noted[0].count, noted[0].last), (count, last));
+        assert!(noted[0].values.is_empty());
+    }
+    assert!(session.breakpoints().unwrap().is_empty());
+    session.cont().unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // A condition that cannot be worked out stops nothing, and says so
+    // when asked. Set while the target runs.
+    session.set_rule(work, rule("[0x10] == 1", &[])).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    let details = session.breakpoint_details().unwrap();
+    assert_eq!(details[0].hits, 0);
+    assert!(details[0].failed > 0);
+    assert_eq!(
+        details[0].failure.as_deref(),
+        Some("cannot read memory at 0x10")
+    );
+    // The program has not suffered from any of it.
+    assert!(session.remove_breakpoint(work).unwrap().is_empty());
+    session.detach().unwrap();
+}
+
+#[test]
+fn a_breakpoint_that_logs_notes_calls_and_what_they_return_without_stopping() {
+    let Some((target, at)) = compiled("log", WORK) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let (work, main, calls) = (at("work"), at("main"), at("calls"));
+    let counted = || {
+        let word = read_memory(pid, calls, 8).unwrap();
+        u64::from_le_bytes(word.try_into().unwrap())
+    };
+
+    let before = counted();
+    let rule = BreakRule {
+        log: true,
+        returns: true,
+        capture: vec!["arg0".into(), "str(arg1)".into(), "caller".into()],
+        ..BreakRule::default()
+    };
+    session.set_rule(work, rule).unwrap();
+    session.cont().unwrap();
+    let mut noted = hits_for(&rx, Duration::from_millis(400));
+    session.interrupt().unwrap();
+    noted.extend(hits_for(&rx, Duration::from_millis(100)));
+    let made = counted() - before;
+
+    let calls: Vec<&HitRecord> = noted.iter().filter(|h| h.ret.is_none()).collect();
+    assert!(calls.len() > 20, "only {} calls", calls.len());
+    // None was missed: the program counted as many as were noted, give
+    // or take the one it was in when it was stopped.
+    assert!(
+        (calls.len() as i64 - made as i64).abs() <= 1,
+        "{} noted, {made} made",
+        calls.len()
+    );
+    for (nth, call) in calls.iter().enumerate() {
+        assert_eq!((call.addr, call.tid), (work, pid));
+        assert_eq!(call.count, nth as u64 + 1);
+        let n = call.values[0].value;
+        assert!(n < 10, "{call:?}");
+        assert_eq!(call.values[1].text.as_deref(), Some(NAMES[n as usize % 4]));
+        // Called from `main`, just past the call.
+        let caller = call.values[2].value;
+        assert!((main..main + 256).contains(&caller), "{caller:#x}");
+    }
+    // Each call but the one under way has returned, with twice its
+    // number, before the next was made.
+    let all_but_last = &noted[..noted.len() - noted.len() % 2];
+    for pair in all_but_last.chunks(2) {
+        let (call, back) = (&pair[0], &pair[1]);
+        assert_eq!(call.ret, None, "{pair:?}");
+        assert_eq!(back.count, call.count);
+        assert_eq!(back.ret, Some(call.values[0].value * 2), "{pair:?}");
+        assert!(back.values.is_empty());
+    }
+    assert_eq!(
+        session.breakpoint_details().unwrap()[0].hits,
+        calls.len() as u64
+    );
+
+    // With a condition only what it holds for is noted, and without
+    // `returns` no returns are.
+    let even = BreakRule {
+        log: true,
+        condition: "arg0 % 2 == 0".into(),
+        capture: vec!["arg0".into()],
+        ..BreakRule::default()
+    };
+    session.set_rule(work, even).unwrap();
+    session.cont().unwrap();
+    let noted = hits_for(&rx, Duration::from_millis(300));
+    assert!(noted.len() > 10);
+    assert!(
+        noted
+            .iter()
+            .all(|h| h.ret.is_none() && h.values[0].value % 2 == 0),
+        "{noted:?}"
+    );
+    // Removed, it notes no more, and the program runs on as it did.
+    session.remove_breakpoint(work).unwrap();
+    let _ = hits_for(&rx, Duration::from_millis(100));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    let then = counted();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(counted() > then);
+    session.detach().unwrap();
+}
+
+#[test]
+fn the_returns_of_calls_within_calls_are_told_apart() {
+    // Every call of `fact` but the outermost comes back to the same
+    // place inside `fact`, each a frame further up the stack.
+    let source = "
+        __attribute__((noinline)) int fact(int n) {
+            if (n <= 1) return 1;
+            volatile int below = fact(n - 1);
+            return below * n;
+        }
+        int main(void) { volatile int sum = 0; for (;;) sum += fact(5); }
+    ";
+    let Some((target, at)) = compiled("fact", source) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let rule = BreakRule {
+        log: true,
+        returns: true,
+        capture: vec!["arg0".into()],
+        ..BreakRule::default()
+    };
+    session.set_rule(at("fact"), rule).unwrap();
+    session.cont().unwrap();
+    let noted = hits_for(&rx, Duration::from_millis(400));
+    session.interrupt().unwrap();
+
+    let factorial = |n: u64| (1..=n).product::<u64>();
+    let mut returned = 0;
+    for back in noted.iter().filter(|h| h.ret.is_some()) {
+        let call = noted
+            .iter()
+            .find(|h| h.ret.is_none() && h.count == back.count)
+            .unwrap_or_else(|| panic!("a return without its call: {back:?}"));
+        let n = call.values[0].value;
+        assert!((1..=5).contains(&n), "{call:?}");
+        assert_eq!(back.ret, Some(factorial(n)), "fact({n})");
+        returned += 1;
+    }
+    assert!(returned > 20, "only {returned} returns");
+    // In the order they happened: five calls down, five returns up.
+    let first = noted
+        .iter()
+        .position(|h| h.ret.is_none() && h.values[0].value == 5)
+        .expect("an outermost call");
+    let round: Vec<(Option<u64>, Option<u64>)> = noted[first..]
+        .iter()
+        .take(10)
+        .map(|h| (h.values.first().map(|v| v.value), h.ret))
+        .collect();
+    if round.len() == 10 {
+        let down = [5, 4, 3, 2, 1].map(|n| (Some(n), None));
+        let up = [1, 2, 6, 24, 120].map(|r| (None, Some(r)));
+        assert_eq!(round, [down, up].concat());
+    }
+    session.detach().unwrap();
+}
+
+#[test]
+fn no_arrival_is_missed_when_threads_reach_a_logging_breakpoint_together() {
+    let source = "
+        #include <pthread.h>
+        volatile long calls;
+        __attribute__((noinline)) long work(long n) {
+            __sync_fetch_and_add(&calls, 1);
+            volatile long twice = n * 2;
+            return twice;
+        }
+        static void *run(void *arg) {
+            volatile long sum = 0;
+            for (long i = (long)arg;; i += 4) sum += work(i);
+            return arg;
+        }
+        int main(void) {
+            pthread_t thread;
+            for (long i = 1; i < 4; i++) pthread_create(&thread, 0, run, (void *)i);
+            run(0);
+        }
+    ";
+    let Some((target, at)) = compiled("together", source) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    let (work, calls) = (at("work"), at("calls"));
+    let counted = || {
+        let word = read_memory(pid, calls, 8).unwrap();
+        u64::from_le_bytes(word.try_into().unwrap())
+    };
+
+    let before = counted();
+    let rule = BreakRule {
+        log: true,
+        returns: true,
+        capture: vec!["arg0".into(), "tid".into()],
+        ..BreakRule::default()
+    };
+    session.set_rule(work, rule).unwrap();
+    session.cont().unwrap();
+    let mut noted = hits_for(&rx, Duration::from_millis(600));
+    // The session still answers while every thread keeps arriving.
+    session.interrupt().unwrap();
+    noted.extend(hits_for(&rx, Duration::from_millis(100)));
+    let made = counted() - before;
+
+    let calls: Vec<&HitRecord> = noted.iter().filter(|h| h.ret.is_none()).collect();
+    assert!(calls.len() > 50, "only {} calls", calls.len());
+    // Each thread may be inside a call that was begun before the
+    // breakpoint was set, or that has not been counted yet.
+    assert!(
+        (calls.len() as i64 - made as i64).abs() <= 4,
+        "{} noted, {made} made",
+        calls.len()
+    );
+    let mut threads: Vec<i32> = calls.iter().map(|h| h.tid).collect();
+    threads.sort_unstable();
+    threads.dedup();
+    assert_eq!(threads.len(), 4, "{threads:?}");
+    for (nth, call) in calls.iter().enumerate() {
+        assert_eq!(call.count, nth as u64 + 1);
+        assert_eq!(call.values[1].value, call.tid as u64);
+    }
+    // Every return is of a call of the same thread, with twice what
+    // that call was handed, and no call returns twice.
+    let mut seen = std::collections::HashSet::new();
+    let mut returned = 0;
+    for back in noted.iter().filter(|h| h.ret.is_some()) {
+        let call = calls
+            .iter()
+            .find(|h| h.count == back.count)
+            .unwrap_or_else(|| panic!("a return without its call: {back:?}"));
+        assert_eq!(back.tid, call.tid);
+        assert_eq!(back.ret, Some(call.values[0].value * 2), "{call:?}");
+        assert!(seen.insert(back.count), "{back:?}");
+        returned += 1;
+    }
+    assert!(
+        calls.len() - returned <= 4,
+        "{} calls, {returned} returns",
+        calls.len()
+    );
+    session.detach().unwrap();
+}
+
+#[test]
+fn which_signals_stop_the_target_is_chosen_and_one_can_be_dropped() {
+    let mut target = Target::spawn();
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+
+    // Those that mean the program went wrong, until told otherwise.
+    assert_eq!(session.signals(None).unwrap(), [4, 6, 7, 8]);
+    for bad in [0, 5, 9, 19, 65] {
+        assert!(matches!(
+            session.signals(Some(vec![bad])),
+            Err(Error::BadRequest(_))
+        ));
+    }
+    assert_eq!(session.signals(Some(vec![15, 10, 10])).unwrap(), [10, 15]);
+    assert!(matches!(session.drop_signal(), Err(Error::BadRequest(_))));
+    session.cont().unwrap();
+
+    // The shell has no handler for this one: it would end it.
+    send_signal(pid, 10);
+    let stop = next_stop(&rx);
+    assert_eq!(
+        (stop.reason, stop.signal, stop.addr),
+        (StopReason::Signal, 10, None)
+    );
+    // Sent by the kill command, a process of its own.
+    assert!(stop.sender.is_some_and(|from| from > 0 && from != pid));
+    session.drop_signal().unwrap();
+    assert!(matches!(session.drop_signal(), Err(Error::BadRequest(_))));
+    session.cont().unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(target.0.try_wait().unwrap().is_none(), "the shell is gone");
+
+    // One that no longer stops the target goes straight to the program.
+    session.signals(Some(vec![15])).unwrap();
+    send_signal(pid, 15);
+    assert_eq!(next_stop(&rx).signal, 15);
+    session.cont().unwrap();
+    let event = rx.recv_timeout(Duration::from_secs(5)).expect("exit event");
+    assert_eq!(
+        event,
+        Event::Exited {
+            pid,
+            status: ExitStatus::Signal(15)
+        }
+    );
+    let _ = target.0.wait();
+}
+
+#[test]
+fn a_stop_for_a_fault_says_which_address_it_was_over() {
+    let source = "
+        volatile int go;
+        int main(void) {
+            while (!go) ;
+            *(volatile int *)0x1234 = 1;
+            return 0;
+        }
+    ";
+    let Some((target, at)) = compiled("fault", source) else {
+        return;
+    };
+    let pid = target.pid();
+    let (sink, rx) = events();
+    let session = Session::attach(pid, sink).expect("attach");
+    // Not stopped at unless asked: programs of some kinds raise it for
+    // their own ends all the time.
+    session.signals(Some(vec![11])).unwrap();
+    write_memory(pid, at("go"), &1i32.to_le_bytes()).unwrap();
+    session.cont().unwrap();
+    let stop = next_stop(&rx);
+    assert_eq!(
+        (stop.reason, stop.signal, stop.addr, stop.sender),
+        (StopReason::Signal, 11, Some(0x1234), None)
+    );
+    // Dropped, the thread tries the same instruction again.
+    session.drop_signal().unwrap();
+    session.cont().unwrap();
+    let again = next_stop(&rx);
+    assert_eq!(
+        (again.signal, again.addr, again.pc),
+        (11, Some(0x1234), stop.pc)
+    );
 }
 
 // A call writes its return address to the stack only on x86; an aarch64

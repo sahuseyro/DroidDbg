@@ -4,7 +4,9 @@ use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use droiddbg_proto::{Client, Command, ErrorCode, Event, ProtoError, Reply, StopReason};
+use droiddbg_proto::{
+    BreakRule, BreakpointInfo, Client, Command, ErrorCode, Event, ProtoError, Reply, StopReason,
+};
 use droiddbgd::{bind, serve, Config};
 
 fn start_daemon(name: &str) -> String {
@@ -48,6 +50,23 @@ fn remote_code<T: std::fmt::Debug>(result: Result<T, ProtoError>) -> ErrorCode {
     match result {
         Err(ProtoError::Remote { code, .. }) => code,
         other => panic!("expected a remote error, got {other:?}"),
+    }
+}
+
+/// The request for a breakpoint that stops every time it is reached.
+fn plain_breakpoint(pid: i32, addr: u64) -> Command {
+    Command::SetBreakpoint {
+        pid,
+        addr,
+        rule: BreakRule::default(),
+    }
+}
+
+/// The addresses a list of breakpoints names, and what it says of each.
+fn breakpoints_in(reply: Reply) -> (Vec<u64>, Vec<BreakpointInfo>) {
+    match reply {
+        Reply::Breakpoints { addrs, details } => (addrs, details),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -786,25 +805,21 @@ fn code_view_and_breakpoints_over_the_wire() {
         len: 8,
     };
     let code = client.call(read_exit.clone(), &[]).unwrap().payload;
-    assert_eq!(
-        client
-            .call(Command::SetBreakpoint { pid, addr: exit }, &[])
-            .unwrap()
-            .msg,
-        Reply::Breakpoints { addrs: vec![exit] }
-    );
+    let set = client.call(plain_breakpoint(pid, exit), &[]).unwrap().msg;
+    assert_eq!(breakpoints_in(set).0, vec![exit]);
     client.call(Command::Continue { pid }, &[]).unwrap();
     assert_eq!(client.call(read_exit, &[]).unwrap().payload, code);
     assert_eq!(client.call(disasm_exit, &[]).unwrap(), before);
-    assert_eq!(
-        client.call(Command::Breakpoints { pid }, &[]).unwrap().msg,
-        Reply::Breakpoints { addrs: vec![exit] }
-    );
+    // One that just stops has no rule, and has not been reached.
+    let (addrs, details) =
+        breakpoints_in(client.call(Command::Breakpoints { pid }, &[]).unwrap().msg);
+    assert_eq!(addrs, vec![exit]);
+    assert_eq!(details.len(), 1);
+    assert!(details[0].rule.is_plain());
+    assert_eq!((details[0].addr, details[0].hits), (exit, 0));
 
     // A breakpoint the loop does reach stops it and says so.
-    client
-        .call(Command::SetBreakpoint { pid, addr: pc }, &[])
-        .unwrap();
+    client.call(plain_breakpoint(pid, pc), &[]).unwrap();
     match client.wait_event().unwrap() {
         Event::Stopped { stop, .. } => {
             assert_eq!((stop.reason, stop.pc), (StopReason::Breakpoint, pc));
@@ -843,6 +858,183 @@ fn code_view_and_breakpoints_over_the_wire() {
         remote_code(client.call(Command::RunTo { pid, addr: 0x10 }, &[])),
         ErrorCode::MemoryFault
     );
+}
+
+#[test]
+fn rules_notes_and_signals_over_the_wire() {
+    let mut client = Client::connect(&start_daemon("rules")).unwrap();
+    let target = Target::spawn();
+    let pid = target.pid();
+    client.call(Command::Attach { pid }, &[]).unwrap();
+    let registers = |client: &mut Client| match client
+        .call(Command::Regs { pid, tid: pid }, &[])
+        .unwrap()
+        .msg
+    {
+        Reply::Regs { regs } => regs,
+        other => panic!("{other:?}"),
+    };
+    // The shell's loop comes by where it was stopped again and again.
+    let pc = registers(&mut client).pc;
+    let with_rule = |rule: BreakRule| Command::SetBreakpoint {
+        pid,
+        addr: pc,
+        rule,
+    };
+    let set = |client: &mut Client| {
+        breakpoints_in(client.call(Command::Breakpoints { pid }, &[]).unwrap().msg)
+    };
+
+    // What is wrong with a rule is said when it is given, and nothing is set.
+    let wrong = BreakRule {
+        condition: "arg0 ==".into(),
+        ..BreakRule::default()
+    };
+    match client.call(with_rule(wrong), &[]) {
+        Err(ProtoError::Remote { code, message }) => {
+            assert_eq!(code, ErrorCode::BadRequest);
+            assert!(message.contains("arg0 =="), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let returns_without_log = BreakRule {
+        returns: true,
+        ..BreakRule::default()
+    };
+    assert_eq!(
+        remote_code(client.call(with_rule(returns_without_log), &[])),
+        ErrorCode::BadRequest
+    );
+    assert!(set(&mut client).0.is_empty());
+
+    // One that only notes never stops the target. It lets two arrivals
+    // by, notes three, says of the third that it is the last, and is gone.
+    let noting = BreakRule {
+        log: true,
+        capture: vec!["pc".into(), "tid".into(), "[0]".into()],
+        skip: 2,
+        limit: 3,
+        ..BreakRule::default()
+    };
+    let (addrs, details) = breakpoints_in(client.call(with_rule(noting.clone()), &[]).unwrap().msg);
+    assert_eq!(addrs, vec![pc]);
+    assert_eq!(details[0].rule, noting);
+    client.call(Command::Continue { pid }, &[]).unwrap();
+    let mut noted = Vec::new();
+    while noted.len() < 3 {
+        match client.wait_event().unwrap() {
+            Event::Hits { pid: of, hits } => {
+                assert_eq!(of, pid);
+                noted.extend(hits);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(noted.len(), 3);
+    for (nth, hit) in noted.iter().enumerate() {
+        assert_eq!((hit.addr, hit.tid, hit.count), (pc, pid, nth as u64 + 3));
+        assert_eq!(hit.values.len(), 3);
+        assert_eq!(hit.values[0].value, pc);
+        assert_eq!(hit.values[1].value, pid as u64);
+        // There is nothing to read at address 0, and that is what is noted.
+        assert!(hit.values[2].error.is_some());
+        assert_eq!((hit.ret, hit.last), (None, nth == 2));
+    }
+    assert!(set(&mut client).0.is_empty());
+
+    // A condition that cannot be worked out lets every arrival by, and
+    // the breakpoint says how often that was and why.
+    let unreadable = BreakRule {
+        condition: "[0] == 1".into(),
+        ..BreakRule::default()
+    };
+    client.call(with_rule(unreadable), &[]).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let (_, details) = set(&mut client);
+    assert_eq!(details[0].hits, 0);
+    assert!(details[0].failed > 0);
+    assert!(details[0].failure.is_some());
+
+    // Put in its place, one whose condition holds stops the target, and
+    // what it notes of the arrival comes before the stop.
+    let holding = BreakRule {
+        condition: format!("pc == {pc:#x} && tid == {pid}"),
+        capture: vec!["sp".into()],
+        ..BreakRule::default()
+    };
+    client.call(with_rule(holding), &[]).unwrap();
+    let mut noted = Vec::new();
+    let stop = loop {
+        match client.wait_event().unwrap() {
+            Event::Hits { hits, .. } => noted.extend(hits),
+            Event::Stopped { stop, .. } => break stop,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!((stop.reason, stop.pc), (StopReason::Breakpoint, pc));
+    assert_eq!(noted.len(), 1);
+    assert_eq!((noted[0].count, noted[0].last), (1, false));
+    assert_eq!(noted[0].values[0].value, registers(&mut client).sp);
+    let (_, details) = set(&mut client);
+    assert_eq!((details[0].hits, details[0].failed), (1, 0));
+    client
+        .call(Command::RemoveBreakpoint { pid, addr: pc }, &[])
+        .unwrap();
+
+    // Which signals the target is stopped for can be asked and chosen.
+    let signals = |client: &mut Client, stop: Option<Vec<i32>>| {
+        client
+            .call(Command::Signals { pid, stop }, &[])
+            .map(|reply| {
+                let Reply::Signals { stop } = reply.msg else {
+                    panic!("not signals");
+                };
+                stop
+            })
+    };
+    assert_eq!(signals(&mut client, None).unwrap(), vec![4, 6, 7, 8]);
+    assert_eq!(
+        remote_code(signals(&mut client, Some(vec![libc::SIGKILL]))),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        signals(&mut client, Some(vec![libc::SIGUSR1])).unwrap(),
+        vec![libc::SIGUSR1]
+    );
+    // There is none to drop before the target was stopped for one.
+    assert_eq!(
+        remote_code(client.call(Command::DropSignal { pid }, &[])),
+        ErrorCode::BadRequest
+    );
+    client.call(Command::Continue { pid }, &[]).unwrap();
+    // SAFETY: kill has no preconditions.
+    unsafe { libc::kill(pid, libc::SIGUSR1) };
+    let stop = match client.wait_event().unwrap() {
+        Event::Stopped { stop, .. } => stop,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        (stop.reason, stop.signal),
+        (StopReason::Signal, libc::SIGUSR1)
+    );
+    // It says who sent it, which was this very process.
+    assert_eq!(stop.sender, Some(std::process::id() as i32));
+    assert_eq!(stop.addr, None);
+
+    // Left to reach the shell the signal would end it. Dropped, it never
+    // does, and the shell runs on.
+    assert_eq!(
+        client.call(Command::DropSignal { pid }, &[]).unwrap().msg,
+        Reply::Done {}
+    );
+    client.call(Command::Continue { pid }, &[]).unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert!(matches!(
+        client.call(Command::Threads { pid }, &[]).unwrap().msg,
+        Reply::Threads { .. }
+    ));
+    assert!(client.take_events().is_empty());
+    client.call(Command::Detach { pid }, &[]).unwrap();
 }
 
 #[test]

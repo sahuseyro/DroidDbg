@@ -146,9 +146,11 @@ next to `method`. Addresses are plain JSON numbers (unsigned 64-bit).
 | `step_over` | `pid`, `tid` | | `stopped`, or `done` when a call was entered |
 | `step_out` | `pid`, `tid` | | `done` |
 | `run_to` | `pid`, `tid`, `addr` | | `done` |
-| `set_breakpoint` | `pid`, `addr` | | `breakpoints` |
+| `set_breakpoint` | `pid`, `addr`, `rule` (none: it stops every time) | | `breakpoints` |
 | `remove_breakpoint` | `pid`, `addr` | | `breakpoints` |
-| `breakpoints` | `pid` | | `breakpoints` |
+| `breakpoints` | `pid` | | `breakpoints`: `addrs`, and `details` with what there is to say of each |
+| `signals` | `pid`, `stop` (left out to only ask) | | `signals`: `stop`, the signals the target is stopped for |
+| `drop_signal` | `pid` | | `done` |
 | `set_watchpoint` | `pid`, `addr`, `len` (1, 2, 4 or 8), `access` (`write`) | | `watchpoints` |
 | `remove_watchpoint` | `pid`, `addr` | | `watchpoints` |
 | `watchpoints` | `pid` | | `watchpoints` |
@@ -224,6 +226,108 @@ file name the call was given, when it takes one. `args` holds as many
 arguments as the call takes, or six when the daemon does not know the call.
 A traced program runs noticeably slower; turn the log off to get the speed
 back.
+
+## Breakpoints with a rule
+
+`set_breakpoint` takes a `rule` that says what the breakpoint makes of a
+thread arriving at it. Every part of it can be left out, and a breakpoint
+with none stops the target every time, as before there were rules:
+
+```json
+{"id": 9, "method": "set_breakpoint", "pid": 1234, "addr": 523986010112,
+ "rule": {"condition": "str(arg1) endswith \".json\"", "log": true,
+          "capture": ["arg0", "str(arg1)", "caller"], "returns": true,
+          "skip": 0, "limit": 100}}
+```
+
+| Part | Meaning |
+| --- | --- |
+| `condition` | An expression. Only the arrivals for which it holds count; the others are let by as if there were no breakpoint |
+| `skip` | So many of the arrivals that count are let by first |
+| `limit` | After so many arrivals that were stopped for or noted, the breakpoint removes itself; 0 for no limit |
+| `log` | The arrival is noted and the target runs on, instead of being stopped |
+| `capture` | Up to 16 expressions, worked out at each arrival that is stopped for or noted |
+| `returns` | With `log`, on the first instruction of a function: what the function returns is noted as well |
+
+Setting a breakpoint where there is one replaces its rule and starts its
+count again. A rule that cannot be read fails with `bad_request` and a
+message that says what is wrong with it, and nothing is set.
+
+What a breakpoint with a rule notes arrives in `hits` events, batched like
+system calls, and always ahead of the `stopped` event of the arrival they
+belong to:
+
+```json
+{"event": "hits", "pid": 1234, "hits": [
+  {"addr": 523986010112, "tid": 1240, "count": 3,
+   "values": [{"value": 3}, {"value": 518979584, "text": "cfg/a.json"},
+              {"value": 523986127300}]},
+  {"addr": 523986010112, "tid": 1240, "count": 3, "ret": 1}]}
+```
+
+`count` is which of the arrivals that count this one is. `values` holds
+one entry for each expression in `capture`: its `value`, for a text the
+address the text is at and the `text` itself, or the `error` that kept it
+from being worked out. A record with `ret` is the return of the call that
+was noted under the same `count`, with what the function returned; it has
+no `values`. `last` marks the arrival after which the breakpoint removed
+itself. A breakpoint without a rule sends none of this, so a client that
+never sets a rule never sees a `hits` event.
+
+`breakpoints` replies carry `details` beside `addrs`: for each breakpoint
+its `addr`, its `rule`, `hits` (the arrivals that counted so far), and,
+when its condition could not be worked out for some arrivals, how many in
+`failed` and why the last time in `failure`. Such an arrival is let by: a
+condition that reads through a null pointer must not stop the program.
+
+An expression is worked out against the thread that arrived:
+
+- Numbers, decimal or `0x` hexadecimal, and texts in double quotes, with
+  `\n`, `\t`, `\0`, `\"` and `\\`.
+- Registers by the names `regs` gives them; on arm64 also `w0` to `w30`
+  for the low halves, `lr` and `fp`. `pc` and `sp` work everywhere.
+- `arg0` to `arg15`, the arguments of the function whose first instruction
+  the thread stands on, from the registers and then the stack as the
+  platform's calling convention has them; `ret`, the register a function
+  returns its value in; `caller`, the address it returns to; `tid`.
+- Memory: `[e]` is the pointer-sized word at address `e`, and `u8[e]`,
+  `u16[e]`, `u32[e]`, `u64[e]`, `i8[e]`, `i16[e]`, `i32[e]`, `i64[e]` read
+  that width, the `i` ones with their sign. `str(e)` is the zero-terminated
+  text at `e` (at most 256 bytes) and `wstr(e)` the UTF-16 one.
+- `u8(e)` to `i64(e)` cut a value down to that width.
+- From what binds loosest: `||`, `&&`, the comparisons `==` `!=` `<` `<=`
+  `>` `>=` (of numbers as signed 64-bit, and not chained), `|`, `^`, `&`,
+  `<<` `>>`, `+` `-`, `*` `/` `%`, and the unary `!` `-` `~`. Texts are
+  compared with `==`, `!=`, `contains`, `startswith` and `endswith`.
+
+Every arrival that is looked at stops all threads of the target for the
+moment it takes, which grows with their number: about two milliseconds
+for a process with a hundred threads, and as much again where a noted
+call returns. A rule on code that runs thousands of times a second
+therefore slows the target a great deal.
+
+## Signals
+
+`signals` replies with the signals the target is stopped for, after
+setting them to `stop` if that is given: a list of signal numbers, which
+may be empty. A signal that is not in it goes straight to the program.
+A new session stops for `SIGILL`, `SIGABRT`, `SIGBUS` and `SIGFPE`.
+`SIGTRAP`, `SIGKILL` and `SIGSTOP` cannot be chosen.
+
+A stop for a signal says what the signal was over: `addr` is the address
+of a fault (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGSYS` raised by
+the kernel), and `sender` the process that sent one with `kill`:
+
+```json
+{"event": "stopped", "pid": 1234, "stop": {"tid": 1240, "reason": "signal",
+ "signal": 11, "pc": 523986010112, "addr": 16}}
+```
+
+The program has not been given the signal at that point; it is when the
+thread next runs. `drop_signal` forgets it instead, so that the thread goes
+on as if the signal had not been raised. It fails with `bad_request` when
+the target is not stopped for a signal that is still to be handed over,
+and a connection that may not write is refused it.
 
 ## Code
 
@@ -354,7 +458,10 @@ Events have no `id` and can arrive at any time once a session is attached:
 ```
 
 A client must be ready to receive events between sending a request and
-reading its response.
+reading its response. `syscalls` and `hits` events are described with what
+turns them on; a client that asks for neither gets neither. A client
+should pass over an event it does not know, so that a newer daemon can
+say more.
 
 ## Debug sessions
 
@@ -444,8 +551,8 @@ reading its response.
 - Stop reasons: `interrupt` (requested), `trap` (step finished or trap
   instruction), `breakpoint`, `watchpoint`, `signal` (a signal is pending
   and is delivered on resume).
-- Only `SIGILL`, `SIGABRT`, `SIGBUS` and `SIGFPE` stop the target. Other
-  signals are passed through, because Android runtimes use `SIGSEGV` and the
-  real-time signals internally.
+- Unless `signals` chose others, only `SIGILL`, `SIGABRT`, `SIGBUS` and
+  `SIGFPE` stop the target. Other signals are passed through, because
+  Android runtimes use `SIGSEGV` and the real-time signals internally.
 - Sessions belong to the connection. When the client disconnects, the
   daemon detaches and the target keeps running.

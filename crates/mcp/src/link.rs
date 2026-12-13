@@ -9,15 +9,15 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command as Process, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use droiddbg_proto::secure::{secure, Key, SecureReader, SecureWriter, Side};
 use droiddbg_proto::{
-    read_frame, socket_addr, write_frame, Command, Event, ExitStatus, Frame, Reply, Request,
-    ServerMessage, StopInfo, SyscallRecord,
+    read_frame, socket_addr, write_frame, BreakRule, Command, ErrorCode, ErrorInfo, Event,
+    ExitStatus, Frame, HitRecord, Reply, Request, Response, ServerMessage, StopInfo, SyscallRecord,
 };
 
 /// How to reach a daemon.
@@ -113,12 +113,54 @@ pub struct Target {
     pub calls: VecDeque<SyscallRecord>,
     /// How many were thrown away because nobody asked for them in time.
     pub calls_dropped: u64,
+    /// What breakpoints noted and has not been shown yet, oldest first.
+    pub hits: VecDeque<HitRecord>,
+    /// How many of those were thrown away, for the same reason.
+    pub hits_dropped: u64,
+    /// The rule of each breakpoint that has one, by its address: what the
+    /// values it notes are called.
+    pub rules: HashMap<u64, BreakRule>,
     /// Whether the values of the search under way are floating point.
     pub float_search: bool,
 }
 
-/// The most system calls kept for a target between two looks at its log.
+/// The most system calls kept for a target between two looks at its log,
+/// and the most of what its breakpoints noted.
 const CALLS_KEPT: usize = 20_000;
+
+/// What a request is answered with when the daemon's answer is one this
+/// version does not know.
+const NOT_KNOWN: &str = "the debugger on the device answered with something this server does \
+     not know: it is newer than this server, which is to be updated to the same version";
+
+/// Hands on what the daemon sends until its stream ends. A message this
+/// version does not know is passed over, so that a newer daemon can say
+/// more than this one understands; one that answers a request is answered
+/// with that, so that nothing waits for it for ever.
+fn pass_on(mut reader: impl Read, tx: Sender<Frame<ServerMessage>>) {
+    while let Ok(frame) = read_frame::<_, serde_json::Value>(&mut reader) {
+        let id = frame.msg.get("id").and_then(serde_json::Value::as_u64);
+        let msg = match (serde_json::from_value(frame.msg), id) {
+            (Ok(msg), _) => msg,
+            (Err(_), Some(id)) => ServerMessage::Response(Response {
+                id,
+                result: None,
+                error: Some(ErrorInfo {
+                    code: ErrorCode::Internal,
+                    message: NOT_KNOWN.to_string(),
+                }),
+            }),
+            (Err(_), None) => continue,
+        };
+        let frame = Frame {
+            msg,
+            payload: frame.payload,
+        };
+        if tx.send(frame).is_err() {
+            break;
+        }
+    }
+}
 
 pub struct Link {
     writer: Box<dyn Write + Send>,
@@ -162,14 +204,7 @@ impl Link {
                 }
             };
         let (tx, incoming) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = reader;
-            while let Ok(frame) = read_frame::<_, ServerMessage>(&mut reader) {
-                if tx.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
+        thread::spawn(move || pass_on(reader, tx));
         Ok(Link {
             writer,
             incoming,
@@ -189,14 +224,7 @@ impl Link {
         };
         let (reader, writer) = remote.take(Duration::ZERO)?;
         let (tx, incoming) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = reader;
-            while let Ok(frame) = read_frame::<_, ServerMessage>(&mut reader) {
-                if tx.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
+        thread::spawn(move || pass_on(reader, tx));
         Some(Link {
             writer: Box::new(writer),
             incoming,
@@ -254,6 +282,14 @@ impl Link {
                 while target.calls.len() > CALLS_KEPT {
                     target.calls.pop_front();
                     target.calls_dropped += 1;
+                }
+            }
+            Event::Hits { pid, hits } => {
+                let target = self.targets.entry(pid).or_default();
+                target.hits.extend(hits);
+                while target.hits.len() > CALLS_KEPT {
+                    target.hits.pop_front();
+                    target.hits_dropped += 1;
                 }
             }
         }

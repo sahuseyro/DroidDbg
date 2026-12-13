@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use droiddbg_proto::{
     guard::{kept, KEPT_PACKAGES},
-    CodeMode, Command, ExitStatus, Instruction, MapRegion, Patch, RefKind, Refers, Reply,
-    ScanFilter, StopInfo, StopReason, SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess,
+    signal, BreakRule, BreakpointInfo, Captured, CodeMode, Command, ExitStatus, HitRecord,
+    Instruction, MapRegion, Patch, RefKind, Refers, Reply, ScanFilter, StopInfo, StopReason,
+    SymbolRef, SymbolType, SyscallRecord, ValueKind, WatchAccess, MAX_CAPTURES,
 };
 use serde_json::{json, Value};
 
@@ -45,7 +46,7 @@ impl Default for Guard {
 }
 
 /// The tools that change the program being looked at.
-const WRITE_TOOLS: &[&str] = &["write_memory", "set_register"];
+const WRITE_TOOLS: &[&str] = &["write_memory", "set_register", "drop_signal"];
 
 pub struct Server {
     transport: Transport,
@@ -74,6 +75,8 @@ const TID: (&str, &str, &str, bool) = (
 );
 const ADDRESS: &str =
     "Address as hex (\"0x7b2c4d1000\"), a function name, optionally with an offset (\"malloc+0x10\"), or a place in a file as the tools print it (\"libgame.so+0x2010\"), which stays right when the program is started again";
+const CONDITION: &str =
+    "Count only the arrivals for which this holds, for example \"arg0 == 3\", \"x2 > 0x100 && tid == 4711\" or \"str(arg1) contains \\\"config\\\"\". An expression is worked out against the thread that arrived, from: registers by the names the registers tool shows (also w0 to w30 for the low halves, lr, fp); arg0 to arg15, the arguments of the function whose first instruction the breakpoint is on; ret, the register a function returns its value in; caller, the address the function returns to; tid; numbers, decimal or 0x hex; memory, as [address] for a pointer-sized word or u8[address], u16[..], u32[..], u64[..], i8[..], i16[..], i32[..], i64[..] for that width; str(address), the C text there, and wstr(address) for UTF-16; u8(value) to i64(value) to cut a value to that width; the operators + - * / % & | ^ << >> ~ ! == != < <= > >= && ||, comparing as signed 64-bit numbers; and for texts == != contains startswith endswith against a text in double quotes. An arrival whose condition cannot be worked out, such as one that reads through a null pointer, is let by and counted as failed, which status shows";
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -201,13 +204,45 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "set_breakpoint",
-        about: "Stop the process whenever any thread reaches this address. Works while it runs.",
-        params: &[PID, ("address", "string", ADDRESS, true)],
+        about: "Stop the process whenever any thread reaches this address. Works while it runs. With condition it stops only when that holds. With log it does not stop at all: each arrival is noted, with the values named in capture, and the process runs on; read the notes with breakpoint_log. To follow every call of a function with its arguments and result, put it on the function with log, capture (\"arg0, arg1, str(arg2)\") and returns. Setting one where there already is one replaces it and starts its count again. Each arrival that is looked at halts every thread for a moment, a millisecond or two in an app with a hundred threads and twice that with returns, so a condition or a log on code that runs thousands of times a second slows the app down a great deal: prefer a place that is reached less often, or end it with limit.",
+        params: &[
+            PID,
+            ("address", "string", ADDRESS, true),
+            ("condition", "string", CONDITION, false),
+            ("log", "boolean", "Note each arrival that counts and let the process run on, instead of stopping it", false),
+            ("capture", "string", "What to note of each arrival that counts: up to 16 expressions as in condition, separated by commas, for example \"arg0, str(arg1), u32[arg2+8], caller\". Shown by breakpoint_log, and with the stop when the breakpoint stops", false),
+            ("returns", "boolean", "With log, on the first instruction of a function: also note what each noted call returns", false),
+            ("skip", "integer", "Let this many arrivals that count go by before the first one that stops or is noted", false),
+            ("limit", "integer", "Remove the breakpoint by itself once it has stopped or noted this many times", false),
+        ],
     },
     Tool {
         name: "remove_breakpoint",
         about: "Remove a breakpoint.",
         params: &[PID, ("address", "string", ADDRESS, true)],
+    },
+    Tool {
+        name: "breakpoint_log",
+        about: "Show what breakpoints set with log or capture have noted since the last look, oldest first: the thread, the breakpoint, which arrival it was, the captured values, and, where returns was asked for, a second line with what the call returned.",
+        params: &[
+            PID,
+            ("wait_ms", "integer", "Collect for this long before answering, default 300", false),
+            ("max", "integer", "Most lines to show, default 100; the newest are kept", false),
+            ("filter", "string", "Only lines that contain this, such as a thread id, a function name or part of a captured text", false),
+        ],
+    },
+    Tool {
+        name: "signals",
+        about: "Show or choose the signals an attached process is stopped for, before the program gets them. Any other signal goes straight to the program. From the start these are SIGILL, SIGABRT, SIGBUS and SIGFPE. SIGSEGV is left out because an Android app's runtime raises and handles it itself all the time; add it to catch a crash in native code where it happens, and resume from the stops that are not the crash. A stop for a signal says what the signal was over: the address a fault was at, or the process that sent it.",
+        params: &[
+            PID,
+            ("stop", "string", "The signals to stop for, by name or number, separated by commas: \"SIGSEGV, SIGABRT\". With + or - before each, they are added to or taken from those chosen now: \"+SIGSEGV\". \"none\" for none, \"default\" for the first choice. Left out, the choice is only shown", false),
+        ],
+    },
+    Tool {
+        name: "drop_signal",
+        about: "After a stop for a signal: forget that signal, so that the program never gets it and goes on, when resumed or stepped, as if it had not been raised. Without this, resume hands the signal to the program, which a crash then ends. A fault that is dropped happens again at once unless what caused it was put right first, for instance by moving pc past the instruction.",
+        params: &[PID],
     },
     Tool {
         name: "set_watchpoint",
@@ -458,8 +493,184 @@ fn reason_text(stop: &StopInfo) -> String {
             Some(addr) => format!("watchpoint on {} was accessed", hex(addr)),
             None => "watchpoint".into(),
         },
-        StopReason::Signal => format!("signal {}", stop.signal),
+        StopReason::Signal => match stop.addr {
+            Some(addr) => format!("{} over address {}", signal::label(stop.signal), hex(addr)),
+            None => signal::label(stop.signal),
+        },
     }
+}
+
+/// A number a breakpoint noted, the way it is most likely meant: small
+/// ones in decimal, also below zero, and the rest, addresses mostly, in
+/// hexadecimal.
+fn noted_number(value: u64) -> String {
+    match value as i64 {
+        below @ -0xffff..=-1 => below.to_string(),
+        _ if value > 0xffff => hex(value),
+        _ => value.to_string(),
+    }
+}
+
+/// The expressions in a list the assistant gave: commas and semicolons
+/// part them wherever they are not inside a text or brackets.
+fn expressions(list: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let (mut depth, mut quoted, mut escaped) = (0u32, false, false);
+    for c in list.chars() {
+        let part = parts.last_mut().expect("never empty");
+        if quoted {
+            part.push(c);
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            ',' | ';' if depth == 0 => {
+                parts.push(String::new());
+                continue;
+            }
+            '"' => quoted = true,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        part.push(c);
+    }
+    parts
+        .iter()
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// What a breakpoint does when it is reached, and how often it has been.
+fn rule_text(info: &BreakpointInfo) -> String {
+    let rule = &info.rule;
+    let times = |n: u64| format!("{n} time{}", if n == 1 { "" } else { "s" });
+    let mut parts = vec![if rule.log {
+        "notes arrivals and lets the process run on".to_string()
+    } else {
+        "stops the process".to_string()
+    }];
+    if !rule.condition.is_empty() {
+        parts.push(format!("only when {}", rule.condition));
+    }
+    if rule.skip > 0 {
+        parts.push(format!("not the first {}", times(rule.skip as u64)));
+    }
+    if rule.limit > 0 {
+        parts.push(format!("removes itself after {}", times(rule.limit as u64)));
+    }
+    if !rule.capture.is_empty() {
+        parts.push(format!("notes {}", rule.capture.join(", ")));
+    }
+    if rule.returns {
+        parts.push("notes what the call returns".to_string());
+    }
+    parts.push(if rule.condition.is_empty() {
+        format!("reached {}", times(info.hits))
+    } else {
+        format!("its condition held {}", times(info.hits))
+    });
+    if info.failed > 0 {
+        parts.push(format!(
+            "its condition could not be worked out {}, those arrivals were let by; the last \
+             time because: {}",
+            times(info.failed),
+            info.failure.as_deref().unwrap_or("unknown")
+        ));
+    }
+    parts.join("; ")
+}
+
+/// The rule the assistant gave a breakpoint: none, for one that stops
+/// every time it is reached.
+fn rule(args: &Value) -> Result<BreakRule, String> {
+    let flag = |key: &str| match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(set)) => Ok(*set),
+        Some(Value::String(set)) if set == "true" || set == "false" => Ok(set == "true"),
+        Some(_) => Err(format!("{key} must be true or false")),
+    };
+    let count = |key: &str| {
+        let given = number(args, key)?.unwrap_or(0);
+        u32::try_from(given).map_err(|_| format!("{key} is too large"))
+    };
+    let capture = match args.get("capture") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(list)) => expressions(list),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(|one| one.trim().to_string()))
+            .collect::<Option<Vec<String>>>()
+            .ok_or("capture must be a text: expressions separated by commas")?,
+        Some(_) => return Err("capture must be a text: expressions separated by commas".into()),
+    };
+    if capture.len() > MAX_CAPTURES {
+        return Err(format!(
+            "capture takes at most {MAX_CAPTURES} expressions, and this is {}",
+            capture.len()
+        ));
+    }
+    Ok(BreakRule {
+        condition: text(args, "condition").unwrap_or("").trim().to_string(),
+        skip: count("skip")?,
+        limit: count("limit")?,
+        log: flag("log")?,
+        capture,
+        returns: flag("returns")?,
+    })
+}
+
+/// Which signals a process is stopped for, said in full.
+fn stops_for(signals: &[i32]) -> String {
+    if signals.is_empty() {
+        return "No signal stops the process: each goes straight to the program.".to_string();
+    }
+    let names: Vec<String> = signals.iter().map(|&s| signal::label(s)).collect();
+    format!(
+        "Signals that stop the process before the program gets them: {}. Any other goes \
+         straight to the program.",
+        names.join(", ")
+    )
+}
+
+/// The values a breakpoint noted, each after the expression it is the
+/// value of where those are known, and with what it points at in `places`.
+fn values_text(values: &[Captured], names: &[String], places: &HashMap<u64, String>) -> String {
+    let named = names.len() == values.len();
+    let shown = values.iter().enumerate().map(|(nth, value)| {
+        let shown = match (&value.error, &value.text) {
+            (Some(error), _) => format!("<{error}>"),
+            (None, Some(text)) => format!("{text:?}"),
+            (None, None) => match places.get(&untagged(value.value)) {
+                Some(place) => format!("{} ({place})", noted_number(value.value)),
+                None => noted_number(value.value),
+            },
+        };
+        if named {
+            format!("{} = {shown}", names[nth])
+        } else {
+            shown
+        }
+    });
+    shown.collect::<Vec<_>>().join(", ")
+}
+
+/// A message from a daemon that does not know a command, put so that
+/// the assistant can tell the person what to do about it.
+fn outdated(error: String) -> String {
+    if error.contains("unknown variant") {
+        return "The debugger on the device is older than this server and does not know this \
+                yet. Ask the person to update DroidDbg on the device to the version of this \
+                server."
+            .to_string();
+    }
+    error
 }
 
 /// The width and kind of a value type such as `i32`.
@@ -588,7 +799,7 @@ fn call_text(call: &SyscallRecord) -> String {
 fn exit_text(status: ExitStatus) -> String {
     match status {
         ExitStatus::Code(code) => format!("exited with code {code}"),
-        ExitStatus::Signal(signal) => format!("was killed by signal {signal}"),
+        ExitStatus::Signal(signal) => format!("was killed by {}", signal::label(signal)),
         ExitStatus::Unknown => "exited".into(),
     }
 }
@@ -612,11 +823,13 @@ impl Server {
     /// process that has been stopped for too long with nothing asked of it,
     /// so that a forgotten session does not leave an app frozen.
     pub fn idle(&mut self) {
-        let Some(hold) = self.guard.hold else { return };
         let Some(link) = self.link.as_mut() else {
             return;
         };
+        // Whatever the hold, what the daemon sent is taken in: a log that
+        // nobody reads is kept to its newest part, not without end.
         link.listen(Duration::ZERO);
+        let Some(hold) = self.guard.hold else { return };
         let stopped: Vec<i32> = link
             .targets
             .iter()
@@ -737,6 +950,9 @@ impl Server {
             "run_to" => self.run_to(args),
             "wait_for_stop" => self.wait_for_stop(args),
             "set_breakpoint" | "remove_breakpoint" => self.breakpoint(name, args),
+            "breakpoint_log" => self.breakpoint_log(args),
+            "signals" => self.signals(args),
+            "drop_signal" => self.drop_signal(args),
             "set_watchpoint" | "remove_watchpoint" => self.watchpoint(name, args),
             "strings" => self.strings(args),
             "find_references" => self.find_references(args),
@@ -912,22 +1128,31 @@ impl Server {
                 let _ = write!(out, "\nnext instruction: {}", insn.text);
             }
         }
+        if stop.reason == StopReason::Breakpoint {
+            if let Some(noted) = self.noted_with(pid, stop)? {
+                let _ = write!(out, "\n{noted}");
+            }
+        }
+        if stop.reason == StopReason::Signal {
+            if let Some(sender) = stop.sender {
+                let from = self.sender_text(pid, sender);
+                let _ = write!(out, "\nThe signal was{from}.");
+            }
+            out.push_str(
+                "\nThe program has not been given the signal yet: resume or step hands it over, \
+                 and what the program does with it then takes its course.",
+            );
+            if self.guard.write {
+                out.push_str(" drop_signal forgets it instead.");
+            }
+        }
         if !stop.delivered.is_empty() {
-            let names = match self.ask(Command::ListProcesses {}) {
-                Ok(Reply::Processes { processes }) => processes,
-                _ => Vec::new(),
-            };
             let signals: Vec<String> = stop
                 .delivered
                 .iter()
                 .map(|s| {
-                    let from = match names.iter().find(|p| p.pid == s.sender) {
-                        _ if s.sender == 0 => " raised by the kernel".to_string(),
-                        _ if s.sender == pid => " sent by the process itself".to_string(),
-                        Some(p) => format!(" sent by process {} ({})", s.sender, p.name),
-                        None => format!(" sent by process {}", s.sender),
-                    };
-                    format!("signal {}{from}", s.signal)
+                    let from = self.sender_text(pid, s.sender);
+                    format!("{}{from}", signal::label(s.signal))
                 })
                 .collect();
             let _ = write!(
@@ -946,6 +1171,101 @@ impl Server {
             );
         }
         Ok(out)
+    }
+
+    /// Who sent a signal to `pid`, as the end of a sentence about it.
+    fn sender_text(&mut self, pid: i32, sender: i32) -> String {
+        if sender == 0 {
+            return " raised by the kernel".to_string();
+        }
+        if sender == pid {
+            return " sent by the process itself".to_string();
+        }
+        let name = match self.ask(Command::ListProcesses {}) {
+            Ok(Reply::Processes { processes }) => processes
+                .into_iter()
+                .find(|p| p.pid == sender)
+                .map(|p| p.name),
+            _ => None,
+        };
+        match name {
+            Some(name) => format!(" sent by process {sender} ({name})"),
+            None => format!(" sent by process {sender}"),
+        }
+    }
+
+    /// What the breakpoint a thread has stopped at noted of this arrival,
+    /// if it is one that counts its arrivals or notes values.
+    fn noted_with(&mut self, pid: i32, stop: &StopInfo) -> Result<Option<String>, String> {
+        let Some(target) = self.link()?.targets.get(&pid) else {
+            return Ok(None);
+        };
+        let Some(rule) = target.rules.get(&stop.pc).cloned() else {
+            return Ok(None);
+        };
+        let arrival = target
+            .hits
+            .iter()
+            .rev()
+            .find(|hit| hit.tid == stop.tid && hit.addr == stop.pc && hit.ret.is_none())
+            .cloned();
+        let Some(hit) = arrival else {
+            return Ok(None);
+        };
+        let places = self.code_places(pid, &hit.values)?;
+        let mut out = format!(
+            "This is arrival {} of those this breakpoint counts.",
+            hit.count
+        );
+        let values = values_text(&hit.values, &rule.capture, &places);
+        if !values.is_empty() {
+            let _ = write!(out, " Noted: {values}");
+        }
+        if hit.last {
+            out.push_str("\nThat was its last: the breakpoint has removed itself.");
+        }
+        Ok(Some(out))
+    }
+
+    /// What the numbers among noted values point at, where that is code
+    /// or data of a file: a caller, a function handed over. What points
+    /// into memory nobody named is left without a name.
+    fn code_places(
+        &mut self,
+        pid: i32,
+        values: &[Captured],
+    ) -> Result<HashMap<u64, String>, String> {
+        let mut addrs: Vec<u64> = values
+            .iter()
+            .filter(|v| v.text.is_none() && v.error.is_none() && v.value > 0xffff)
+            .map(|v| untagged(v.value))
+            .collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs.truncate(4096);
+        if addrs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let Reply::Names { names, images } = self.ask(Command::Symbolize {
+            pid,
+            addrs: addrs.clone(),
+        })?
+        else {
+            return Err("unexpected reply".into());
+        };
+        let mut images = images.into_iter();
+        Ok(addrs
+            .into_iter()
+            .zip(names)
+            .filter_map(|(addr, symbol)| {
+                let place = match (symbol, images.next().flatten()) {
+                    (Some(symbol), _) => symbol_label(&symbol),
+                    (None, Some(image)) => format!("{}+{:#x}", image.module, image.addr),
+                    (None, None) => return None,
+                };
+                Some((addr, place))
+            })
+            .collect())
     }
 
     /// Reports the stop or exit that has arrived for `pid`, if any.
@@ -1155,7 +1475,7 @@ impl Server {
             .and_then(|t| t.stop.as_ref())
             .map(|s| s.pc);
         let breakpoints = match self.ask(Command::Breakpoints { pid }) {
-            Ok(Reply::Breakpoints { addrs }) => addrs,
+            Ok(Reply::Breakpoints { addrs, .. }) => addrs,
             _ => Vec::new(),
         };
         let mut out = String::new();
@@ -1351,6 +1671,7 @@ impl Server {
             signal: 0,
             pc: regs.pc,
             addr: None,
+            sender: None,
             delivered: Vec::new(),
         };
         let target = self.link()?.targets.entry(pid).or_default();
@@ -1407,11 +1728,24 @@ impl Server {
         if threads.len() > 64 {
             out.push_str(" ...");
         }
-        if let Reply::Breakpoints { addrs } = self.ask(Command::Breakpoints { pid })? {
+        if let Reply::Breakpoints { addrs, details } = self.ask(Command::Breakpoints { pid })? {
             let places = self.locate(pid, &addrs)?;
             let _ = write!(out, "\n\n{} breakpoints", addrs.len());
             for (addr, place) in addrs.iter().zip(places) {
                 let _ = write!(out, "\n  {}  {}", hex(*addr), place.unwrap_or_default());
+                // A daemon from before breakpoints had rules tells of none.
+                if let Some(info) = details.iter().find(|info| info.addr == *addr) {
+                    let _ = write!(out, "\n      {}", rule_text(info));
+                }
+            }
+            self.keep_rules(pid, &details)?;
+            let unread = self.link()?.targets.get(&pid).map_or(0, |t| t.hits.len());
+            if unread > 0 {
+                let _ = write!(
+                    out,
+                    "\n  {unread} line{} noted and not read yet: see breakpoint_log",
+                    if unread == 1 { "" } else { "s" }
+                );
             }
         }
         if let Reply::Watchpoints { watchpoints } = self.ask(Command::Watchpoints { pid })? {
@@ -1423,6 +1757,10 @@ impl Server {
                 };
                 let _ = write!(out, "\n  {}  {} bytes, on {access}", hex(w.addr), w.len);
             }
+        }
+        // A daemon from before the signals could be chosen says nothing here.
+        if let Ok(Reply::Signals { stop }) = self.ask(Command::Signals { pid, stop: None }) {
+            let _ = write!(out, "\n\n{}", stops_for(&stop));
         }
         Ok(out)
     }
@@ -1734,6 +2072,7 @@ impl Server {
             signal: 0,
             pc: regs.pc,
             addr: None,
+            sender: None,
             delivered: Vec::new(),
         };
         self.link()?.targets.entry(pid).or_default().stop = Some(stop.clone());
@@ -1759,21 +2098,261 @@ impl Server {
         let pid = pid(args)?;
         let addr = self.address(pid, args.get("address"))?;
         let set = tool == "set_breakpoint";
+        let rule = if set {
+            rule(args)?
+        } else {
+            BreakRule::default()
+        };
         let cmd = if set {
-            Command::SetBreakpoint { pid, addr }
+            Command::SetBreakpoint {
+                pid,
+                addr,
+                rule: rule.clone(),
+            }
         } else {
             Command::RemoveBreakpoint { pid, addr }
         };
-        let Reply::Breakpoints { addrs } = self.ask(cmd)? else {
+        let Reply::Breakpoints { addrs, details } = self.ask(cmd)? else {
             return Err("unexpected reply".into());
         };
+        if !rule.is_plain() && details.is_empty() {
+            // A daemon from before breakpoints had rules has set one that
+            // stops every time, which is not what was asked for.
+            let _ = self.ask(Command::RemoveBreakpoint { pid, addr });
+            return Err(
+                "The debugger on the device is older than this server and knows only \
+                 breakpoints that stop every time, so no breakpoint is set at this address \
+                 now. Ask the person to update DroidDbg on the device to the version of this \
+                 server, or set the breakpoint with an address alone."
+                    .into(),
+            );
+        }
+        self.keep_rules(pid, &details)?;
         let place = self.locate(pid, &[addr])?.remove(0).unwrap_or_default();
-        Ok(format!(
+        let mut out = format!(
             "Breakpoint {} at {} {place}. {} set in total.",
             if set { "set" } else { "removed" },
             hex(addr),
             addrs.len()
-        ))
+        );
+        // In a 32-bit process an odd address says Thumb, and is not the place.
+        let info = details
+            .iter()
+            .find(|info| info.addr == addr || info.addr == addr & !1)
+            .filter(|_| set && !rule.is_plain());
+        if let Some(info) = info {
+            let _ = write!(out, "\nIt {}.", rule_text(info));
+            if rule.log {
+                out.push_str("\nRead what it notes with breakpoint_log.");
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keeps the rule of each breakpoint that has one: its notes are read
+    /// by it, also those of a breakpoint that has removed itself since.
+    fn keep_rules(&mut self, pid: i32, details: &[BreakpointInfo]) -> Result<(), String> {
+        let target = self.link()?.targets.entry(pid).or_default();
+        for info in details {
+            if info.rule.is_plain() {
+                target.rules.remove(&info.addr);
+            } else {
+                target.rules.insert(info.addr, info.rule.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn breakpoint_log(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let wait = number(args, "wait_ms")?.unwrap_or(300).min(30_000);
+        let max = number(args, "max")?.unwrap_or(100).clamp(1, 2000) as usize;
+        let filter = text(args, "filter").map(str::to_lowercase);
+        self.link()?.listen(Duration::from_millis(wait));
+        // The breakpoints as they now are: how often each was reached, and
+        // what became of the arrivals nothing could be made of.
+        let details = match self.ask(Command::Breakpoints { pid }) {
+            Ok(Reply::Breakpoints { details, .. }) => details,
+            _ => Vec::new(),
+        };
+        self.keep_rules(pid, &details)?;
+        let target = self.link()?.targets.entry(pid).or_default();
+        let dropped = std::mem::take(&mut target.hits_dropped);
+        let hits: Vec<HitRecord> = std::mem::take(&mut target.hits).into();
+        let rules = target.rules.clone();
+
+        let mut addrs: Vec<u64> = hits.iter().map(|hit| hit.addr).collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        let names: HashMap<u64, String> = match addrs.is_empty() {
+            true => HashMap::new(),
+            false => addrs
+                .iter()
+                .copied()
+                .zip(self.locate(pid, &addrs)?)
+                .map(|(addr, place)| (addr, place.unwrap_or_else(|| hex(addr))))
+                .collect(),
+        };
+        let noted: Vec<Captured> = hits
+            .iter()
+            .flat_map(|hit| {
+                let returned = hit.ret.map(|value| Captured {
+                    value,
+                    ..Captured::default()
+                });
+                hit.values.iter().cloned().chain(returned)
+            })
+            .collect();
+        let places = self.code_places(pid, &noted)?;
+
+        let lines: Vec<String> = hits
+            .iter()
+            .map(|hit| {
+                let mut line = format!("[{}] {} #{}", hit.tid, names[&hit.addr], hit.count);
+                if let Some(ret) = hit.ret {
+                    let returned = Captured {
+                        value: ret,
+                        ..Captured::default()
+                    };
+                    let _ = write!(line, " returned {}", values_text(&[returned], &[], &places));
+                } else if !hit.values.is_empty() {
+                    let names = rules.get(&hit.addr).map_or(&[][..], |r| &r.capture[..]);
+                    let _ = write!(line, ": {}", values_text(&hit.values, names, &places));
+                }
+                if hit.last {
+                    line.push_str("  (its last: the breakpoint has removed itself)");
+                }
+                line
+            })
+            .filter(|line| {
+                filter
+                    .as_ref()
+                    .map_or(true, |f| line.to_lowercase().contains(f))
+            })
+            .collect();
+        let skipped = lines.len().saturating_sub(max);
+        let mut out = format!(
+            "{} line{} noted",
+            lines.len(),
+            if lines.len() == 1 { "" } else { "s" }
+        );
+        if skipped > 0 {
+            let _ = write!(out, ", the last {max} shown");
+        }
+        if dropped > 0 {
+            let _ = write!(out, " ({dropped} older ones were not kept)");
+        }
+        out.push('\n');
+        for line in &lines[skipped..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        let noting: Vec<&BreakpointInfo> = details
+            .iter()
+            .filter(|info| !info.rule.is_plain())
+            .collect();
+        if lines.is_empty() {
+            match (noting.is_empty(), self.frozen_note(pid)) {
+                (true, _) => out.push_str(
+                    "(none: no breakpoint that notes anything is set; see set_breakpoint with log)\n",
+                ),
+                (false, "") => out.push_str(
+                    "(none: the process may be stopped, or the breakpoints were not reached, or their conditions did not hold)\n",
+                ),
+                (false, note) => {
+                    let _ = writeln!(out, "(none) {note}");
+                }
+            }
+        }
+        for info in noting {
+            let _ = write!(out, "\n{}  {}", hex(info.addr), rule_text(info));
+        }
+        // A stop or an exit that came in meanwhile is worth knowing about.
+        if let Some(text) = self.report(pid)? {
+            let _ = write!(out, "\n\n{text}");
+        }
+        Ok(out)
+    }
+
+    fn signals(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        let now = |server: &mut Self, stop: Option<Vec<i32>>| match server
+            .ask(Command::Signals { pid, stop })
+            .map_err(outdated)?
+        {
+            Reply::Signals { stop } => Ok(stop),
+            _ => Err("unexpected reply".to_string()),
+        };
+        let Some(given) = text(args, "stop") else {
+            return Ok(stops_for(&now(self, None)?));
+        };
+        let chosen = match given.trim().to_lowercase().as_str() {
+            "none" => Vec::new(),
+            "default" => signal::STOPPED_ON.to_vec(),
+            _ => {
+                let items: Vec<&str> = given
+                    .split([',', ';', ' '])
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .collect();
+                let changes = items
+                    .iter()
+                    .filter(|item| item.starts_with(['+', '-']))
+                    .count();
+                if changes != 0 && changes != items.len() {
+                    return Err(
+                        "stop either names the signals to stop for, or changes those chosen now \
+                         with + or - before every name; not both at once"
+                            .into(),
+                    );
+                }
+                let mut chosen = match changes {
+                    0 => Vec::new(),
+                    _ => now(self, None)?,
+                };
+                for item in items {
+                    let name = item.trim_start_matches(['+', '-']);
+                    let number = signal::number(name).ok_or_else(|| {
+                        format!(
+                            "{name} is not a signal; give a name such as SIGSEGV, or its number"
+                        )
+                    })?;
+                    chosen.retain(|&s| s != number);
+                    if !item.starts_with('-') {
+                        chosen.push(number);
+                    }
+                }
+                chosen
+            }
+        };
+        Ok(stops_for(&now(self, Some(chosen))?))
+    }
+
+    fn drop_signal(&mut self, args: &Value) -> Outcome {
+        let pid = pid(args)?;
+        self.ask(Command::DropSignal { pid }).map_err(outdated)?;
+        // The thread stands where it stood, with nothing to be given.
+        let dropped = self
+            .link()?
+            .targets
+            .get_mut(&pid)
+            .and_then(|t| t.stop.as_mut())
+            .filter(|stop| stop.reason == StopReason::Signal)
+            .map(|stop| {
+                let was = (signal::label(stop.signal), stop.tid);
+                stop.reason = StopReason::Interrupt;
+                stop.signal = 0;
+                stop.addr = None;
+                stop.sender = None;
+                was
+            });
+        Ok(match dropped {
+            Some((signal, tid)) => format!(
+                "{signal} is forgotten: thread {tid} goes on without it when the process is \
+                 resumed or stepped."
+            ),
+            None => "The signal is forgotten: its thread goes on without it.".to_string(),
+        })
     }
 
     fn watchpoint(&mut self, tool: &str, args: &Value) -> Outcome {
@@ -2257,6 +2836,95 @@ mod tests {
         assert_eq!(label(4, 0x7200_2010), "libgame.so+0x2010");
         // Its beginning is not mapped: the offset in the file.
         assert_eq!(label(2, 0x7100_0010), "base.apk+0x4010");
+    }
+
+    #[test]
+    fn a_list_of_expressions_is_parted_where_it_is_meant_to_be() {
+        assert_eq!(
+            expressions("arg0, str(arg1) ;u32[arg2 + 8]"),
+            ["arg0", "str(arg1)", "u32[arg2 + 8]"]
+        );
+        // Not inside a text, whatever is in it, nor inside brackets.
+        assert_eq!(
+            expressions(r#"str(arg0) == "a, b; \"c\", d", [x0 + (1, 2)]"#),
+            [r#"str(arg0) == "a, b; \"c\", d""#, "[x0 + (1, 2)]"]
+        );
+        assert!(expressions(" , ;").is_empty());
+    }
+
+    #[test]
+    fn a_rule_is_read_from_what_the_assistant_gave() {
+        assert!(rule(&json!({"address": "open"})).unwrap().is_plain());
+        let given = rule(&json!({
+            "condition": " arg0 == 3 ",
+            "log": true,
+            "capture": "arg0, str(arg1)",
+            "returns": "true",
+            "skip": 2,
+            "limit": "0x10",
+        }))
+        .unwrap();
+        assert_eq!(
+            given,
+            BreakRule {
+                condition: "arg0 == 3".into(),
+                skip: 2,
+                limit: 16,
+                log: true,
+                capture: vec!["arg0".into(), "str(arg1)".into()],
+                returns: true,
+            }
+        );
+        // A list is taken as one, too.
+        let listed = rule(&json!({"capture": ["arg0", " arg1 "]})).unwrap();
+        assert_eq!(listed.capture, ["arg0", "arg1"]);
+        assert!(rule(&json!({"log": 1})).unwrap_err().contains("log"));
+        assert!(rule(&json!({"capture": 5})).is_err());
+        let many = vec!["arg0"; MAX_CAPTURES + 1].join(",");
+        assert!(rule(&json!({"capture": many}))
+            .unwrap_err()
+            .contains("at most"));
+    }
+
+    #[test]
+    fn what_a_breakpoint_noted_is_put_the_way_it_is_meant() {
+        assert_eq!(noted_number(7), "7");
+        assert_eq!(noted_number(0xffff), "65535");
+        assert_eq!(noted_number(0x1_0000), "0x10000");
+        assert_eq!(noted_number(u64::MAX), "-1");
+        assert_eq!(noted_number(-22i64 as u64), "-22");
+        assert_eq!(noted_number(0xffff_ff80_0000_1000), "0xffffff8000001000");
+
+        let number = |value| Captured {
+            value,
+            ..Captured::default()
+        };
+        let values = [
+            number(3),
+            Captured {
+                value: 0x7000,
+                text: Some("a \"b\"\n".into()),
+                error: None,
+            },
+            Captured {
+                value: 0,
+                text: None,
+                error: Some("cannot read memory at 0x0".into()),
+            },
+            number(0xb400_0071_0000_1234),
+        ];
+        let names: Vec<String> = ["arg0", "str(arg1)", "[0]", "caller"]
+            .map(String::from)
+            .to_vec();
+        // What a tagged pointer points at is looked up without its tag.
+        let places = HashMap::from([(0x71_0000_1234, "libgame.so!update+0x44".to_string())]);
+        assert_eq!(
+            values_text(&values, &names, &places),
+            "arg0 = 3, str(arg1) = \"a \\\"b\\\"\\n\", [0] = <cannot read memory at 0x0>, \
+             caller = 0xb400007100001234 (libgame.so!update+0x44)"
+        );
+        // Without the names they go by, the values alone.
+        assert_eq!(values_text(&values[..1], &names, &places), "3");
     }
 
     #[test]

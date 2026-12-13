@@ -112,7 +112,7 @@ break:
 
 | Default | To change it |
 | --- | --- |
-| `write_memory` and `set_register` are neither offered nor carried out | `--allow-write` |
+| `write_memory`, `set_register` and `drop_signal` are neither offered nor carried out | `--allow-write` |
 | It cannot attach to, write to or restart what the device depends on: `init`, Android's system processes (every process that is not an app), the root manager, the system UI, DroidDbg itself | `--allow-system` |
 | A process left stopped for 60 seconds with no tool called is detached and runs on; the next answer says so | `--hold-seconds N`, 0 for never |
 
@@ -155,8 +155,11 @@ stays right when the program is started again.
 | `pause` | Stops a running process |
 | `run_to` | Runs until an address is reached |
 | `wait_for_stop` | Waits for a breakpoint, watchpoint or signal |
-| `set_breakpoint`, `remove_breakpoint` | Stops when an instruction is reached |
+| `set_breakpoint`, `remove_breakpoint` | Stops when an instruction is reached: every time, or only when a `condition` holds. With `log` it does not stop but notes each arrival with the values named in `capture`, and with `returns` what the function returned |
+| `breakpoint_log` | Reads what such breakpoints have noted |
 | `set_watchpoint`, `remove_watchpoint` | Stops when memory is written or read |
+| `signals` | Shows or chooses the signals the process is stopped for; a stop for one says the address of the fault or who sent it |
+| `drop_signal` | Forgets the signal the process was stopped for, so that the program never gets it (with `--allow-write`) |
 | `strings` | The text in a module or in all of memory, optionally filtered |
 | `find_references` | The calls, jumps, code and pointers that lead to an address |
 | `patches`, `revert_patch` | What `write_memory` changed, and the way back |
@@ -173,6 +176,23 @@ A session looks like this:
 4. When it stops: `backtrace`, `registers`, `stack`, `step`.
 5. `detach`. The process continues as if nothing had happened.
 
+To watch a function without stopping the app, a breakpoint notes its calls:
+
+```
+set_breakpoint  address=libgame.so!decrypt  log=true  returns=true
+                capture="arg0, arg1, str(arg2), caller"
+                condition="arg1 > 16"
+breakpoint_log
+
+[4711] libgame.so!decrypt #1: arg0 = 0x7b2c4d1000, arg1 = 64, str(arg2) = "cfg/a.json", caller = 0x7b3c001234 (libgame.so!load+0x44)
+[4711] libgame.so!decrypt #1 returned 1
+```
+
+A condition and each captured value is an expression over the thread that
+arrived: registers, `arg0` to `arg15`, `ret`, `caller`, `tid`, memory as
+`[address]` or `u32[address]`, texts as `str(address)`, and the usual
+operators. [PROTOCOL.md](PROTOCOL.md#breakpoints-with-a-rule) has all of it.
+
 ## What to keep in mind
 
 - An attached process is stopped until it is resumed. An assistant that
@@ -185,6 +205,11 @@ A session looks like this:
   as the server runs; a register cannot.
 - A process whose system calls are logged runs much slower. Turn the log
   off when the question is answered.
+- A breakpoint with a condition or a log stops every thread for a moment
+  each time it is reached, a millisecond or two in an app with a hundred
+  threads. On code that runs a few times a second nobody notices; on code
+  that runs thousands of times a second the app crawls. Give it a `limit`,
+  or put it where less passes.
 - The server gives the assistant exactly the reach of the daemon it is
   connected to. With a root daemon that is every process on the device, so
   connect it only to assistants you would hand a root shell.

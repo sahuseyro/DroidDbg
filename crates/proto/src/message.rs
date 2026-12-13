@@ -94,6 +94,20 @@ pub enum Command {
     Continue {
         pid: i32,
     },
+    /// Which signals stop the target and are reported, instead of being
+    /// handed straight to the program. With `stop`, sets them; either way
+    /// replies with the ones now set.
+    Signals {
+        pid: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<Vec<i32>>,
+    },
+    /// Forgets the signal the target last stopped for, so that its thread
+    /// is not handed it when it runs again: the program goes on as if the
+    /// signal had never been raised.
+    DropSignal {
+        pid: i32,
+    },
     /// Execute one instruction on `tid` while the other threads stay stopped.
     Step {
         pid: i32,
@@ -117,10 +131,14 @@ pub enum Command {
         pid: i32,
         addr: u64,
     },
-    /// Replies with the breakpoints now set.
+    /// Replies with the breakpoints now set. One that is already at `addr`
+    /// takes the new rule and counts from nothing again.
     SetBreakpoint {
         pid: i32,
         addr: u64,
+        /// What reaching it does. Left out, it stops the target every time.
+        #[serde(default, skip_serializing_if = "BreakRule::is_plain")]
+        rule: BreakRule,
     },
     RemoveBreakpoint {
         pid: i32,
@@ -343,6 +361,14 @@ pub enum Reply {
     },
     Breakpoints {
         addrs: Vec<u64>,
+        /// The same breakpoints in the same order, each with its rule and
+        /// how often it has been reached.
+        #[serde(default)]
+        details: Vec<BreakpointInfo>,
+    },
+    /// The signals that stop the target, by number.
+    Signals {
+        stop: Vec<i32>,
     },
     /// The instructions' bytes are in the frame payload.
     Instructions {
@@ -426,6 +452,115 @@ pub enum Event {
     /// System calls the target finished since the last such event, oldest
     /// first. Sent only while `trace_syscalls` is on.
     Syscalls { pid: i32, calls: Vec<SyscallRecord> },
+    /// What breakpoints with a rule noted since the last such event,
+    /// oldest first. A client that never gives a breakpoint a rule is
+    /// never sent this.
+    Hits { pid: i32, hits: Vec<HitRecord> },
+}
+
+/// The longest condition or captured expression a rule may hold, in bytes.
+pub const MAX_EXPRESSION: usize = 1024;
+/// The most expressions one rule may capture.
+pub const MAX_CAPTURES: usize = 16;
+
+/// What a breakpoint does when a thread reaches it. Its expressions are
+/// written in the small language `docs/PROTOCOL.md` describes: registers
+/// by name, `arg0` and on for a function's arguments, memory in square
+/// brackets, `str(...)` for a text, and the usual operators.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BreakRule {
+    /// Only arrivals for which this holds count; the others are let by
+    /// as if the breakpoint were not there. Empty: every arrival counts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub condition: String,
+    /// So many arrivals that count are let by before the first that is
+    /// acted on.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skip: u32,
+    /// After so many arrivals have been acted on the breakpoint removes
+    /// itself. 0: it stays.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub limit: u32,
+    /// Do not stop: note the arrival in a `hits` event and let the target
+    /// run on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log: bool,
+    /// What to work out and note at each arrival that is acted on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture: Vec<String>,
+    /// For a breakpoint that logs, set on a function's first instruction:
+    /// note as well what the function returns, when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns: bool,
+}
+
+impl BreakRule {
+    /// Whether this is the rule of a breakpoint that was given none: stop
+    /// every time, note nothing.
+    pub fn is_plain(&self) -> bool {
+        *self == BreakRule::default()
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// One breakpoint as it stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakpointInfo {
+    pub addr: u64,
+    #[serde(default, skip_serializing_if = "BreakRule::is_plain")]
+    pub rule: BreakRule,
+    /// How many arrivals have counted so far: all of them, or those its
+    /// condition held for.
+    #[serde(default)]
+    pub hits: u64,
+    /// How many arrivals its condition could not be worked out for, as
+    /// where it reads memory that is not there. Those do not count.
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    pub failed: u64,
+    /// Why the latest of those could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+fn is_zero64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// One arrival at a breakpoint with a rule, or the return of a call that
+/// such an arrival began.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HitRecord {
+    /// The breakpoint's address.
+    pub addr: u64,
+    pub tid: i32,
+    /// Which of the arrivals that counted this is, the first being 1.
+    pub count: u64,
+    /// What the rule's `capture` expressions came to, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<Captured>,
+    /// Set in the record of a return, which comes after the record of the
+    /// call and has its `count`: what the function returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ret: Option<u64>,
+    /// The breakpoint has reached its limit with this arrival and is gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last: bool,
+}
+
+/// What one captured expression came to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Captured {
+    /// The number, or for a text the address it was read from.
+    #[serde(default)]
+    pub value: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Why it could not be worked out, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One system call, reported when it returns.
@@ -604,9 +739,16 @@ pub struct StopInfo {
     /// Signal number for `Signal` stops, otherwise 0.
     pub signal: i32,
     pub pc: u64,
-    /// For `Watchpoint` stops, the address of the watchpoint.
+    /// For `Watchpoint` stops, the address of the watchpoint. For a signal
+    /// the kernel raised over what the thread did, the address it was
+    /// raised for: the memory that could not be accessed, or the
+    /// instruction that could not be carried out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<u64>,
+    /// For `Signal` stops, the process that sent the signal. Left out for
+    /// one the kernel raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<i32>,
     /// Signals the thread was given while it was being stepped. Each one
     /// the program handles has taken the thread into its handler, which
     /// is then where the step ended.

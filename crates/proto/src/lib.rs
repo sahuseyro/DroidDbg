@@ -15,6 +15,7 @@ mod frame;
 pub mod guard;
 mod message;
 pub mod secure;
+pub mod signal;
 
 pub use client::{socket_addr, Client};
 pub use frame::{read_frame, write_frame, Frame, MAX_JSON_LEN, MAX_PAYLOAD_LEN};
