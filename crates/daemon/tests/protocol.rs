@@ -115,7 +115,7 @@ fn inspection_requests() {
             Command::Scan {
                 pid: me,
                 writable_only: true,
-                max_matches: 50,
+                max_matches: 10_000,
             },
             &read.payload,
         )
@@ -136,13 +136,15 @@ fn inspection_requests() {
     signature.mask[3] = 0;
     signature.mask[4] = 0;
     signature.mask[9] = 0xf0;
+    // Every buffer that has carried the bytes holds a copy too, so the
+    // search is let list them all rather than the first few.
     let mut search = |start: Option<u64>, end: Option<u64>, payload: &[u8]| {
         let cmd = Command::FindSignature {
             pid: me,
             start,
             end,
             writable_only: true,
-            max_matches: 50,
+            max_matches: 10_000,
         };
         client.call(cmd, payload).map(|found| match found.msg {
             Reply::Matches { addrs, .. } => addrs,
