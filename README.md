@@ -223,6 +223,23 @@ it on a rooted arm64 or x86_64 device running Android 8.0 or newer. The
 daemon, the command-line client and the MCP server are attached to each
 release as well.
 
+Get the APK only from that page. If you got it anywhere else, check that it
+is signed with the DroidDbg release key before you install it:
+
+```
+apksigner verify --print-certs DroidDbg-<version>.apk
+```
+
+It must print this certificate digest:
+
+```
+Signer #1 certificate SHA-256 digest: 6546512409eea390f82627c7af0b3536c827e850116f4d6aced7879b22e3d247
+```
+
+Any other digest means someone else built or changed the APK: do not
+install it. Android also refuses to update an installed DroidDbg with an APK
+signed by a different key.
+
 ## Building
 
 You need a stable Rust toolchain (1.75 or newer) and a C++ compiler, which
